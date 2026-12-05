@@ -1,0 +1,89 @@
+# TelePulse OSS
+
+[English](README.md) | [简体中文](README.zh-CN.md) | **日本語**
+
+> **共同参加。** このプロジェクトは ChatGPT、Grok Build、Devin、Antigravity が共同で参加して作られています。メンテナーが目標を定め、結果を確認し、採用を決めています。OpenAI、xAI、Cognition、Google の公式製品ではありません。
+
+![TelePulse OSS の概要。MTProto、1日2本の暗号化枠、HTTP 206、1080p](docs/images/telepulse-map.jpg)
+
+*概要の図です。アプリのスクリーンショットではありません。*
+
+![暗号化セッション、1日2本、ループバック HTTP 206、1080p 上限](docs/diagrams/pipeline.svg)
+
+**TelePulse OSS** は、Telegram と他プラットフォームの動画を解決・ダウンロード・再生する、Rust 製の小さなデスクトップクライアントです。殻は Tauri v2、画面は React です。
+
+商用版にあった有料会員、引き換えコード、決済、クラウド解決ノード、4K とロスレス音声、AI 字幕抽出、複数区間の書き出し、LAN 転送は入っていません。残るのは中核の経路と、**1日に異なる動画を最大2本**までとするローカル暗号化枠、そして **1080p** の上限です。
+
+## 一覧
+
+| 段階 | 担当 | 超えられない制限 |
+| --- | --- | --- |
+| ログインと取得 | `core-telegram` | セッションはこの端末で暗号化する |
+| その日の計上 | `daily_quota` | 異なる動画は1日2本。改ざんするとその日はロック |
+| 保存しながら再生 | `core-stream-bridge` | HTTP 206 はループバックだけ |
+| 他プラットフォーム | `multi_platform` | 上限 1080p。4K も音声だけの取得もない |
+
+## できること
+
+- **Rust の MTProto クライアント（`core-telegram` / `grammers`）**
+  - QR ログイン、電話番号の確認コード、2FA。
+  - Windows では `credentials.json` と `mtproto_session.json` を DPAPI で保存します。
+  - 公開チャンネル、参加済みの非公開グループ（`t.me/c/...`）、Saved Messages、グループ内の動画を解決します。
+  - 独立した SenderPool で分割ダウンロードし、`.resume.json` のビットマップで再開します。
+- **ループバックの HTTP 206 橋（`core-stream-bridge` + `local_media`）**
+  - 上限のあるメモリプール、またはダウンロード済みの `.part` から `206 Partial Content` を返します。ファイルが揃う前に再生を始められます。
+  - システムの `<video>` と、PotPlayer / VLC / MPV で再生できます。
+- **他プラットフォームの 1080p 抽出（`multi_platform`）**
+  - 直リンク（`.mp4` / `.mov` / `.webm` / `.m3u8`）と、端末上の `yt-dlp`。
+  - 出力は **1080p** までです。4K 経路と、音声だけの取得はありません。
+- **1日の暗号化枠（`daily_quota`）**
+  - `DAILY_VIDEO_LIMIT = 2` はバイナリに固定です。環境変数、コマンドライン、UI では上げられません。
+  - 数える単位は異なる動画です。同じ動画を同じ日に何度解決・試聴・ダウンロードしても枠は1つです。プレイリストは残っている枠で切れます。端末内のファイルを取り込んだ場合と、ダウンロード済みファイルのオフライン再生は数えません。
+  - 暗号化ファイルは1か所だけで、Windows のレジストリには残しません。
+    - Windows: `%LOCALAPPDATA%\.tp_oss_vault\q02.bin`（ディレクトリとファイルは隠し属性）
+    - Unix / macOS: `$XDG_DATA_HOME/.tp_oss_vault/q02.bin`（`0o700` / `0o600`）
+    - 記録に HMAC-SHA256、その外側を AES-256-GCM（`aws-lc-rs`）、さらに現在のユーザーと端末に束ねた DPAPI。読み書きはプロセス間の排他ロックです。
+  - 日付は **UTC+8 の 00:00** に切り替わります。単調な水位で時計の巻き戻しを見ます。ファイルの改ざんや切り詰めは fail-closed で、その日はロックされたままです。
+- **画面の言語。** 21言語と、右から左へのレイアウト。
+
+## 構成
+
+```text
+telepulse-oss/
+├── Cargo.toml                  # 7クレートの Rust ワークスペース
+├── LICENSE                     # MIT
+├── THIRD_PARTY_LICENSES.md     # 第三者ライセンスのメモ
+├── crates/
+│   ├── core-ports/             # 契約、DPAPI と原子的書き込み、プロセス監視
+│   ├── core-memory/            # 上限付きスラブと LRU
+│   ├── core-bus/               # 上限付きイベントバスと動的セマフォ
+│   ├── core-telegram/          # MTProto セッション、解決、分割ダウンロード
+│   ├── core-stream-bridge/     # 127.0.0.1 のランダムポートで HTTP 206
+│   ├── ffi-bridge/             # ランタイムの正面
+│   └── telepulse-tauri/        # Tauri v2。枠、1080p 解決、ダウンロード、キャッシュ削除
+├── frontend/                   # React 19、TypeScript、Tailwind v4、Vite
+└── scripts/
+    └── verify-oss.ps1          # ビルド、テスト、Clippy、商用コードが残っていないことの確認
+```
+
+## ビルドと確認
+
+必要なもの: Rust stable（edition 2021）、Node.js 20 以降、WebView2 のある Windows 10/11、または各プラットフォームの Tauri 2 依存関係。
+
+```powershell
+cd frontend
+npm ci
+npm run build
+cd ..
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-oss.ps1
+```
+
+中国の Cargo ミラーとオフラインキャッシュを使う場合:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-oss.ps1 -CargoMirrorRsproxy -Offline
+```
+
+## ライセンス
+
+[MIT License](LICENSE) で公開しています。

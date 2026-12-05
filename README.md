@@ -1,65 +1,74 @@
 # TelePulse OSS
 
-**TelePulse OSS** 是纯 Rust 驱动的开源精简版 Telegram & 多平台视频解析/下载/流播放桌面客户端（Tauri v2 + React）。
+**English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
-相比商业版，**TelePulse OSS** 移除了全部付费会员、兑换码、订单支付、云端代解析节点、4K/无损音频通道、AI 字幕文案提取、多段视频剪辑导出与局域网快传模块，专注提供简洁稳定的核心体验，并内置**每日最多 2 个独立视频**的本地高强度加密配额限制（清晰度上限 1080P）。
+> **Joint participation.** ChatGPT, Grok Build, Devin, and Antigravity worked on this project together. The maintainer set the goals, reviewed the results, and decided what to keep. This is an independent project, not an official product of OpenAI, xAI, Cognition, or Google.
 
----
+![TelePulse OSS overview: MTProto, a two-video daily vault, HTTP 206, and 1080p](docs/images/telepulse-map.jpg)
 
-## 核心特性
+*Overview illustration, not a screenshot of the app.*
 
-- **纯 Rust MTProto 官方协议客户端 (`core-telegram` / `grammers`)**
-  - 支持扫码登录、手机号验证码与 2FA 两步验证；
-  - 凭据 (`credentials.json`) 与会话密钥 (`mtproto_session.json`) 在 Windows 下经 DPAPI 加密保护落盘；
-  - 支持解析公开频道、已加入私密群组 (`t.me/c/...`)、个人收藏夹 (`Saved Messages`) 及群内视频扫描；
-  - 多独立 SenderPool 并发分片下载，支持 `.resume.json` 断点续传位图。
-- **127.0.0.1 HTTP 206 环回流媒体桥 (`core-stream-bridge` + `local_media`)**
-  - 按需从内存池 (`BoundedSlabPool`) 或已下载 `.part` 文件提供 `206 Partial Content` 边下边播，支持系统原生 `<video>` 与外部播放器 (PotPlayer / VLC / MPV)。
-- **多平台 1080P 提取 (`multi_platform`)**
-  - 集成直链 (`.mp4/.mov/.webm/.m3u8`) 与本机 `yt-dlp` 调用，强制限制最高输出清晰度为 **1080P**（不支持 4K / 纯音频直取）。
-- **每日 2 个独立视频硬限额加密保险箱 (`daily_quota`)**
-  - 限额常量 `DAILY_VIDEO_LIMIT = 2` 硬编码在二进制逻辑中，不接受任何环境变量、命令行或 UI 设置覆盖；
-  - **按独立视频去重计数**：同一视频在同一天内多次解析、试播或下载仅占用 1 个名额；播放列表若超出剩余名额将自动截断至可消费上限；本机导入视频及已下载完成的本地文件离线播放不计数；
-  - **单位置高强度加密存储**（无 Windows 注册表残留）：
-    - Windows：`%LOCALAPPDATA%\.tp_oss_vault\q02.bin`（目录与文件均附加 `FILE_ATTRIBUTE_HIDDEN` 隐藏属性）
-    - Unix / macOS：`$XDG_DATA_HOME/.tp_oss_vault/q02.bin`（`0o700` / `0o600` 权限）
-    - 加密结构：内部记录附加 `HMAC-SHA256` 签名 → `AES-256-GCM` 认证加密 (`aws-lc-rs`) → 外层由 `Windows DPAPI` 绑定当前用户/主机保护，并持跨进程独占文件锁读写；
-  - **日界与防绕过机制**：按固定 `UTC+8` 00:00 自动重置；内建单调时间戳水位与跨日回拨检测，文件篡改/截断严格 **fail-closed** 锁定。
-- **多语言界面**：内置 21 种语言与 RTL 布局支持。
+![Four limits: encrypted session, two videos a day, loopback HTTP 206, and a 1080p ceiling](docs/diagrams/pipeline.svg)
 
----
+**TelePulse OSS** is a small open-source desktop client, written in Rust, for resolving, downloading, and streaming Telegram and other platform videos. The shell is Tauri v2 and the interface is React.
 
-## 目录结构
+Compared with the commercial edition, this build removes paid membership, redeem codes, checkout, cloud resolve nodes, 4K and lossless audio, AI subtitle extraction, multi-segment export, and LAN transfer. What remains is the core path, plus a local encrypted quota of **at most 2 distinct videos a day** and a hard **1080p** ceiling.
+
+## At a glance
+
+| Stage | Owner | Hard limit |
+| --- | --- | --- |
+| Sign in and fetch | `core-telegram` | Session is encrypted on this machine |
+| Count the day | `daily_quota` | 2 distinct videos, and tampering locks the day |
+| Play while saving | `core-stream-bridge` | HTTP 206 on loopback only |
+| Other platforms | `multi_platform` | 1080p ceiling, no 4K and no audio-only grab |
+
+## What it does
+
+- **Rust MTProto client (`core-telegram` / `grammers`)**
+  - QR login, phone code, and 2FA.
+  - `credentials.json` and `mtproto_session.json` are stored with DPAPI on Windows.
+  - Resolves public channels, joined private groups (`t.me/c/...`), Saved Messages, and videos inside a group.
+  - Concurrent segmented downloads through separate sender pools, with a `.resume.json` bitmap for resume.
+- **Loopback HTTP 206 bridge (`core-stream-bridge` + `local_media`)**
+  - Serves `206 Partial Content` from a bounded memory pool or from a downloaded `.part` file, so playback can start before the file is complete.
+  - Works with the system `<video>` element and with external players (PotPlayer, VLC, MPV).
+- **1080p extraction for other platforms (`multi_platform`)**
+  - Direct links (`.mp4`, `.mov`, `.webm`, `.m3u8`) and a local `yt-dlp` call.
+  - Output is capped at **1080p**. There is no 4K path and no audio-only grab.
+- **Encrypted daily vault (`daily_quota`)**
+  - `DAILY_VIDEO_LIMIT = 2` is compiled in. Environment variables, command-line flags, and the UI cannot raise it.
+  - The counter is per distinct video. Resolving, previewing, or downloading the same video again on the same day still costs one slot. A playlist is cut off at the slots that remain. Importing a local file, or playing a file that already finished downloading, does not count.
+  - One encrypted file, and nothing left in the Windows registry:
+    - Windows: `%LOCALAPPDATA%\.tp_oss_vault\q02.bin` (directory and file are hidden)
+    - Unix / macOS: `$XDG_DATA_HOME/.tp_oss_vault/q02.bin` (`0o700` / `0o600`)
+    - Record HMAC-SHA256, then AES-256-GCM (`aws-lc-rs`), then DPAPI bound to the current user and machine, with an exclusive file lock.
+  - The day rolls at **UTC+8 00:00**. A monotonic watermark detects a clock turned backwards. A truncated or edited vault fails closed and stays locked.
+- **Interface languages.** 21 languages, including right-to-left layout.
+
+## Layout
 
 ```text
 telepulse-oss/
-├── Cargo.toml                  # 7-crate 精简 Rust 工作区
-├── LICENSE                     # MIT 开源协议
-├── THIRD_PARTY_LICENSES.md     # 第三方宽松许可证审计清单
+├── Cargo.toml                  # 7-crate Rust workspace
+├── LICENSE                     # MIT
+├── THIRD_PARTY_LICENSES.md     # third-party license notes
 ├── crates/
-│   ├── core-ports/             # 领域契约、DPAPI/原子写持久化、进程树看门狗
-│   ├── core-memory/            # 有界 Slab 内存池与 LRU 淘汰
-│   ├── core-bus/               # 有界背压事件总线与动态并发信号量
-│   ├── core-telegram/          # 纯 Rust MTProto 会话、解析与并发分片下载器
-│   ├── core-stream-bridge/     # 127.0.0.1 随机端口 HTTP 206 流服务
-│   ├── ffi-bridge/             # 统一运行时门面
-│   └── telepulse-tauri/        # Tauri v2 后端：每日 2 次加密保险箱 + 1080P 解析/下载/缓存清理
-├── frontend/                   # React 19 + TypeScript + Tailwind v4 + Vite 桌面 UI
+│   ├── core-ports/             # contracts, DPAPI and atomic writes, process watchdog
+│   ├── core-memory/            # bounded slab pool and LRU eviction
+│   ├── core-bus/               # bounded event bus and a dynamic semaphore
+│   ├── core-telegram/          # MTProto session, resolve, segmented download
+│   ├── core-stream-bridge/     # 127.0.0.1 HTTP 206 on a random port
+│   ├── ffi-bridge/             # runtime facade
+│   └── telepulse-tauri/        # Tauri v2: vault, 1080p resolve, download, cache cleanup
+├── frontend/                   # React 19, TypeScript, Tailwind v4, Vite
 └── scripts/
-    └── verify-oss.ps1          # 一键编译、测试、Clippy 与商业代码清洁度校验脚本
+    └── verify-oss.ps1          # build, test, Clippy, and a check that commercial code stayed out
 ```
 
----
+## Build and check
 
-## 本地构建与验证
-
-### 前置依赖
-
-- Rust Stable (Edition 2021 / Cargo)
-- Node.js 20+ 与 npm
-- Windows 10/11（WebView2，或对应平台 Tauri 2 构建依赖）
-
-### 构建前端并运行全量验证
+Requirements: Rust stable (edition 2021), Node.js 20 or newer, and Windows 10/11 with WebView2, or the Tauri 2 dependencies for your platform.
 
 ```powershell
 cd frontend
@@ -69,14 +78,12 @@ cd ..
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-oss.ps1
 ```
 
-如果使用国内镜像与离线 Cargo 缓存，可附加参数：
+With a China Cargo mirror and an offline cache:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-oss.ps1 -CargoMirrorRsproxy -Offline
 ```
 
----
-
 ## License
 
-本项目依据 [MIT License](LICENSE) 发布。
+Released under the [MIT License](LICENSE).

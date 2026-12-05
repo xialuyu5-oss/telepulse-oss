@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="280" viewBox="0 0 1080 280" role="img">
+  <title>TelePulse OSS pipeline</title>
+  <desc>Four hard limits: encrypted MTProto session, two videos a day, loopback HTTP 206, and a 1080p ceiling.</desc>
+  <rect width="1080" height="280" rx="22" fill="#f3f6fb"/>
+  <text x="40" y="42" fill="#142033" font-family="Segoe UI, sans-serif" font-size="20" font-weight="700">Four limits that stay on</text>
+  <text x="40" y="66" fill="#526070" font-family="Segoe UI, sans-serif" font-size="14">The open-source build keeps the path short, and each stage refuses to go past its cap.</text>
+  <rect x="36" y="96" width="220" height="146" rx="16" fill="#ffffff" stroke="#d5deea"/>
+  <text x="146" y="132" text-anchor="middle" fill="#0e7490" font-family="Segoe UI, sans-serif" font-size="16" font-weight="700">MTProto</text>
+  <text x="146" y="160" text-anchor="middle" fill="#142033" font-family="Segoe UI, sans-serif" font-size="14">Sign in and fetch</text>
+  <text x="146" y="184" text-anchor="middle" fill="#526070" font-family="Segoe UI, sans-serif" font-size="13">Session stays on disk</text>
+  <text x="146" y="206" text-anchor="middle" fill="#526070" font-family="Segoe UI, sans-serif" font-size="13">DPAPI on Windows</text>
+  <rect x="292" y="96" width="220" height="146" rx="16" fill="#ecfeff" stroke="#0e7490" stroke-width="2"/>
+  <text x="402" y="132" text-anchor="middle" fill="#0e7490" font-family="Segoe UI, sans-serif" font-size="16" font-weight="700">Quota gate</text>
+  <text x="402" y="160" text-anchor="middle" fill="#142033" font-family="Segoe UI, sans-serif" font-size="14">2 distinct videos</text>
+  <text x="402" y="184" text-anchor="middle" fill="#526070" font-family="Segoe UI, sans-serif" font-size="13">Resets at UTC+8</text>
+  <text x="402" y="206" text-anchor="middle" fill="#526070" font-family="Segoe UI, sans-serif" font-size="13">Tamper locks the day</text>
+  <rect x="548" y="96" width="220" height="146" rx="16" fill="#ffffff" stroke="#d5deea"/>
+  <text x="658" y="132" text-anchor="middle" fill="#0e7490" font-family="Segoe UI, sans-serif" font-size="16" font-weight="700">HTTP 206</text>
+  <text x="658" y="160" text-anchor="middle" fill="#142033" font-family="Segoe UI, sans-serif" font-size="14">Play while saving</text>
+  <text x="658" y="184" text-anchor="middle" fill="#526070" font-family="Segoe UI, sans-serif" font-size="13">Loopback only</text>
+  <text x="658" y="206" text-anchor="middle" fill="#526070" font-family="Segoe UI, sans-serif" font-size="13">127.0.0.1</text>
+  <rect x="804" y="96" width="220" height="146" rx="16" fill="#ffffff" stroke="#d5deea"/>
+  <text x="914" y="132" text-anchor="middle" fill="#0e7490" font-family="Segoe UI, sans-serif" font-size="16" font-weight="700">1080p cap</text>
+  <text x="914" y="160" text-anchor="middle" fill="#142033" font-family="Segoe UI, sans-serif" font-size="14">Other platforms</text>
+  <text x="914" y="184" text-anchor="middle" fill="#526070" font-family="Segoe UI, sans-serif" font-size="13">No 4K path</text>
+  <text x="914" y="206" text-anchor="middle" fill="#526070" font-family="Segoe UI, sans-serif" font-size="13">No audio-only grab</text>
+  <path d="M256 169 H292" stroke="#0e7490" stroke-width="2" fill="none"/>
+  <path d="M284 163 L292 169 L284 175" fill="#0e7490"/>
+  <path d="M512 169 H548" stroke="#0e7490" stroke-width="2" fill="none"/>
+  <path d="M540 163 L548 169 L540 175" fill="#0e7490"/>
+  <path d="M768 169 H804" stroke="#0e7490" stroke-width="2" fill="none"/>
+  <path d="M796 163 L804 169 L796 175" fill="#0e7490"/>
+</svg>
