@@ -40,10 +40,10 @@ try {
     }
 
     Write-Host "[2/4] Rust workspace unit & security tests..." -ForegroundColor Yellow
-    Invoke-Cargo @("test", "--workspace")
+    Invoke-Cargo @("test", "--workspace", "-j", "2")
 
     Write-Host "[3/4] Rust workspace Clippy (-D warnings)..." -ForegroundColor Yellow
-    Invoke-Cargo @("clippy", "--workspace", "--all-targets") @("-D", "warnings")
+    Invoke-Cargo @("clippy", "--workspace", "--all-targets", "-j", "2") @("-D", "warnings")
 
     Write-Host "[4/4] Hygiene check (no commercial/editor/payment symbols)..." -ForegroundColor Yellow
     $forbiddenPattern = "afdian|creem|telepulse-resolver|core-licensing|core-extensions|MembershipModal|redeem_membership|create_order_intent|create_lan_share|probe_and_prepare_editor"

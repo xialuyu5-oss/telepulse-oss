@@ -71,6 +71,7 @@ export interface MediaItem {
   thumb: string
   loopbackStreamUrl?: string
   localPath?: string
+  modifiedAt?: number
   /** noforwards: still downloadable, shown as a weak hint only */
   protected?: boolean
   selfDestruct?: boolean

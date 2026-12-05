@@ -205,7 +205,9 @@ fn detect_mime(path: &Path) -> &'static str {
     }
 }
 
-fn parse_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
+const LOCAL_OPEN_ENDED_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+fn parse_range_with_kind(header_val: &str, total: u64) -> Option<(u64, u64, bool)> {
     if total == 0 {
         return None;
     }
@@ -222,14 +224,15 @@ fn parse_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
             return None;
         }
         let start = total.saturating_sub(suffix);
-        return Some((start, total - 1));
+        return Some((start, total - 1, false));
     }
 
     let start = start_s.parse::<u64>().ok()?;
     if start >= total {
         return None;
     }
-    let end = if end_s.is_empty() {
+    let is_open_ended = end_s.is_empty();
+    let end = if is_open_ended {
         total - 1
     } else {
         end_s.parse::<u64>().ok()?.min(total - 1)
@@ -237,7 +240,26 @@ fn parse_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     if end < start {
         return None;
     }
-    Some((start, end))
+    Some((start, end, is_open_ended))
+}
+
+fn parse_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
+    parse_range_with_kind(header_val, total).map(|(s, e, _)| (s, e))
+}
+
+fn cap_open_ended_local_range(
+    start: u64,
+    end: u64,
+    is_open_ended: bool,
+    total: u64,
+) -> (u64, u64) {
+    if !is_open_ended || total == 0 {
+        return (start, end);
+    }
+    let capped_end = end
+        .min(start.saturating_add(LOCAL_OPEN_ENDED_CHUNK_BYTES - 1))
+        .min(total - 1);
+    (start, capped_end)
 }
 
 async fn handle_options() -> Response {
@@ -337,7 +359,7 @@ async fn handle_local_get(
 
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     if let Some(raw_range) = range_hdr {
-        let Some((start, end)) = parse_range(raw_range, total) else {
+        let Some((start, raw_end, is_open_ended)) = parse_range_with_kind(raw_range, total) else {
             return Response::builder()
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
@@ -345,6 +367,7 @@ async fn handle_local_get(
                 .body(Body::empty())
                 .unwrap();
         };
+        let (start, end) = cap_open_ended_local_range(start, raw_end, is_open_ended, total);
         if file.seek(SeekFrom::Start(start)).await.is_err() {
             return Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -735,4 +758,27 @@ pub async fn extract_cover_frame(input_path: &Path, cache_dir: &Path) -> Result<
     } else {
         last_err
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cap_open_ended_local_range, parse_range, parse_range_with_kind};
+
+    #[test]
+    fn open_ended_local_range_is_capped_at_8mb_for_fast_deep_seeks() {
+        let total = 1_052_770_304u64;
+        let (s, raw_e, open) = parse_range_with_kind("bytes=700000000-", total).unwrap();
+        assert!(open);
+        let (cs, ce) = cap_open_ended_local_range(s, raw_e, open, total);
+        assert_eq!((cs, ce), (700_000_000, 708_388_607));
+    }
+
+    #[test]
+    fn explicit_and_suffix_local_ranges_stay_exact() {
+        let total = 1_052_770_304u64;
+        let (s, raw_e, open) = parse_range_with_kind("bytes=0-1023", total).unwrap();
+        assert!(!open);
+        assert_eq!(cap_open_ended_local_range(s, raw_e, open, total), (0, 1023));
+        assert_eq!(parse_range("bytes=-500", 2000), Some((1500, 1999)));
+    }
 }

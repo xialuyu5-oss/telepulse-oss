@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -377,37 +377,147 @@ pub fn open_with_os_default(target: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn strip_win32_verbatim_prefix(raw: &str) -> String {
+    let slashed = raw.trim().replace('/', "\\");
+    if let Some(unc) = slashed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = slashed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        slashed
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn normalize_windows_path(raw: &str) -> PathBuf {
+    let cleaned = strip_win32_verbatim_prefix(raw);
+    let candidate = PathBuf::from(&cleaned);
+    let abs = if candidate.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&candidate))
+            .unwrap_or(candidate)
+    } else {
+        candidate
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return PathBuf::from(strip_win32_verbatim_prefix(&canon.to_string_lossy()));
+    }
+    PathBuf::from(strip_win32_verbatim_prefix(&abs.to_string_lossy()))
+}
+
+#[cfg(target_os = "windows")]
+pub fn build_explorer_select_raw_arg(path: &Path) -> String {
+    let normalized = strip_win32_verbatim_prefix(&path.to_string_lossy());
+    format!("/select,\"{normalized}\"")
+}
+
+#[cfg(target_os = "windows")]
+fn reveal_file_win32(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+        fn ILFree(pidl: *mut c_void);
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let co_hr = CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        );
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let res = if pidl.is_null() {
+            Err("ILCreateFromPathW 返回空 PIDL".to_string())
+        } else {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            if hr >= 0 {
+                Ok(())
+            } else {
+                Err(format!("SHOpenFolderAndSelectItems 失败 (hr=0x{hr:08x})"))
+            }
+        };
+        if co_hr >= 0 {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
 pub fn reveal_in_explorer(path_str: &str) -> Result<(), String> {
-    let p = Path::new(path_str);
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".into());
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = p;
+        let _ = trimmed;
         return Err("移动端文件已保存在应用媒体目录，请在传输列表直接播放或剪辑".into());
     }
     #[cfg(target_os = "windows")]
     {
-        if p.is_file() {
-            std::process::Command::new("explorer")
-                .arg(format!("/select,{}", p.display()))
+        use std::os::windows::process::CommandExt;
+        let target = normalize_windows_path(trimmed);
+        if target.is_file() {
+            if reveal_file_win32(&target).is_ok() {
+                return Ok(());
+            }
+            std::process::Command::new("explorer.exe")
+                .raw_arg(build_explorer_select_raw_arg(&target))
                 .spawn()
                 .map_err(|e| format!("无法打开资源管理器: {e}"))?;
-        } else {
-            let dir = if p.is_dir() {
-                p.to_path_buf()
-            } else {
-                p.parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."))
-            };
-            std::process::Command::new("explorer")
-                .arg(dir)
-                .spawn()
-                .map_err(|e| format!("无法打开文件夹: {e}"))?;
+            return Ok(());
         }
+
+        let mut dir_cand = if target.is_dir() {
+            target
+        } else {
+            target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(r"C:\"))
+        };
+        while !dir_cand.is_dir() {
+            let Some(p) = dir_cand.parent() else {
+                break;
+            };
+            dir_cand = p.to_path_buf();
+        }
+        if !dir_cand.is_dir() {
+            dir_cand = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+        }
+        let final_dir = normalize_windows_path(&dir_cand.to_string_lossy());
+        std::process::Command::new("explorer.exe")
+            .arg(&final_dir)
+            .spawn()
+            .map_err(|e| format!("无法打开文件夹: {e}"))?;
         Ok(())
     }
     #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "ios")))]
     {
+        let p = Path::new(trimmed);
         let dir = if p.is_dir() {
             p
         } else {
@@ -415,6 +525,55 @@ pub fn reveal_in_explorer(path_str: &str) -> Result<(), String> {
         };
         open_with_os_default(&dir.to_string_lossy())
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalFileMeta {
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+/// 批量检查本地文件是否存在及其大小/修改时间，供媒体列表同步与排序使用
+pub fn check_local_files_meta(paths: &[String]) -> Vec<LocalFileMeta> {
+    paths
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return LocalFileMeta {
+                    exists: false,
+                    size_bytes: 0,
+                    modified_ms: 0,
+                };
+            }
+            #[cfg(target_os = "windows")]
+            let path = normalize_windows_path(trimmed);
+            #[cfg(not(target_os = "windows"))]
+            let path = PathBuf::from(trimmed);
+
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    let modified_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    LocalFileMeta {
+                        exists: true,
+                        size_bytes: meta.len(),
+                        modified_ms,
+                    }
+                }
+                _ => LocalFileMeta {
+                    exists: false,
+                    size_bytes: 0,
+                    modified_ms: 0,
+                },
+            }
+        })
+        .collect()
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
@@ -547,7 +706,11 @@ pub fn read_resume_bitmap(
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use super::encode_utf16_z;
+    use super::{
+        build_explorer_select_raw_arg, check_local_files_meta, encode_utf16_z,
+        normalize_windows_path,
+    };
+    use std::path::Path;
 
     #[test]
     fn windows_os_open_rejects_control_chars_and_null_terminates() {
@@ -556,5 +719,39 @@ mod tests {
         assert_eq!(w.last().copied(), Some(0));
         assert!(encode_utf16_z("bad\0target").is_err());
         assert!(encode_utf16_z("bad\r\ntarget").is_err());
+    }
+
+    #[test]
+    fn windows_reveal_path_normalization_handles_spaces_commas_and_verbatim_prefix() {
+        let p = normalize_windows_path(r"\\?\D:/Videos/中文 目录, 1/test clip.mp4");
+        assert_eq!(p, Path::new(r"D:\Videos\中文 目录, 1\test clip.mp4"));
+        let arg = build_explorer_select_raw_arg(&p);
+        assert_eq!(arg, "/select,\"D:\\Videos\\中文 目录, 1\\test clip.mp4\"");
+        assert!(!arg.starts_with("\"/select"));
+    }
+
+    #[test]
+    fn check_local_files_meta_detects_present_and_deleted_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "telepulse_oss_meta_probe_{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, b"hello-video").unwrap();
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let res1 = check_local_files_meta(&[
+            tmp_str.clone(),
+            r"Z:\__telepulse_definitely_missing__\none.mp4".to_string(),
+            "   ".to_string(),
+        ]);
+        assert_eq!(res1.len(), 3);
+        assert!(res1[0].exists);
+        assert_eq!(res1[0].size_bytes, 11);
+        assert!(res1[0].modified_ms > 0);
+        assert!(!res1[1].exists);
+        assert!(!res1[2].exists);
+
+        let _ = std::fs::remove_file(&tmp);
+        let res2 = check_local_files_meta(&[tmp_str]);
+        assert!(!res2[0].exists);
     }
 }

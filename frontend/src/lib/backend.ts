@@ -144,8 +144,15 @@ export interface BootstrapPayload {
   detected_players: DetectedPlayer[]
   disk_free_bytes: number
   cover_urls: Record<string, string>
+  local_paths?: Record<string, string>
   multi_platform: MultiPlatformStatus
   quota: DailyQuotaSnapshot
+}
+
+export interface LocalFileMeta {
+  exists: boolean
+  size_bytes: number
+  modified_ms: number
 }
 
 export interface ProxyTestResult {
@@ -402,6 +409,11 @@ export const backend = {
   pickExecutable: (initial?: string) => invoke<string | null>('pick_executable', { initial: initial ?? null }),
   pickCookiesFile: (initial?: string) => invoke<string | null>('pick_cookies_file', { initial: initial ?? null }),
   pickLocalVideo: (initial?: string) => invoke<string | null>('pick_local_video_cmd', { initial: initial ?? null }),
+  pickLocalVideos: (initial?: string) => invoke<string[]>('pick_local_videos_cmd', { initial: initial ?? null }),
+  checkLocalFilesMeta: (paths: string[]) =>
+    isTauriEnv()
+      ? invoke<LocalFileMeta[]>('check_local_files_meta_cmd', { paths })
+      : Promise.resolve(paths.map(() => ({ exists: true, size_bytes: 0, modified_ms: 0 }))),
   importLocalVideoPath: (path: string) => invoke<ImportedLocalMediaPayload>('import_local_video_path_cmd', { path }),
   importLocalVideoBytes: (fileName: string, bytes: number[]) =>
     invoke<ImportedLocalMediaPayload>('import_local_video_bytes_cmd', { fileName, bytes }),

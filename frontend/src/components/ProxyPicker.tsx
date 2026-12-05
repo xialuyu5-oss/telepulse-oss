@@ -52,7 +52,7 @@ export function ProxyPicker({ value, onChange }: { value: ProxyConfig; onChange:
 
   return (
     <div>
-      <div className="grid grid-cols-4 gap-2" role="radiogroup">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="radiogroup">
         {OPTIONS.map((o) => {
           const active = value.mode === o.mode
           return (
@@ -63,19 +63,19 @@ export function ProxyPicker({ value, onChange }: { value: ProxyConfig; onChange:
               aria-checked={active}
               onClick={() => set({ mode: o.mode })}
               className={cn(
-                'rounded-xl border px-3 py-2.5 text-left transition-[border-color,background-color]',
+                'min-w-0 rounded-xl border px-3 py-2.5 text-left transition-[border-color,background-color]',
                 active ? 'border-accent/60 bg-accent/[0.08] shadow-[0_0_0_1px_rgb(61_142_255/0.3)]' : 'border-line-strong bg-white/[0.02] hover:border-white/20',
               )}
             >
-              <div className={cn('text-body font-medium', active ? 'text-fg' : 'text-fg-2')}>{o.title}</div>
-              <div className="mt-0.5 font-mono text-[10.5px] text-fg-3">{o.mode === 'custom' && active ? `${value.host || '127.0.0.1'}:${value.port || '—'}` : o.sub}</div>
+              <div className={cn('truncate text-body font-medium', active ? 'text-fg' : 'text-fg-2')}>{o.title}</div>
+              <div className="mt-0.5 truncate font-mono text-[10.5px] text-fg-3">{o.mode === 'custom' && active ? `${value.host || '127.0.0.1'}:${value.port || '—'}` : o.sub}</div>
             </button>
           )
         })}
       </div>
 
       {value.mode === 'custom' && (
-        <div className="mt-2.5 grid grid-cols-[132px_1fr_96px] gap-2 animate-slide-down">
+        <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-[156px_minmax(0,1fr)_96px] animate-slide-down">
           <Segmented
             block
             size="sm"

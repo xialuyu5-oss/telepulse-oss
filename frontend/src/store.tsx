@@ -242,6 +242,8 @@ interface Store {
   bridgeAddr: string
   memory: MemoryTelemetry
   diskFreeBytes: number
+  fileMetaById: Record<string, { sizeBytes: number; modifiedMs: number }>
+  refreshingMedia: boolean
   quota: DailyQuotaSnapshot
   quotaOpen: boolean
 
@@ -252,6 +254,7 @@ interface Store {
   parse: (text: string) => void
   importLocalVideo: () => Promise<void>
   importLocalVideoFile: (file: File) => Promise<void>
+  refreshMediaList: (opts?: { silent?: boolean }) => Promise<void>
   syncSaved: () => void
   removeMedia: (id: string) => void
   removeManyMedia: (ids: string[]) => void
@@ -435,6 +438,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [linkText, setLinkText] = useState('')
   const [parsing, setParsing] = useState<{ count: number } | null>(null)
   const [syncing, setSyncing] = useState(false)
+  const [refreshingMedia, setRefreshingMedia] = useState(false)
+  const [fileMetaById, setFileMetaById] = useState<Record<string, { sizeBytes: number; modifiedMs: number }>>({})
+  const refreshingMediaRef = useRef(false)
 
   const tasksStoreRef = useRef<TasksStore | null>(null)
   if (!tasksStoreRef.current) tasksStoreRef.current = new TasksStore()
@@ -480,10 +486,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!raw) continue
       const item = descriptorToMediaItem(raw, coverUrls[id], localPaths[id])
       item.fileName = computeDisplayFileName(raw, settings, localPaths[id])
+      const meta = fileMetaById[id]
+      if (meta) {
+        if (meta.sizeBytes > 0) item.sizeBytes = meta.sizeBytes
+        if (meta.modifiedMs > 0) item.modifiedAt = meta.modifiedMs
+      }
       out[id] = item
     }
     return out
-  }, [mediaIds, rawMap, coverUrls, localPaths, settings.filename_pattern, settings.organize_by_source])
+  }, [mediaIds, rawMap, coverUrls, localPaths, fileMetaById, settings.filename_pattern, settings.organize_by_source])
 
   const live = useRef({
     account,
@@ -491,6 +502,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     mediaIds,
     mediaById,
     rawMap,
+    localPaths,
     tasks: tasksStore.snapshot.tasks,
     settings,
     proxy,
@@ -503,6 +515,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     mediaIds,
     mediaById,
     rawMap,
+    localPaths,
     tasks: tasksStore.snapshot.tasks,
     settings,
     proxy,
@@ -665,11 +678,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setMediaIds(ids)
         setCoverUrls(boot.cover_urls || {})
 
-        const lPaths: Record<string, string> = {}
+        const lPaths: Record<string, string> = { ...(boot.local_paths || {}) }
+        const fMeta: Record<string, { sizeBytes: number; modifiedMs: number }> = {}
         const restoredTasks: DownloadTask[] = boot.ui_state.tasks
           .filter((t) => rMap[t.media_id])
           .map((t) => {
             if (t.local_path) lPaths[t.media_id] = t.local_path
+            if (t.finished_at) fMeta[t.media_id] = { sizeBytes: t.total || 0, modifiedMs: t.finished_at }
             return {
               id: t.id,
               mediaId: t.media_id,
@@ -689,6 +704,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           })
         setTasks(restoredTasks)
         setLocalPaths(lPaths)
+        setFileMetaById(fMeta)
         setSelectedId(boot.ui_state.selected_id && rMap[boot.ui_state.selected_id] ? boot.ui_state.selected_id : ids[0] ?? null)
         uiSessionEpochRef.current = boot.ui_session_epoch ?? 1
         ownedMediaSeqRef.current = boot.owned_media_seq ?? 0
@@ -1354,14 +1370,163 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const importLocalVideo = async () => {
     try {
-      const picked = await backend.pickLocalVideo(live.current.downloadDir)
-      if (!picked) return
-      showBanner({ tone: 'loading', title: '正在读取本地视频元数据…', detail: picked })
-      const res = await backend.importLocalVideoPath(picked)
+      const pickedList = await backend.pickLocalVideos(live.current.downloadDir)
+      if (!pickedList.length) return
+      showBanner({
+        tone: 'loading',
+        title: pickedList.length === 1 ? '正在读取本地视频元数据…' : `正在批量导入 ${pickedList.length} 个本地视频…`,
+        detail: pickedList[0],
+      })
+      const imported: { descriptor: RustMediaDescriptor; local_path: string; cover_url: string | null; owned_media_seq?: number }[] = []
+      for (const picked of pickedList) {
+        try {
+          const res = await backend.importLocalVideoPath(picked)
+          imported.push(res)
+        } catch {
+          // 跳过单个无法读取的文件，继续导入其余选中视频
+        }
+      }
       dismissBanner()
-      applyImportedLocal(res)
+      if (!imported.length) {
+        pushToast({ kind: 'inline', tone: 'info', title: '未导入任何有效本地视频' })
+        return
+      }
+      if (imported.length === 1) {
+        applyImportedLocal(imported[0])
+        return
+      }
+      for (const res of imported) {
+        noteOwnedMediaSeq(res.owned_media_seq)
+      }
+      const added = upsertResolvedDescriptors(imported.map((r) => r.descriptor))
+      setLocalPaths((prev) => {
+        const next = { ...prev }
+        for (const r of imported) next[r.descriptor.media_id] = r.local_path
+        return next
+      })
+      setCoverUrls((prev) => {
+        const next = { ...prev }
+        for (const r of imported) {
+          if (r.cover_url) next[r.descriptor.media_id] = r.cover_url
+        }
+        return next
+      })
+      setSelectedId(imported[0].descriptor.media_id)
+      setFresh(added)
+      setSourceFilter(null)
+      navigate('workbench')
+      pushToast({
+        kind: 'inline',
+        tone: 'ok',
+        title: `已批量导入 ${imported.length} 个本地视频`,
+        body: imported[0].descriptor.title,
+      })
     } catch (e) {
       showBanner({ tone: 'error', title: '导入本地视频失败', detail: String(e) })
+    }
+  }
+
+  const refreshMediaList = async (opts?: { silent?: boolean }) => {
+    if (refreshingMediaRef.current) return
+    refreshingMediaRef.current = true
+    setRefreshingMedia(true)
+    try {
+      const candidates: { id: string; path: string; isLocalImport: boolean }[] = []
+      const taskByMedia = new Map<string, DownloadTask>()
+      for (const t of live.current.tasks) taskByMedia.set(t.mediaId, t)
+
+      for (const id of live.current.mediaIds) {
+        const m = live.current.mediaById[id]
+        const t = taskByMedia.get(id)
+        if (t && (t.status === 'downloading' || t.status === 'queued')) continue
+        const isLocalImport = id.startsWith('local:') || m?.platform === 'local'
+        const hasLocalCopy =
+          isLocalImport ||
+          t?.status === 'done' ||
+          !!live.current.localPaths[id] ||
+          !!t?.localPath ||
+          !!m?.localPath
+        if (!hasLocalCopy) continue
+        const p =
+          t?.localPath ||
+          live.current.localPaths[id] ||
+          m?.localPath ||
+          (m ? filePath(m, live.current.downloadDir) : '')
+        if (p) candidates.push({ id, path: p, isLocalImport })
+      }
+
+      const removedLocalIds: string[] = []
+      const missingDownloadedIds: string[] = []
+      const presentMeta: Record<string, { sizeBytes: number; modifiedMs: number }> = {}
+
+      if (candidates.length > 0 && backend.isTauri()) {
+        const metas = await backend.checkLocalFilesMeta(candidates.map((c) => c.path))
+        candidates.forEach((c, idx) => {
+          const info = metas[idx]
+          if (!info) return
+          if (info.exists) {
+            presentMeta[c.id] = { sizeBytes: info.size_bytes, modifiedMs: info.modified_ms }
+          } else if (c.isLocalImport) {
+            removedLocalIds.push(c.id)
+          } else {
+            missingDownloadedIds.push(c.id)
+          }
+        })
+      }
+
+      if (Object.keys(presentMeta).length > 0 || removedLocalIds.length > 0 || missingDownloadedIds.length > 0) {
+        setFileMetaById((prev) => {
+          const next = { ...prev, ...presentMeta }
+          for (const id of removedLocalIds) delete next[id]
+          for (const id of missingDownloadedIds) delete next[id]
+          return next
+        })
+      }
+
+      if (removedLocalIds.length > 0) {
+        const dropSet = new Set(removedLocalIds)
+        setMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
+        setSelectedId((cur) => (cur && dropSet.has(cur) ? null : cur))
+        setTasks((prev) => prev.filter((t) => !dropSet.has(t.mediaId)))
+        setLocalPaths((prev) => {
+          const next = { ...prev }
+          for (const id of removedLocalIds) delete next[id]
+          return next
+        })
+        void backend.removeMediaCache(removedLocalIds).catch(() => {})
+      }
+
+      if (missingDownloadedIds.length > 0) {
+        const resetSet = new Set(missingDownloadedIds)
+        setLocalPaths((prev) => {
+          const next = { ...prev }
+          for (const id of missingDownloadedIds) delete next[id]
+          return next
+        })
+        setTasks((prev) => prev.filter((t) => !(resetSet.has(t.mediaId) && t.status === 'done')))
+      }
+
+      if (live.current.downloadDir) {
+        void refreshDiskFree(live.current.downloadDir)
+      }
+
+      const totalChanged = removedLocalIds.length + missingDownloadedIds.length
+      if (totalChanged > 0) {
+        const parts: string[] = []
+        if (removedLocalIds.length > 0) parts.push(`移除 ${removedLocalIds.length} 个已删本地视频`)
+        if (missingDownloadedIds.length > 0) parts.push(`重置 ${missingDownloadedIds.length} 个已删下载状态`)
+        pushToast({ kind: 'inline', tone: 'info', title: '已同步本地文件状态', body: parts.join(' · ') })
+      } else if (!opts?.silent) {
+        pushToast({
+          kind: 'inline',
+          tone: 'ok',
+          title: '媒体列表已是最新',
+          body: candidates.length ? `已校验 ${candidates.length} 个本地文件，均正常存在` : '当前暂无已下载或本地视频',
+        })
+      }
+    } finally {
+      refreshingMediaRef.current = false
+      setRefreshingMedia(false)
     }
   }
 
@@ -1935,6 +2100,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return true
   }
 
+  const initSyncedRef = useRef(false)
+  useEffect(() => {
+    if (!bootstrapped || !backend.isTauri() || initSyncedRef.current) return
+    initSyncedRef.current = true
+    void refreshMediaList({ silent: true })
+  }, [bootstrapped])
+
+  useEffect(() => {
+    if (!bootstrapped || !backend.isTauri()) return
+    let lastFocusSync = 0
+    const onFocus = () => {
+      const now = Date.now()
+      if (now - lastFocusSync < 3000) return
+      lastFocusSync = now
+      void refreshMediaList({ silent: true })
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [bootstrapped])
+
   const value: AppStore = {
     bootstrapped,
     edition,
@@ -1981,6 +2166,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     bridgeAddr,
     memory,
     diskFreeBytes,
+    fileMetaById,
+    refreshingMedia,
     navigate,
     select: setSelectedId,
     setSourceFilter,
@@ -1988,6 +2175,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     parse,
     importLocalVideo,
     importLocalVideoFile,
+    refreshMediaList,
     syncSaved,
     removeMedia,
     removeManyMedia,

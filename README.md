@@ -69,6 +69,13 @@ Compared with the commercial edition, this build removes paid membership, redeem
   - The day rolls at **UTC+8 00:00**. A monotonic watermark detects a clock turned backwards. A truncated or edited vault fails closed and stays locked.
 - **Interface languages.** 21 languages, including right-to-left layout.
 
+## Recent updates
+
+- **Media library refresh & local deletion sync.** Added a manual Refresh action plus startup and throttled window-focus file checks (`check_local_files_meta_cmd`), removing deleted local imports and resetting deleted remote downloads back to unsaved state while restoring persisted `local:*` paths on startup.
+- **Batch local import & multi-dimensional sorting.** Added multi-file local video selection (`pick_local_videos_cmd`), a `Local` filter tab, direct local playback/reveal actions on media cards, and sorting by Date Modified, File Size, Resolution, Duration, and Recent with ascending/descending toggle.
+- **Native Windows Explorer file reveal.** Switched file selection to `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` (with normalized `/select,"..."` fallback) so paths containing spaces, commas, Unicode characters, or `\\?\` prefixes highlight accurately.
+- **Fast deep seeks, resource tuning & UI responsiveness.** Capped open-ended local HTTP `206` Range chunks at `8 MB`, added Chromium/WebView2 process and cache flags (`additionalBrowserArgs`), and fixed `Segmented`/`Modal`/`Row`/`ProxyPicker` overflow at narrow viewports (`1024×640`+).
+
 ## Layout
 
 ```text

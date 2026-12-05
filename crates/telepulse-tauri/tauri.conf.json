@@ -19,7 +19,8 @@
         "decorations": false,
         "resizable": true,
         "center": true,
-        "backgroundColor": "#08090c"
+        "backgroundColor": "#08090c",
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,BackForwardCache,AudioServiceOutOfProcess --renderer-process-limit=1 --disable-background-networking --disable-component-update --no-pings --disk-cache-size=33554432"
       }
     ],
     "security": {

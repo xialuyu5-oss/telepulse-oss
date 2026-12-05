@@ -116,11 +116,11 @@ function Group({ title, children, className }: { title?: string; children: React
 function Row({ label, desc, children }: { label: ReactNode; desc?: ReactNode; children?: ReactNode }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2.5 px-4 py-3.5">
-      <div className="min-w-0 flex-1">
+      <div className="min-w-[200px] flex-1">
         <div className="text-body text-fg">{label}</div>
         {desc && <div className="mt-0.5 text-micro text-fg-3">{desc}</div>}
       </div>
-      {children && <div className="flex shrink-0 flex-wrap items-center gap-2">{children}</div>}
+      {children && <div className="flex max-w-full flex-wrap items-center gap-2">{children}</div>}
     </div>
   )
 }
@@ -159,7 +159,7 @@ function General() {
   }
 
   const themes: { id: typeof theme; label: string; icon: LucideIcon; soon?: boolean }[] = [
-    { id: 'dark', label: '深色（Obsidian Studio）', icon: Moon },
+    { id: 'dark', label: '深色 Obsidian', icon: Moon },
     { id: 'light', label: '浅色', icon: Sun, soon: true },
     { id: 'system', label: '跟随系统', icon: Monitor, soon: true },
   ]
@@ -193,8 +193,8 @@ function General() {
                 </div>
               </div>
               <div className="flex items-center gap-2 border-t border-line bg-surface px-3 py-2 text-body text-fg">
-                <Icon size={14} className="text-fg-3" />
-                {label}
+                <Icon size={14} className="shrink-0 text-fg-3" />
+                <span className="min-w-0 truncate">{label}</span>
                 {soon ? (
                   <Chip size="xs" className="ml-auto">
                     即将推出
@@ -688,7 +688,7 @@ function DownloadsSection() {
             value={s.settings.filename_pattern || '{title}'}
             onChange={(v) => s.updateSettings({ filename_pattern: v })}
             options={[
-              { value: '{title}', label: '视频标题（超长省略…）' },
+              { value: '{title}', label: '视频标题' },
               { value: '[{source}] {title}', label: '[来源] 标题' },
               { value: '{id}_{title}', label: 'ID_标题' },
               { value: '{fileName}', label: '原文件名' },

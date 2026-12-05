@@ -36,9 +36,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use system_ops::{
-    detect_local_proxies, detect_players, get_disk_free_bytes, launch_player, open_external_url,
-    read_home_dc, read_resume_bitmap, reveal_in_explorer, test_proxy_connection, DetectedPlayer,
-    DetectedProxy, ProxyTestResult, ResumeBitmapInfo,
+    check_local_files_meta, detect_local_proxies, detect_players, get_disk_free_bytes,
+    launch_player, open_external_url, read_home_dc, read_resume_bitmap, reveal_in_explorer,
+    test_proxy_connection, DetectedPlayer, DetectedProxy, LocalFileMeta, ProxyTestResult,
+    ResumeBitmapInfo,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio_util::sync::CancellationToken;
@@ -304,6 +305,7 @@ struct BootstrapPayload {
     detected_players: Vec<DetectedPlayer>,
     disk_free_bytes: u64,
     cover_urls: HashMap<String, String>,
+    local_paths: HashMap<String, String>,
     multi_platform: MultiPlatformStatus,
     quota: DailyQuotaSnapshot,
 }
@@ -555,6 +557,7 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
     }
 
     let mut cover_urls = HashMap::new();
+    let mut local_paths = HashMap::new();
     for m in &ui_state.media_items {
         let bucket = media_bucket_key(&m.media_id.0);
         let cache_dir = state.media_server.thumb_root().join(&bucket);
@@ -563,6 +566,9 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
                 m.media_id.0.clone(),
                 state.media_server.thumb_url(&bucket, cover_name),
             );
+        }
+        if let Some(p) = state.owned_media.resolve_path_for_media_id(&m.media_id.0) {
+            local_paths.insert(m.media_id.0.clone(), p.to_string_lossy().to_string());
         }
     }
 
@@ -606,6 +612,7 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
         detected_players,
         disk_free_bytes,
         cover_urls,
+        local_paths,
         multi_platform,
         quota,
     })
@@ -762,6 +769,48 @@ async fn pick_cookies_file(initial: Option<String>) -> Result<Option<String>, St
 #[tauri::command]
 async fn pick_cookies_file(_initial: Option<String>) -> Result<Option<String>, String> {
     Ok(None)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+async fn pick_local_videos_cmd(
+    initial: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .add_filter("视频文件", &["mp4", "mkv", "mov", "webm", "m4v", "avi", "ts", "flv"]);
+    if let Some(dir) = initial {
+        let p = Path::new(&dir);
+        if p.exists() {
+            dialog = dialog.set_directory(p);
+        }
+    }
+    let picked = dialog.pick_files().await.unwrap_or_default();
+    let mut out = Vec::with_capacity(picked.len());
+    if !picked.is_empty() {
+        let mut guard = state
+            .user_picked_paths
+            .lock()
+            .expect("user_picked_paths lock");
+        for handle in picked {
+            let canonical = std::fs::canonicalize(handle.path())
+                .unwrap_or_else(|_| handle.path().to_path_buf());
+            guard.insert(canonical);
+            out.push(handle.path().to_string_lossy().to_string());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+async fn pick_local_videos_cmd(_initial: Option<String>) -> Result<Vec<String>, String> {
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+fn check_local_files_meta_cmd(paths: Vec<String>) -> Vec<LocalFileMeta> {
+    check_local_files_meta(&paths)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2860,6 +2909,8 @@ pub fn run() {
             pick_executable,
             pick_cookies_file,
             pick_local_video_cmd,
+            pick_local_videos_cmd,
+            check_local_files_meta_cmd,
             import_local_video_path_cmd,
             import_local_video_bytes_cmd,
             begin_import_local_video_cmd,

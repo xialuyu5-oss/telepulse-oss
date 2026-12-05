@@ -1,10 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUpDown, Check, CheckSquare, Download, FolderUp, Loader2, SearchX, Trash2, Users, X } from 'lucide-react'
+import {
+  ArrowDownWideNarrow,
+  ArrowUpDown,
+  ArrowUpNarrowWide,
+  Check,
+  CheckSquare,
+  Download,
+  FolderUp,
+  Loader2,
+  RefreshCw,
+  SearchX,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react'
 import { StatusBanner } from '@/components/StatusBanner'
-import { Button, Dropdown, MenuItem, Segmented } from '@/components/ui'
+import { Button, Dropdown, IconButton, MenuItem, Segmented } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { detectLinks, platformDisplayName } from '@/lib/platforms'
-import { isTypingTarget } from '@/lib/utils'
+import { cn, isTypingTarget } from '@/lib/utils'
 import { useAppStore } from '@/store'
 import type { PlatformId } from '@/types'
 import { EmptyState } from './EmptyState'
@@ -12,19 +26,23 @@ import { Inspector } from './Inspector'
 import { LinkBar } from './LinkBar'
 import { MediaCard } from './MediaCard'
 
-type StatusFilter = 'all' | 'todo' | 'active' | 'done'
-type Sort = 'recent' | 'size' | 'duration'
+type StatusFilter = 'all' | 'local' | 'todo' | 'active' | 'done'
+type Sort = 'recent' | 'date' | 'size' | 'resolution' | 'duration'
+type SortDir = 'desc' | 'asc'
 
 export function Workbench() {
   const s = useAppStore()
   const { locale, t } = useI18n()
   const sortLabels: Record<Sort, string> = {
     recent: t('wb.sortRecent'),
+    date: t('wb.sortDate'),
     size: t('wb.sortSize'),
+    resolution: t('wb.sortResolution'),
     duration: t('wb.sortDuration'),
   }
   const [status, setStatus] = useState<StatusFilter>('all')
   const [sort, setSort] = useState<Sort>('recent')
+  const [sortDir, setSortDir] = useState<SortDir>('desc')
   const [selectMode, setSelectMode] = useState(false)
   const [batchSelected, setBatchSelected] = useState<Set<string>>(() => new Set())
 
@@ -64,15 +82,40 @@ export function Workbench() {
     if (status !== 'all') {
       list = list.filter((m) => {
         const t = s.taskFor(m.id)
-        if (status === 'todo') return !t
+        const isLocal = m.platform === 'local' || m.id.startsWith('local:') || (!t && !!m.localPath)
+        if (status === 'local') return isLocal
+        if (status === 'todo') return !t && !isLocal
         if (status === 'done') return t?.status === 'done'
         return !!t && t.status !== 'done'
       })
     }
-    if (sort === 'size') list = [...list].sort((a, b) => b.sizeBytes - a.sizeBytes)
-    if (sort === 'duration') list = [...list].sort((a, b) => b.duration - a.duration)
+    const dir = sortDir === 'asc' ? 1 : -1
+    if (sort === 'recent') {
+      if (sortDir === 'asc') list = [...list].reverse()
+    } else {
+      list = [...list].sort((a, b) => {
+        if (sort === 'size') {
+          const sa = s.fileMetaById[a.id]?.sizeBytes || a.sizeBytes
+          const sb = s.fileMetaById[b.id]?.sizeBytes || b.sizeBytes
+          return (sa - sb) * dir
+        }
+        if (sort === 'date') {
+          const ta = s.taskFor(a.id)
+          const tb = s.taskFor(b.id)
+          const da = a.modifiedAt || s.fileMetaById[a.id]?.modifiedMs || ta?.finishedAt || ta?.createdAt || 0
+          const db = b.modifiedAt || s.fileMetaById[b.id]?.modifiedMs || tb?.finishedAt || tb?.createdAt || 0
+          return (da - db) * dir
+        }
+        if (sort === 'resolution') {
+          const ra = a.width * a.height * 1000 + a.height * 10 + a.fps
+          const rb = b.width * b.height * 1000 + b.height * 10 + b.fps
+          return (ra - rb) * dir
+        }
+        return (a.duration - b.duration) * dir
+      })
+    }
     return list
-  }, [s.mediaIds, s.mediaById, s.sourceFilter, status, sort, s.tasksStructureKey])
+  }, [s.mediaIds, s.mediaById, s.sourceFilter, s.fileMetaById, status, sort, sortDir, s.tasksStructureKey])
 
   const empty = !s.mediaIds.length && !s.parsing
   const matchedSource = s.sourceFilter
@@ -119,6 +162,17 @@ export function Workbench() {
                 </span>
               )}
               <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={s.refreshingMedia}
+                  onClick={() => void s.refreshMediaList()}
+                  data-refresh-media
+                  title={t('wb.refreshTitle')}
+                >
+                  <RefreshCw size={13} className={cn(s.refreshingMedia && 'animate-spin')} />
+                  {t('wb.refresh')}
+                </Button>
                 <Button size="sm" variant="subtle" icon={Users} onClick={s.openChatBrowser}>
                   {t('wb.sniffChats')}
                 </Button>
@@ -144,35 +198,45 @@ export function Workbench() {
                   onChange={setStatus}
                   options={[
                     { value: 'all', label: t('wb.all') },
+                    { value: 'local', label: t('wb.local') },
                     { value: 'todo', label: t('wb.todo') },
                     { value: 'active', label: t('wb.active') },
                     { value: 'done', label: t('wb.done') },
                   ]}
                 />
-                <Dropdown
-                  width={168}
-                  trigger={({ toggle }) => (
-                    <Button size="sm" variant="ghost" icon={ArrowUpDown} onClick={toggle}>
-                      {sortLabels[sort]}
-                    </Button>
-                  )}
-                >
-                  {(close) =>
-                    (Object.keys(sortLabels) as Sort[]).map((k) => (
-                      <MenuItem
-                        key={k}
-                        active={sort === k}
-                        trailing={sort === k ? <Check size={14} className="text-accent-fg" /> : undefined}
-                        onClick={() => {
-                          setSort(k)
-                          close()
-                        }}
-                      >
-                        {sortLabels[k]}
-                      </MenuItem>
-                    ))
-                  }
-                </Dropdown>
+                <div className="flex items-center gap-0.5">
+                  <Dropdown
+                    width={168}
+                    trigger={({ toggle }) => (
+                      <Button size="sm" variant="ghost" icon={ArrowUpDown} onClick={toggle}>
+                        {sortLabels[sort]}
+                      </Button>
+                    )}
+                  >
+                    {(close) =>
+                      (Object.keys(sortLabels) as Sort[]).map((k) => (
+                        <MenuItem
+                          key={k}
+                          active={sort === k}
+                          trailing={sort === k ? <Check size={14} className="text-accent-fg" /> : undefined}
+                          onClick={() => {
+                            setSort(k)
+                            close()
+                          }}
+                        >
+                          {sortLabels[k]}
+                        </MenuItem>
+                      ))
+                    }
+                  </Dropdown>
+                  <IconButton
+                    size="xs"
+                    icon={sortDir === 'desc' ? ArrowDownWideNarrow : ArrowUpNarrowWide}
+                    label={sortDir === 'desc' ? '降序 / Desc' : '升序 / Asc'}
+                    tooltipSide="left"
+                    onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
+                  />
+                </div>
               </div>
             </div>
             <div className="touch-scroll relative flex-1 overflow-y-auto px-3.5 pt-1 pb-6 sm:px-6">

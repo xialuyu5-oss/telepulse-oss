@@ -336,7 +336,7 @@ export function Segmented<T extends string | number>({
   return (
     <div
       role="radiogroup"
-      className={cn('inline-flex items-center gap-0.5 rounded-lg border border-line bg-white/[0.035] p-0.5', block && 'flex w-full', className)}
+      className={cn('inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-line bg-white/[0.035] p-0.5', block && 'flex w-full', className)}
     >
       {options.map((o) => {
         const active = o.value === value
@@ -350,9 +350,9 @@ export function Segmented<T extends string | number>({
             disabled={o.disabled}
             onClick={() => onChange(o.value)}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap transition-[background-color,color,box-shadow] duration-150 disabled:pointer-events-none disabled:opacity-35',
+              'inline-flex min-w-0 items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap transition-[background-color,color,box-shadow] duration-150 disabled:pointer-events-none disabled:opacity-35',
               size === 'xs' ? 'h-6 px-2 text-micro' : size === 'sm' ? 'h-7 px-2.5 text-xs' : 'h-8 px-3 text-body',
-              block && 'flex-1',
+              block && 'min-w-fit flex-1',
               active
                 ? 'bg-hover text-fg shadow-[0_1px_2px_rgb(0_0_0/0.45),inset_0_0_0_1px_rgb(255_255_255/0.08)]'
                 : 'text-fg-3 hover:text-fg-2',
@@ -645,7 +645,7 @@ export function Modal({
           'relative flex max-h-full flex-col overflow-hidden rounded-2xl border border-line-strong bg-[#111318] shadow-[0_30px_90px_-12px_rgb(0_0_0/0.85),inset_0_1px_0_rgb(255_255_255/0.05)] animate-pop-in',
           className,
         )}
-        style={{ width }}
+        style={{ width: `min(${width}px, calc(100vw - 32px))` }}
       >
         {children}
       </div>

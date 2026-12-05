@@ -181,6 +181,29 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
   const { locale, t } = useI18n()
   const isZh = locale.startsWith('zh')
   const qPos = useQueuePosition(task?.status === 'queued' ? task.id : undefined)
+  if (!task && (media.localPath || media.platform === 'local')) {
+    const localTarget = media.localPath || filePath(media, s.downloadDir)
+    return (
+      <div className="flex h-7 items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 text-micro font-medium text-accent-fg">
+          <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+          {t('card.localVideo')}
+        </span>
+        <div className="flex items-center gap-0.5">
+          <Button size="xs" variant="subtle" icon={Play} onClick={stop(() => s.playMedia(media))}>
+            {isZh ? '播放' : 'Play'}
+          </Button>
+          <IconButton
+            size="xs"
+            icon={FolderOpen}
+            label={isZh ? '打开所在文件夹' : 'Open Folder'}
+            tooltipSide="left"
+            onClick={stop(() => s.reveal(localTarget))}
+          />
+        </div>
+      </div>
+    )
+  }
   if (!task) {
     return (
       <div className="flex h-7 items-center justify-between gap-2">
@@ -262,7 +285,8 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
               size="xs"
               icon={FolderOpen}
               label={isZh ? '打开所在文件夹' : 'Open Folder'}
-              onClick={stop(() => s.reveal(task.localPath || filePath(media, s.downloadDir)))}
+              tooltipSide="left"
+              onClick={stop(() => s.reveal(task.localPath || media.localPath || filePath(media, s.downloadDir)))}
             />
           </div>
         </div>
