@@ -1,0 +1,397 @@
+import { useEffect, useMemo, useState } from 'react'
+import {
+  Bookmark,
+  Check,
+  Download,
+  Loader2,
+  Megaphone,
+  Play,
+  QrCode,
+  RefreshCw,
+  Search,
+  Shield,
+  Users,
+} from 'lucide-react'
+import { Button, Chip, Modal, ModalFooter, ModalHeader, Segmented, TextInput } from '@/components/ui'
+import { backend, type RustMediaDescriptor } from '@/lib/backend'
+import { formatBytes, formatClock } from '@/lib/format'
+import { cn } from '@/lib/utils'
+import { useAppStore } from '@/store'
+import type { JoinedChatSummary } from '@/types'
+
+export function ChatBrowserModal() {
+  const s = useAppStore()
+  const open = s.chatBrowserOpen
+  const [chats, setChats] = useState<JoinedChatSummary[]>([])
+  const [chatsLoading, setChatsLoading] = useState(false)
+  const [chatQuery, setChatQuery] = useState('')
+  const [activeChatId, setActiveChatId] = useState<number>(0)
+
+  const [limit, setLimit] = useState(80)
+  const [minSizeMb, setMinSizeMb] = useState(0)
+  const [keyword, setKeyword] = useState('')
+
+  const [scanning, setScanning] = useState(false)
+  const [videos, setVideos] = useState<RustMediaDescriptor[]>([])
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [error, setError] = useState<string | null>(null)
+
+  const loadChats = async () => {
+    if (!s.account) return
+    setChatsLoading(true)
+    setError(null)
+    try {
+      const list = await backend.listJoinedChats()
+      setChats(list)
+      const firstGroup = list.find((c) => c.chat_id !== 0) ?? list[0]
+      if (firstGroup) {
+        setActiveChatId(firstGroup.chat_id)
+        void scanChat(firstGroup.chat_id, limit, minSizeMb, keyword)
+      }
+    } catch (e) {
+      setError(String(e).replace(/^AUTH_REQUIRED::/, ''))
+    } finally {
+      setChatsLoading(false)
+    }
+  }
+
+  const scanChat = async (cid: number, lim = limit, minMb = minSizeMb, kw = keyword) => {
+    setScanning(true)
+    setError(null)
+    try {
+      const list = await backend.scanChatVideos({
+        chatId: cid,
+        limit: lim,
+        minSizeMb: minMb,
+        keyword: kw,
+      })
+      setVideos(list)
+      setSelectedIds(new Set())
+    } catch (e) {
+      setVideos([])
+      setError(String(e).replace(/^AUTH_REQUIRED::/, ''))
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!open || !s.account) return
+    if (!chats.length) {
+      void loadChats()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, s.account])
+
+  const filteredChats = useMemo(() => {
+    const q = chatQuery.trim().toLowerCase()
+    if (!q) return chats
+    return chats.filter(
+      (c) =>
+        c.title.toLowerCase().includes(q) ||
+        (c.username && c.username.toLowerCase().includes(q)),
+    )
+  }, [chats, chatQuery])
+
+  const selectedList = useMemo(
+    () => videos.filter((v) => selectedIds.has(v.media_id)),
+    [videos, selectedIds],
+  )
+  const selectedTotalBytes = useMemo(
+    () => selectedList.reduce((acc, v) => acc + v.video.file_size_bytes, 0),
+    [selectedList],
+  )
+
+  const toggleItem = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleAll = () => {
+    if (selectedIds.size === videos.length) {
+      setSelectedIds(new Set())
+    } else {
+      setSelectedIds(new Set(videos.map((v) => v.media_id)))
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={s.closeChatBrowser} width={960}>
+      <ModalHeader
+        icon={
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent-fg">
+            <Users size={18} />
+          </span>
+        }
+        title="Telegram 群组 / 频道视频嗅探器"
+        subtitle="直接浏览已加入的私密群组、公开频道与收藏夹视频，无需回客户端逐条复制链接，支持批量导入与高速下载"
+        onClose={s.closeChatBrowser}
+      />
+
+      {!s.account ? (
+        <div className="flex flex-col items-center justify-center px-8 py-14 text-center">
+          <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-line-strong bg-white/[0.03] text-accent-fg">
+            <QrCode size={26} />
+          </div>
+          <h3 className="mt-4 text-title font-semibold text-fg">扫码验证一次即可浏览全部已加入群组</h3>
+          <p className="mt-1.5 max-w-[460px] text-micro text-fg-3">
+            Telegram 官方协议规定读取私密群组 (`t.me/c/...`)、收藏夹和历史消息列表必须验证账号成员身份；我们已内置免填 API 通道，扫码后即刻解锁。
+          </p>
+          <div className="mt-6 flex items-center gap-3">
+            <Button
+              variant="primary"
+              size="lg"
+              icon={QrCode}
+              onClick={() => {
+                s.closeChatBrowser()
+                void s.quickConnectQr()
+              }}
+            >
+              免填 API 一键扫码解锁
+            </Button>
+            <Button variant="ghost" onClick={s.closeChatBrowser}>
+              先用免登录解析公开/外站链接
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="grid h-[500px] grid-cols-[248px_minmax(0,1fr)] border-t border-line">
+            {/* Left Chat List */}
+            <aside className="flex min-h-0 flex-col border-r border-line bg-panel">
+              <div className="flex items-center gap-1.5 border-b border-line p-2.5">
+                <TextInput
+                  inputSize="sm"
+                  leading={<Search size={13} />}
+                  placeholder="筛选群组/频道…"
+                  value={chatQuery}
+                  onChange={(e) => setChatQuery(e.target.value)}
+                  wrapperClassName="flex-1"
+                />
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon={RefreshCw}
+                  loading={chatsLoading}
+                  onClick={() => void loadChats()}
+                />
+              </div>
+              <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
+                {chatsLoading && !chats.length ? (
+                  <div className="flex items-center justify-center gap-2 py-12 text-micro text-fg-3">
+                    <Loader2 size={14} className="animate-spin" />
+                    加载会话列表…
+                  </div>
+                ) : (
+                  filteredChats.map((c) => {
+                    const active = activeChatId === c.chat_id
+                    const Icon = c.kind === 'saved' ? Bookmark : c.kind === 'channel' ? Megaphone : Users
+                    return (
+                      <button
+                        key={c.chat_id}
+                        type="button"
+                        onClick={() => {
+                          setActiveChatId(c.chat_id)
+                          void scanChat(c.chat_id, limit, minSizeMb, keyword)
+                        }}
+                        className={cn(
+                          'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors',
+                          active ? 'bg-accent/15 text-fg' : 'text-fg-2 hover:bg-white/[0.04] hover:text-fg',
+                        )}
+                      >
+                        <Icon size={14} className={active ? 'shrink-0 text-accent-fg' : 'shrink-0 text-fg-3'} />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium">{c.title}</div>
+                          {c.username && <div className="truncate font-mono text-[10.5px] text-fg-3">@{c.username}</div>}
+                        </div>
+                        {c.is_protected && (
+                          <span title="群组开启了禁止保存/转发（TelePulse 仍可直接下载）">
+                            <Shield size={12} className="shrink-0 text-guard" />
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })
+                )}
+              </div>
+            </aside>
+
+            {/* Right Video Results */}
+            <section className="flex min-h-0 flex-col bg-surface/40">
+              <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5">
+                <TextInput
+                  inputSize="sm"
+                  leading={<Search size={13} />}
+                  placeholder="按标题/文件名筛选…"
+                  value={keyword}
+                  onChange={(e) => setKeyword(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && void scanChat(activeChatId, limit, minSizeMb, keyword)}
+                  wrapperClassName="w-44"
+                />
+                <Segmented
+                  size="xs"
+                  value={minSizeMb}
+                  onChange={(v) => {
+                    setMinSizeMb(v)
+                    void scanChat(activeChatId, limit, v, keyword)
+                  }}
+                  options={[
+                    { value: 0, label: '全部大小' },
+                    { value: 20, label: '>20MB' },
+                    { value: 100, label: '>100MB' },
+                    { value: 500, label: '>500MB' },
+                  ]}
+                />
+                <Segmented
+                  size="xs"
+                  value={limit}
+                  onChange={(v) => {
+                    setLimit(v)
+                    void scanChat(activeChatId, v, minSizeMb, keyword)
+                  }}
+                  options={[
+                    { value: 30, label: '30条' },
+                    { value: 80, label: '80条' },
+                    { value: 150, label: '150条' },
+                  ]}
+                />
+                <span className="flex-1" />
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  icon={RefreshCw}
+                  loading={scanning}
+                  onClick={() => void scanChat(activeChatId, limit, minSizeMb, keyword)}
+                >
+                  扫描视频
+                </Button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-3">
+                {error && (
+                  <div className="mb-2 rounded-lg border border-bad/25 bg-bad/10 px-3 py-2 text-micro text-bad">
+                    {error}
+                  </div>
+                )}
+
+                {scanning ? (
+                  <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-fg-3">
+                    <Loader2 size={20} className="animate-spin text-accent-fg" />
+                    正在拉取群组近期视频元数据…
+                  </div>
+                ) : !videos.length ? (
+                  <div className="flex h-full flex-col items-center justify-center text-center text-xs text-fg-3">
+                    当前筛选条件下未扫描到视频，可点击右上角切换其他群组或放宽大小筛选。
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    {videos.map((v) => {
+                      const checked = selectedIds.has(v.media_id)
+                      return (
+                        <div
+                          key={v.media_id}
+                          onClick={() => toggleItem(v.media_id)}
+                          className={cn(
+                            'flex cursor-pointer items-center gap-3 rounded-xl border px-3 py-2 transition-colors',
+                            checked
+                              ? 'border-accent/45 bg-accent/[0.08]'
+                              : 'border-transparent bg-white/[0.02] hover:bg-white/[0.05]',
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              'flex h-4 w-4 shrink-0 items-center justify-center rounded border',
+                              checked ? 'border-accent bg-accent text-white' : 'border-white/25 bg-black/25',
+                            )}
+                          >
+                            {checked && <Check size={11} strokeWidth={2.5} />}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-body font-medium text-fg">{v.title}</div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-fg-3 tabular-nums">
+                              <span>{v.video.width}×{v.video.height}</span>
+                              <span>·</span>
+                              <span>{formatClock(v.video.duration_secs)}</span>
+                              <span>·</span>
+                              <span>{formatBytes(v.video.file_size_bytes)}</span>
+                              <span>·</span>
+                              <span className="truncate">{v.video.file_name}</span>
+                            </div>
+                          </div>
+                          {v.protection.chat_has_protected_content && (
+                            <Chip tone="guard" size="xs" icon={Shield}>
+                              禁转发
+                            </Chip>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            icon={Play}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              s.importDescriptors([v], false)
+                              const item = s.mediaById[v.media_id]
+                              if (item) {
+                                s.playMedia(item, 'internal')
+                              } else {
+                                window.setTimeout(() => {
+                                  const m = s.mediaById[v.media_id]
+                                  if (m) s.playMedia(m, 'internal')
+                                }, 40)
+                              }
+                            }}
+                          >
+                            预览
+                          </Button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+
+          <ModalFooter>
+            <Button size="sm" variant="ghost" disabled={!videos.length} onClick={toggleAll}>
+              {selectedIds.size === videos.length && videos.length > 0 ? '取消全选' : `全选 (${videos.length})`}
+            </Button>
+            <span className="text-micro text-fg-3 tabular-nums">
+              {selectedList.length > 0
+                ? `已选 ${selectedList.length} 个视频 · 共 ${formatBytes(selectedTotalBytes)}`
+                : `共扫描到 ${videos.length} 个视频`}
+            </span>
+            <span className="flex-1" />
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={!selectedList.length}
+              onClick={() => {
+                s.importDescriptors(selectedList, false)
+                s.closeChatBrowser()
+              }}
+            >
+              仅导入工作台
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              icon={Download}
+              disabled={!selectedList.length}
+              onClick={() => {
+                s.importDescriptors(selectedList, true)
+                s.closeChatBrowser()
+              }}
+            >
+              导入并批量下载 ({selectedList.length})
+            </Button>
+          </ModalFooter>
+        </>
+      )}
+    </Modal>
+  )
+}

@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+
+# Local Telegram & encrypted runtime data (NEVER commit)
+.telepulse_data/
+**/mtproto_session.json
+**/credentials.json
+.tp_oss_vault/
+
+# Frontend dependencies and bundles
+frontend/node_modules/
+frontend/dist/
+crates/telepulse-tauri/gen/android/.gradle/
+crates/telepulse-tauri/gen/android/build/
+crates/telepulse-tauri/gen/android/app/build/
+crates/telepulse-tauri/gen/android/local.properties

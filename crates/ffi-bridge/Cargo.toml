@@ -1,0 +1,15 @@
+[package]
+name = "ffi-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-bus.workspace = true
+core-memory.workspace = true
+core-ports.workspace = true
+core-stream-bridge.workspace = true
+core-telegram.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-util"] }
+tokio-util.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "core-stream-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+core-ports.workspace = true
+futures-util = { version = "0.3", default-features = false }
+getrandom.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
+
+[dev-dependencies]
+core-bus.workspace = true
+core-memory.workspace = true
+core-telegram.workspace = true

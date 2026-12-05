@@ -1,0 +1,560 @@
+//! `system_ops`: 原生桌面系统辅助能力（代理端口探测与测速、播放器扫描与拉起、
+//! 资源管理器定位、磁盘空间读取、`mtproto_session.json` DC 读取、`.resume.json` 位图读取）。
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedProxy {
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyTestResult {
+    pub ok: bool,
+    pub dc: u8,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedPlayer {
+    pub id: String,
+    pub name: String,
+    pub path: Option<String>,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeBitmapInfo {
+    pub total_chunks: usize,
+    pub done_chunks: usize,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub cells: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DiskResumeManifest {
+    total_bytes: u64,
+    chunk_size: usize,
+    done: Vec<bool>,
+}
+
+/// 并发扫描本机常见代理端口（350ms 超时），返回活跃代理端口列表
+pub async fn detect_local_proxies() -> Vec<DetectedProxy> {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return Vec::new();
+    }
+    let candidates: &[(u16, &str, &str)] = &[
+        (7897, "socks5", "Clash Verge"),
+        (7890, "socks5", "Clash"),
+        (10808, "socks5", "v2rayN"),
+        (10809, "http", "v2rayN HTTP"),
+        (7891, "socks5", "Clash SOCKS"),
+        (20170, "socks5", "v2rayA"),
+        (20171, "http", "v2rayA HTTP"),
+    ];
+
+    let mut handles = Vec::with_capacity(candidates.len());
+    for &(port, protocol, label) in candidates {
+        handles.push(tokio::spawn(async move {
+            let addr = format!("127.0.0.1:{port}");
+            match tokio::time::timeout(Duration::from_millis(350), TcpStream::connect(&addr)).await
+            {
+                Ok(Ok(_stream)) => Some(DetectedProxy {
+                    host: "127.0.0.1".into(),
+                    port,
+                    protocol: protocol.into(),
+                    label: label.into(),
+                }),
+                _ => None,
+            }
+        }));
+    }
+
+    let mut found = Vec::new();
+    for h in handles {
+        if let Ok(Some(item)) = h.await {
+            found.push(item);
+        }
+    }
+    found
+}
+
+/// 测试通过指定代理（或直连）访问 Telegram DC5 (`149.154.171.5:443`) 的真实延迟
+pub async fn test_proxy_connection(proxy_url: Option<String>) -> ProxyTestResult {
+    let target_ip: [u8; 4] = [149, 154, 171, 5];
+    let target_port: u16 = 443;
+    let target_str = "149.154.171.5:443";
+
+    let cleaned = proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let started = Instant::now();
+    let res: Result<(), String> = tokio::time::timeout(Duration::from_secs(5), async move {
+        match cleaned {
+            None => {
+                TcpStream::connect(target_str)
+                    .await
+                    .map_err(|e| format!("直连 Telegram 超时或被重置: {e}"))?;
+                Ok(())
+            }
+            Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                let host_port = url
+                    .strip_prefix("http://")
+                    .or_else(|| url.strip_prefix("https://"))
+                    .unwrap_or(&url)
+                    .trim_end_matches('/');
+                let mut stream = TcpStream::connect(host_port)
+                    .await
+                    .map_err(|e| format!("无法连接代理 {host_port}: {e}"))?;
+                let req = format!(
+                    "CONNECT {target_str} HTTP/1.1\r\nHost: {target_str}\r\n\r\n"
+                );
+                stream
+                    .write_all(req.as_bytes())
+                    .await
+                    .map_err(|e| format!("代理握手发送失败: {e}"))?;
+                let mut buf = [0u8; 256];
+                let n = stream
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| format!("代理握手响应读取失败: {e}"))?;
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if !head.contains(" 200 ") {
+                    return Err(format!("HTTP 代理拒绝隧道请求: {}", head.lines().next().unwrap_or("")));
+                }
+                Ok(())
+            }
+            Some(url) => {
+                let host_port = url
+                    .strip_prefix("socks5://")
+                    .or_else(|| url.strip_prefix("socks://"))
+                    .unwrap_or(&url)
+                    .trim_end_matches('/');
+                let mut stream = TcpStream::connect(host_port)
+                    .await
+                    .map_err(|e| format!("无法连接 SOCKS5 代理 {host_port}（端口可能未监听）: {e}"))?;
+                // SOCKS5 问候：VER=5, NMETHODS=1, NOAUTH=0
+                stream
+                    .write_all(&[0x05, 0x01, 0x00])
+                    .await
+                    .map_err(|e| format!("SOCKS5 握手发送失败: {e}"))?;
+                let mut greet = [0u8; 2];
+                stream
+                    .read_exact(&mut greet)
+                    .await
+                    .map_err(|e| format!("SOCKS5 代理无响应: {e}"))?;
+                if greet[0] != 0x05 || greet[1] != 0x00 {
+                    return Err("SOCKS5 代理拒绝免密认证握手".into());
+                }
+                // SOCKS5 CONNECT IPv4 149.154.171.5:443
+                let mut req = Vec::with_capacity(10);
+                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+                req.extend_from_slice(&target_ip);
+                req.extend_from_slice(&target_port.to_be_bytes());
+                stream
+                    .write_all(&req)
+                    .await
+                    .map_err(|e| format!("SOCKS5 CONNECT 发送失败: {e}"))?;
+                let mut reply = [0u8; 10];
+                stream
+                    .read_exact(&mut reply)
+                    .await
+                    .map_err(|e| format!("代理连接 Telegram 超时或中断: {e}"))?;
+                if reply[1] != 0x00 {
+                    return Err(format!("SOCKS5 连接 Telegram 失败（错误码 0x{:02x}）", reply[1]));
+                }
+                Ok(())
+            }
+        }
+    })
+    .await
+    .map_err(|_| "连接 Telegram 超时（5s 无响应）".to_string())
+    .and_then(|inner| inner);
+
+    match res {
+        Ok(()) => ProxyTestResult {
+            ok: true,
+            dc: 5,
+            latency_ms: Some(started.elapsed().as_millis().max(1) as u64),
+            error: None,
+        },
+        Err(err) => ProxyTestResult {
+            ok: false,
+            dc: 5,
+            latency_ms: None,
+            error: Some(err),
+        },
+    }
+}
+
+fn find_in_path(exe_name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+fn first_existing(paths: Vec<PathBuf>) -> Option<String> {
+    paths
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// 扫描本机已安装的桌面播放器，并始终提供“系统默认播放器”作为兜底项
+pub fn detect_players() -> Vec<DetectedPlayer> {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let prog = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let prog86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+
+    let potplayer = find_in_path("PotPlayerMini64.exe")
+        .or_else(|| find_in_path("PotPlayerMini.exe"))
+        .or_else(|| {
+            first_existing(vec![
+                PathBuf::from(&prog).join(r"DAUM\PotPlayer\PotPlayerMini64.exe"),
+                PathBuf::from(&prog86).join(r"DAUM\PotPlayer\PotPlayerMini.exe"),
+                PathBuf::from(&local_app).join(r"DAUM\PotPlayer\PotPlayerMini64.exe"),
+                PathBuf::from(r"D:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe"),
+                PathBuf::from(r"D:\Tools\PotPlayer\PotPlayerMini64.exe"),
+            ])
+        });
+
+    let vlc = find_in_path("vlc.exe").or_else(|| {
+        first_existing(vec![
+            PathBuf::from(&prog).join(r"VideoLAN\VLC\vlc.exe"),
+            PathBuf::from(&prog86).join(r"VideoLAN\VLC\vlc.exe"),
+            PathBuf::from(r"D:\Tools\VLC\vlc.exe"),
+        ])
+    });
+
+    let mpv = find_in_path("mpv.exe").or_else(|| {
+        first_existing(vec![
+            PathBuf::from(&prog).join(r"mpv\mpv.exe"),
+            PathBuf::from(&local_app).join(r"Programs\mpv\mpv.exe"),
+            PathBuf::from(r"D:\Tools\mpv\mpv.exe"),
+            PathBuf::from(r"C:\Tools\mpv\mpv.exe"),
+        ])
+    });
+
+    vec![
+        DetectedPlayer {
+            id: "potplayer".into(),
+            name: "PotPlayer".into(),
+            installed: potplayer.is_some(),
+            path: potplayer,
+        },
+        DetectedPlayer {
+            id: "vlc".into(),
+            name: "VLC".into(),
+            installed: vlc.is_some(),
+            path: vlc,
+        },
+        DetectedPlayer {
+            id: "mpv".into(),
+            name: "MPV".into(),
+            installed: mpv.is_some(),
+            path: mpv,
+        },
+        DetectedPlayer {
+            id: "system".into(),
+            name: "系统默认播放器".into(),
+            installed: true,
+            path: None,
+        },
+    ]
+}
+
+/// 启动桌面播放器或系统默认关联程序播放本地文件或本机 HTTP 206 流地址
+pub fn launch_player(
+    player_id: &str,
+    custom_path: Option<&str>,
+    target: &str,
+) -> Result<(), String> {
+    let custom_valid = custom_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && Path::new(p).is_file())
+        .map(|s| s.to_string());
+
+    let resolved = custom_valid.or_else(|| {
+        detect_players()
+            .into_iter()
+            .find(|p| p.id == player_id && p.installed)
+            .and_then(|p| p.path)
+    });
+
+    if let Some(exe) = resolved {
+        std::process::Command::new(exe)
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("启动播放器失败: {e}"))?;
+        return Ok(());
+    }
+
+    open_with_os_default(target)
+}
+
+#[cfg(target_os = "windows")]
+fn encode_utf16_z(s: &str) -> Result<Vec<u16>, String> {
+    if s.contains('\0') || s.contains('\r') || s.contains('\n') {
+        return Err("目标路径或链接包含非法控制字符".into());
+    }
+    Ok(s.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+pub fn open_with_os_default(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("打开目标为空".into());
+        }
+        let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let target_w = encode_utf16_z(trimmed)?;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_w.as_ptr(),
+                target_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("调用系统默认打开失败 (ShellExecuteW rc={rc})"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("调用 macOS 打开失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = target;
+        Err("移动端请直接使用程序内播放器或系统分享打开".into())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android", target_os = "ios")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("调用系统打开失败: {e}"))?;
+        Ok(())
+    }
+}
+
+pub fn reveal_in_explorer(path_str: &str) -> Result<(), String> {
+    let p = Path::new(path_str);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = p;
+        return Err("移动端文件已保存在应用媒体目录，请在传输列表直接播放或剪辑".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if p.is_file() {
+            std::process::Command::new("explorer")
+                .arg(format!("/select,{}", p.display()))
+                .spawn()
+                .map_err(|e| format!("无法打开资源管理器: {e}"))?;
+        } else {
+            let dir = if p.is_dir() {
+                p.to_path_buf()
+            } else {
+                p.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            };
+            std::process::Command::new("explorer")
+                .arg(dir)
+                .spawn()
+                .map_err(|e| format!("无法打开文件夹: {e}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "ios")))]
+    {
+        let dir = if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or_else(|| Path::new("."))
+        };
+        open_with_os_default(&dir.to_string_lossy())
+    }
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("tg://"))
+    {
+        return Err("仅允许打开 http(s):// 或 tg:// 链接".into());
+    }
+    open_with_os_default(trimmed)
+}
+
+#[cfg(target_os = "windows")]
+pub fn get_disk_free_bytes(path_str: &str) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut target = Path::new(path_str);
+    while !target.exists() {
+        let Some(parent) = target.parent() else {
+            break;
+        };
+        target = parent;
+    }
+    let query_path = if target.exists() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"))
+    };
+
+    let wide: Vec<u16> = query_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok != 0 {
+        avail
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn get_disk_free_bytes(_path_str: &str) -> u64 {
+    0
+}
+
+pub fn read_home_dc(data_dir: &Path) -> u8 {
+    let Ok(raw) = core_ports::fs_persist::read_protected_secret_bytes(&data_dir.join("mtproto_session.json")) else {
+        return 5;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return 5;
+    };
+    val.get("home_dc")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as u8).clamp(1, 5))
+        .unwrap_or(5)
+}
+
+/// 读取 `<download_dir>/<file_name>.resume.json` 并降采样为 N 格真实分片位图
+pub fn read_resume_bitmap(
+    download_dir: &str,
+    file_name: &str,
+    cells: usize,
+) -> Option<ResumeBitmapInfo> {
+    let dir = Path::new(download_dir);
+    let resume_path = dir.join(format!("{file_name}.resume.json"));
+    let txt = std::fs::read_to_string(&resume_path).ok()?;
+    let m: DiskResumeManifest = serde_json::from_str(&txt).ok()?;
+    if m.done.is_empty() || m.total_bytes == 0 {
+        return None;
+    }
+
+    let total_chunks = m.done.len();
+    let done_chunks = m.done.iter().filter(|&&b| b).count();
+    let last_idx = total_chunks.saturating_sub(1);
+    let mut completed_bytes = 0u64;
+    for (idx, &is_done) in m.done.iter().enumerate() {
+        if is_done {
+            if idx == last_idx {
+                let prev = (idx * m.chunk_size) as u64;
+                completed_bytes += m.total_bytes.saturating_sub(prev);
+            } else {
+                completed_bytes += m.chunk_size as u64;
+            }
+        }
+    }
+    completed_bytes = completed_bytes.min(m.total_bytes);
+
+    let cell_count = cells.clamp(24, 384);
+    let mut grid = Vec::with_capacity(cell_count);
+    for c in 0..cell_count {
+        let start = c * total_chunks / cell_count;
+        let end = ((c + 1) * total_chunks / cell_count)
+            .max(start + 1)
+            .min(total_chunks);
+        let all_done = m.done[start..end].iter().all(|&b| b);
+        let any_done = m.done[start..end].iter().any(|&b| b);
+        grid.push(if all_done {
+            2 // 完整完成
+        } else if any_done {
+            1 // 部分分片完成
+        } else {
+            0 // 未下载
+        });
+    }
+
+    Some(ResumeBitmapInfo {
+        total_chunks,
+        done_chunks,
+        completed_bytes,
+        total_bytes: m.total_bytes,
+        cells: grid,
+    })
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::encode_utf16_z;
+
+    #[test]
+    fn windows_os_open_rejects_control_chars_and_null_terminates() {
+        assert!(encode_utf16_z("https://example.com/?a=1&b=2").is_ok());
+        let w = encode_utf16_z("hello").unwrap();
+        assert_eq!(w.last().copied(), Some(0));
+        assert!(encode_utf16_z("bad\0target").is_err());
+        assert!(encode_utf16_z("bad\r\ntarget").is_err());
+    }
+}

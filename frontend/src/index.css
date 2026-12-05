@@ -1,0 +1,235 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-mono: 'Geist Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Noto Sans SC', monospace;
+
+  /* Type scale for a dense desktop tool */
+  --text-micro: 11px;
+  --text-micro--line-height: 15px;
+  --text-body: 13px;
+  --text-body--line-height: 20px;
+  --text-title: 15px;
+  --text-title--line-height: 22px;
+
+  /* Obsidian surfaces, darkest to lightest */
+  --color-canvas: #08090c;
+  --color-panel: #0d0f13;
+  --color-surface: #121419;
+  --color-raised: #181b21;
+  --color-hover: #1e2128;
+  --color-press: #262a33;
+  --color-line: rgb(255 255 255 / 0.065);
+  --color-line-strong: rgb(255 255 255 / 0.11);
+
+  /* Text */
+  --color-fg: #eceef2;
+  --color-fg-2: #a6acb8;
+  --color-fg-3: #6e7480;
+  --color-fg-4: #474c56;
+
+  /* Brand accent: Pulse Azure (single accent for every primary action) */
+  --color-accent: #3d8eff;
+  --color-accent-hi: #5ea2ff;
+  --color-accent-lo: #2a74e0;
+  --color-accent-fg: #8dbdff;
+
+  /* Semantic */
+  --color-ok: #3ccf91;
+  --color-warn: #f2b441;
+  --color-bad: #f2706b;
+  --color-guard: #ad97ff;
+  --color-proto: #d98bff;
+
+  --animate-shimmer: shimmer 1.8s ease-in-out infinite;
+  --animate-fade-in: fade-in 180ms ease-out both;
+  --animate-pop-in: pop-in 240ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  --animate-slide-up: slide-up 320ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  --animate-slide-down: slide-down 220ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  --animate-slide-in-right: slide-in-right 320ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  --animate-stripes: stripes 900ms linear infinite;
+  --animate-sheen: sheen 2.4s ease-in-out infinite;
+  --animate-breathe: breathe 1.6s ease-in-out infinite;
+  --animate-indeterminate: indeterminate 1.4s ease-in-out infinite;
+  --animate-shake: shake 360ms ease-in-out;
+  --animate-ping-slow: ping-slow 2.2s cubic-bezier(0, 0, 0.2, 1) infinite;
+
+  @keyframes shimmer {
+    0% { background-position: 150% 0; }
+    100% { background-position: -50% 0; }
+  }
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes pop-in {
+    from { opacity: 0; transform: translateY(6px) scale(0.985); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes slide-up {
+    from { opacity: 0; transform: translateY(14px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes slide-down {
+    from { opacity: 0; transform: translateY(-6px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes slide-in-right {
+    from { opacity: 0; transform: translateX(24px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes stripes {
+    from { background-position: 0 0; }
+    to { background-position: 16px 0; }
+  }
+  @keyframes sheen {
+    0% { transform: translateX(-120%); }
+    65%, 100% { transform: translateX(320%); }
+  }
+  @keyframes breathe {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+  @keyframes indeterminate {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(400%); }
+  }
+  @keyframes shake {
+    0%, 100% { transform: translateX(0); }
+    25% { transform: translateX(-3px); }
+    75% { transform: translateX(3px); }
+  }
+  @keyframes ping-slow {
+    0% { transform: scale(1); opacity: 0.7; }
+    80%, 100% { transform: scale(2.4); opacity: 0; }
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: var(--color-canvas);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 20px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  ::selection {
+    background: rgb(61 142 255 / 0.35);
+    color: #fff;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(255 255 255 / 0.12) transparent;
+  }
+  :focus-visible {
+    outline: 2px solid rgb(61 142 255 / 0.85);
+    outline-offset: 2px;
+  }
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: none;
+  }
+  img {
+    -webkit-user-drag: none;
+  }
+}
+
+/* Diagonal hatch used for "cut" regions and removed duration */
+@utility hatch {
+  background-image: repeating-linear-gradient(
+    135deg,
+    rgb(255 255 255 / 0.065) 0 1.5px,
+    transparent 1.5px 7px
+  );
+}
+
+/* Animated stripes for queued progress */
+@utility stripes {
+  background-image: linear-gradient(
+    135deg,
+    rgb(255 255 255 / 0.16) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgb(255 255 255 / 0.16) 50%,
+    rgb(255 255 255 / 0.16) 75%,
+    transparent 75%,
+    transparent
+  );
+  background-size: 16px 16px;
+}
+
+@utility no-scrollbar {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Size containment so a child can fit a 16:9 frame into any box */
+@utility size-container {
+  container-type: size;
+}
+@utility fit-video {
+  width: min(100cqw, calc(100cqh * 16 / 9));
+  aspect-ratio: 16 / 9;
+}
+
+@utility dot-grid {
+  background-image: radial-gradient(rgb(255 255 255 / 0.06) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+@utility pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+@utility pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@utility touch-scroll {
+  -webkit-overflow-scrolling: touch;
+  touch-action: manipulation;
+}
+
+@layer components {
+  .range {
+    appearance: none;
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(
+      to right,
+      var(--color-accent) 0,
+      var(--color-accent) var(--p, 0%),
+      rgb(255 255 255 / 0.1) var(--p, 0%)
+    );
+    outline: none;
+  }
+  .range::-webkit-slider-thumb {
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    background: #fff;
+    box-shadow:
+      0 0 0 3px rgb(61 142 255 / 0.35),
+      0 1px 3px rgb(0 0 0 / 0.5);
+  }
+  .range::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: none;
+    border-radius: 999px;
+    background: #fff;
+    box-shadow:
+      0 0 0 3px rgb(61 142 255 / 0.35),
+      0 1px 3px rgb(0 0 0 / 0.5);
+  }
+}

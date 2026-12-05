@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-ports",
+    "crates/core-memory",
+    "crates/core-bus",
+    "crates/core-telegram",
+    "crates/core-stream-bridge",
+    "crates/ffi-bridge",
+    "crates/telepulse-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["TelePulse Contributors"]
+
+[workspace.dependencies]
+tokio = { version = "1.40", default-features = false, features = ["rt", "macros", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+bytes = "1.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+async-trait = "0.1"
+axum = { version = "0.7", features = ["json"] }
+libloading = "0.8"
+getrandom = "0.2"
+base64 = "0.22"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+aws-lc-rs = "1.18"
+dirs = "7.0"
+grammers-client = { version = "0.12.0", features = ["proxy"] }
+grammers-mtsender = { version = "0.12.0", features = ["proxy"] }
+grammers-session = { version = "0.12.0", default-features = false, features = ["serde"] }
+grammers-tl-types = "0.12.0"
+rfd = "0.18"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+core-ports = { path = "crates/core-ports" }
+core-memory = { path = "crates/core-memory" }
+core-bus = { path = "crates/core-bus" }
+core-telegram = { path = "crates/core-telegram" }
+core-stream-bridge = { path = "crates/core-stream-bridge" }
+ffi-bridge = { path = "crates/ffi-bridge" }
+
+[patch.crates-io]
+locate-locale = { path = "vendor-locate-locale" }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

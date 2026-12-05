@@ -1,0 +1,2055 @@
+import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import {
+  authStateToAccount,
+  backend,
+  descriptorToMediaItem,
+  proxyConfigToUrl,
+  proxyUrlToConfig,
+  type AuthEventPayload,
+  type DownloadFailedEvent,
+  type DownloadFinishedEvent,
+  type PersistedTask,
+  type RustAppSettings,
+  type RustAuthState,
+  type RustMediaDescriptor,
+  type SavedConnectionConfig,
+  type ThumbnailReadyEvent,
+  type TransferProgressEvent,
+} from '@/lib/backend'
+import { detectLinks, platformById } from '@/lib/platforms'
+import type {
+  Account,
+  AppEdition,
+  DailyQuotaSnapshot,
+  DetectedPlayer,
+  DetectedProxy,
+  DownloadQuality,
+  DownloadTask,
+  MediaItem,
+  MemoryTelemetry,
+  MultiPlatformStatus,
+  PlayerId,
+  ProxyConfig,
+  ResumeBitmapInfo,
+  TaskStatus,
+} from '@/types'
+
+export type View = 'workbench' | 'downloads' | 'settings'
+export type OnboardingStep = 'platform' | 'config' | 'login' | 'done'
+export type SettingsSection = 'general' | 'accounts' | 'network' | 'downloads' | 'player' | 'about'
+export type BannerTone = 'loading' | 'success' | 'error' | 'warning' | 'info'
+
+export interface UIAction {
+  label: string
+  run: () => void
+}
+export interface Banner {
+  id: number
+  tone: BannerTone
+  title: string
+  detail?: string
+  action?: UIAction
+  sticky?: boolean
+}
+export interface Toast {
+  id: number
+  kind: 'system' | 'inline'
+  title: string
+  body?: string
+  thumb?: string
+  tone?: 'ok' | 'info' | 'bad'
+  actions?: UIAction[]
+}
+export interface ErrorInfo {
+  title: string
+  message: string
+  code?: string
+  log?: string
+  suggestions?: string[]
+  primary?: UIAction
+}
+
+export const PLAYER_NAMES: Record<PlayerId, string> = {
+  potplayer: 'PotPlayer',
+  vlc: 'VLC',
+  mpv: 'MPV',
+  system: '系统默认播放器',
+}
+
+const MAX_TITLE_STEM_CHARS = 36
+
+function splitKnownVideoExt(name: string): [string, string] {
+  const m = name.trim().match(/^(.*)\.(mp4|mkv|mov|webm|avi|flv|m4v|ts|mpg|mpeg|3gp|m3u8|m4a|mp3|gif)$/i)
+  if (m && m[1]) return [m[1], `.${m[2].toLowerCase()}`]
+  return [name.trim(), '.mp4']
+}
+
+function formatTitleStemWithEllipsis(raw: string, maxChars: number): string {
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? ''
+  const sanitized = firstLine
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+/, '')
+    .trim()
+  const preEllipsized = /(?:\u2026|\.{2,})$/.test(sanitized)
+  const body = sanitized.replace(/[\s.\u2026]+$/, '')
+  if (!body) return 'video'
+  const chars = Array.from(body)
+  if (chars.length > maxChars) {
+    const cut = chars.slice(0, maxChars).join('').replace(/[\s._\-\u2026]+$/, '')
+    return `${cut || chars.slice(0, maxChars).join('')}\u2026`
+  }
+  return preEllipsized ? `${body}\u2026` : body
+}
+
+function computeDisplayFileName(
+  raw: RustMediaDescriptor,
+  settings: RustAppSettings,
+  localPath?: string,
+): string {
+  if (localPath) {
+    const base = localPath.split(/[\\/]/).pop()
+    if (base) return base
+  }
+  const [rawStem, ext] = splitKnownVideoExt(raw.video.file_name || 'video.mp4')
+  const titleSrc = raw.title?.trim() ? raw.title : rawStem
+  const titleStem = formatTitleStemWithEllipsis(titleSrc, MAX_TITLE_STEM_CHARS)
+  const origStem = formatTitleStemWithEllipsis(rawStem, 48)
+  const srcLabel = (raw.source_label || '').trim()
+  const srcTag = srcLabel.includes('收藏夹')
+    ? 'Telegram 收藏夹'
+    : srcLabel.replace(/^私密群组\s*/, '').replace(/^公开频道\s*/, '').split(' · ')[0] || '默认分组'
+  const idStr = raw.message_id > 0 ? String(raw.message_id) : 'media'
+
+  switch ((settings.filename_pattern || '{title}').trim()) {
+    case '':
+    case '{title}':
+      return `${titleStem}${ext}`
+    case '[{source}] {title}':
+      return `[${srcTag}] ${titleStem}${ext}`
+    case '{id}_{title}':
+      return `${idStr}_${titleStem}${ext}`
+    case '[{source}] {fileName}':
+      return `[${srcTag}] ${origStem}${ext}`
+    case '{id}_{fileName}':
+      return `${idStr}_${origStem}${ext}`
+    default:
+      return `${origStem}${ext}`
+  }
+}
+
+export const filePath = (m: MediaItem, dir: string) =>
+  m.localPath || `${dir.replace(/[\\/]+$/, '')}\\${m.fileName}`
+
+const DEFAULT_SETTINGS: RustAppSettings = {
+  player: 'potplayer',
+  custom_player_paths: {},
+  notify_on_done: true,
+  open_folder_on_done: false,
+  close_behavior: 'quit',
+  clipboard_watch: true,
+  auto_resume_list: true,
+  filename_pattern: '{title}',
+  naming_schema_version: 2,
+  max_concurrent_tasks: 2,
+  workers_per_task: 8,
+  web_video_quality: '1080',
+  web_proxy_policy: 'auto',
+  web_cookies_browser: 'none',
+  web_cookies_file: '',
+  custom_yt_dlp_path: '',
+  organize_by_source: false,
+  default_play_mode: 'internal',
+  tg_flood_auto_retry: true,
+  language: 'zh-CN',
+}
+
+const DEFAULT_QUOTA: DailyQuotaSnapshot = {
+  daily_limit: 2,
+  daily_used: 0,
+  daily_remaining: 2,
+  day_label: '',
+  reset_hint: '北京时间 00:00 自动重置',
+  encrypted_vault_active: true,
+  status_warning: null,
+}
+
+const DEFAULT_MULTI_PLATFORM: MultiPlatformStatus = {
+  available: false,
+  yt_dlp_path: null,
+  yt_dlp_version: null,
+  ffmpeg_available: false,
+  node_available: false,
+  detected_browsers: [],
+}
+
+const DEFAULT_MEMORY: MemoryTelemetry = {
+  used_bytes: 0,
+  max_budget_bytes: 64 * 1024 * 1024,
+  slab_size_bytes: 512 * 1024,
+  cached_slabs: 0,
+  cache_hits: 0,
+  cache_misses: 0,
+  evictions: 0,
+}
+
+interface Store {
+  bootstrapped: boolean
+  edition: AppEdition
+  platformOs: string
+  isMobileOs: boolean
+  isMobileLayout: boolean
+  mobileInspectorOpen: boolean
+  setMobileInspectorOpen: (open: boolean) => void
+  view: View
+  onboarding: OnboardingStep | null
+  authState: RustAuthState
+  account: Account | null
+  homeDc: number
+  latencyMs: number | null
+  savedConfig: SavedConnectionConfig | null
+  configured: boolean
+  mediaIds: string[]
+  mediaById: Record<string, MediaItem>
+  fresh: string[]
+  selectedId: string | null
+  sourceFilter: string | null
+  linkText: string
+  parsing: { count: number } | null
+  syncing: boolean
+  tasks: DownloadTask[]
+  concurrency: number
+  workersPerTask: number
+  notify: boolean
+  banner: Banner | null
+  dialog: ErrorInfo | null
+  toasts: Toast[]
+  streamSession: { mediaId: string; pip: boolean } | null
+  chatBrowserOpen: boolean
+  settingsSection: SettingsSection
+  proxy: ProxyConfig
+  downloadDir: string
+  player: PlayerId
+  settings: RustAppSettings
+  detectedProxies: DetectedProxy[]
+  detectedPlayers: DetectedPlayer[]
+  multiPlatform: MultiPlatformStatus
+  bridgeAddr: string
+  memory: MemoryTelemetry
+  diskFreeBytes: number
+  quota: DailyQuotaSnapshot
+  quotaOpen: boolean
+
+  navigate: (v: View) => void
+  select: (id: string | null) => void
+  setSourceFilter: (h: string | null) => void
+  setLinkText: (t: string) => void
+  parse: (text: string) => void
+  importLocalVideo: () => Promise<void>
+  importLocalVideoFile: (file: File) => Promise<void>
+  syncSaved: () => void
+  removeMedia: (id: string) => void
+  removeManyMedia: (ids: string[]) => void
+  importDescriptors: (list: RustMediaDescriptor[], autoDownload?: boolean) => void
+  enqueue: (mediaId: string, qualityOverride?: DownloadQuality) => void
+  pause: (id: string) => void
+  resume: (id: string) => void
+  cancel: (id: string) => void
+  prioritize: (id: string) => void
+  removeTask: (id: string) => void
+  pauseAll: () => void
+  startAll: () => void
+  resumeInterrupted: () => void
+  clearDone: () => void
+  setConcurrency: (n: number) => void
+  setWorkersPerTask: (n: number) => void
+  setNotify: (b: boolean) => void
+  updateSettings: (patch: Partial<RustAppSettings>) => void
+  refreshProxies: () => Promise<DetectedProxy[]>
+  refreshPlayers: () => Promise<DetectedPlayer[]>
+  refreshMultiPlatform: () => Promise<MultiPlatformStatus>
+  refreshDiskFree: (dir: string) => Promise<void>
+  trimMemory: () => Promise<void>
+  getResumeBitmapFor: (mediaId: string, fallbackFileName: string, fallbackTitle?: string) => Promise<ResumeBitmapInfo | null>
+  taskFor: (mediaId: string) => DownloadTask | undefined
+  queuePosition: (taskId: string) => number
+  openChatBrowser: () => void
+  closeChatBrowser: () => void
+  quickConnectQr: () => Promise<void>
+  openOnboarding: (step?: OnboardingStep) => void
+  setOnboardingStep: (step: OnboardingStep) => void
+  closeOnboarding: () => void
+  applyAuthResult: (res: AuthEventPayload, latMs?: number) => void
+  connectConfig: (apiId: number, apiHash: string, proxy: ProxyConfig, dir: string) => Promise<AuthEventPayload>
+  finishOnboarding: () => void
+  logout: () => void
+  openSettings: (section?: SettingsSection) => void
+  setSettingsSection: (s: SettingsSection) => void
+  setProxy: (p: ProxyConfig) => void
+  setDownloadDir: (d: string) => void
+  setPlayer: (p: PlayerId) => void
+  showBanner: (b: Omit<Banner, 'id'>) => void
+  dismissBanner: () => void
+  pushToast: (t: Omit<Toast, 'id'>) => void
+  dismissToast: (id: number) => void
+  openDialog: (d: ErrorInfo) => void
+  closeDialog: () => void
+  reveal: (path: string) => void
+  openFile: (m: MediaItem, explicitPath?: string) => void
+  playStream: (m: MediaItem) => void
+  playMedia: (m: MediaItem, forceMode?: 'internal' | 'external', startPip?: boolean) => void
+  setStreamPip: (pip: boolean) => void
+  closeStream: () => void
+  openExternal: (url: string) => void
+  setQuotaOpen: (open: boolean) => void
+  refreshQuota: () => Promise<DailyQuotaSnapshot>
+  applyQuota: (snap: DailyQuotaSnapshot) => void
+}
+
+export type AppStore = Omit<Store, 'tasks'> & { tasksStructureKey: string }
+
+interface TasksSnapshot {
+  tasks: DownloadTask[]
+  byMedia: Map<string, DownloadTask>
+  queuePos: Map<string, number>
+  activeCount: number
+  structureKey: string
+}
+
+function buildTasksSnapshot(tasks: DownloadTask[]): TasksSnapshot {
+  const byMedia = new Map<string, DownloadTask>()
+  const queued: DownloadTask[] = []
+  let activeCount = 0
+  const structParts: string[] = []
+  for (const t of tasks) {
+    byMedia.set(t.mediaId, t)
+    if (t.status === 'downloading' || t.status === 'queued') activeCount++
+    if (t.status === 'queued') queued.push(t)
+    structParts.push(`${t.id}:${t.mediaId}:${t.status}:${t.localPath ?? ''}:${t.error ?? ''}:${t.interrupted ? 1 : 0}`)
+  }
+  queued.sort((a, b) => a.queuedAt - b.queuedAt)
+  const queuePos = new Map<string, number>()
+  queued.forEach((t, i) => queuePos.set(t.id, i + 1))
+  return {
+    tasks,
+    byMedia,
+    queuePos,
+    activeCount,
+    structureKey: structParts.join('|'),
+  }
+}
+
+class TasksStore {
+  snapshot: TasksSnapshot = buildTasksSnapshot([])
+  private listeners = new Set<() => void>()
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  set = (updater: DownloadTask[] | ((prev: DownloadTask[]) => DownloadTask[])) => {
+    const prev = this.snapshot.tasks
+    const next = typeof updater === 'function' ? updater(prev) : updater
+    if (next === prev) return this.snapshot
+    this.snapshot = buildTasksSnapshot(next)
+    for (const l of this.listeners) l()
+    return this.snapshot
+  }
+}
+
+const AppCtx = createContext<AppStore | null>(null)
+const TasksStoreCtx = createContext<TasksStore | null>(null)
+
+export function useAppStore(): AppStore {
+  const s = useContext(AppCtx)
+  if (!s) throw new Error('StoreProvider missing')
+  return s
+}
+
+function useTasksStoreInstance(): TasksStore {
+  const ts = useContext(TasksStoreCtx)
+  if (!ts) throw new Error('StoreProvider missing')
+  return ts
+}
+
+export function useTasks(): DownloadTask[] {
+  const ts = useTasksStoreInstance()
+  return useSyncExternalStore(ts.subscribe, () => ts.snapshot.tasks)
+}
+
+export function useTaskFor(mediaId: string): DownloadTask | undefined {
+  const ts = useTasksStoreInstance()
+  return useSyncExternalStore(ts.subscribe, () => ts.snapshot.byMedia.get(mediaId))
+}
+
+export function useQueuePosition(taskId?: string): number {
+  const ts = useTasksStoreInstance()
+  return useSyncExternalStore(ts.subscribe, () => (taskId ? ts.snapshot.queuePos.get(taskId) ?? 0 : 0))
+}
+
+export function useActiveTaskCount(): number {
+  const ts = useTasksStoreInstance()
+  return useSyncExternalStore(ts.subscribe, () => ts.snapshot.activeCount)
+}
+
+export function useStore(): Store {
+  const app = useAppStore()
+  const tasks = useTasks()
+  return useMemo(() => ({ ...app, tasks }), [app, tasks])
+}
+
+let seq = 100
+const nid = () => ++seq
+
+export function StoreProvider({ children }: { children: ReactNode }) {
+  const [bootstrapped, setBootstrapped] = useState(false)
+  const [edition] = useState<AppEdition>('oss')
+  const [platformOs, setPlatformOs] = useState('windows')
+  const [isMobileOs, setIsMobileOs] = useState(false)
+  const [isCompactViewport, setIsCompactViewport] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth < 1024,
+  )
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false)
+  const [view, setView] = useState<View>('workbench')
+  const [onboarding, setOnboarding] = useState<OnboardingStep | null>(null)
+  const [authState, setAuthState] = useState<RustAuthState>({ state: 'logged_out' })
+  const [homeDc, setHomeDc] = useState(5)
+  const [latencyMs, setLatencyMs] = useState<number | null>(null)
+  const [savedConfig, setSavedConfig] = useState<SavedConnectionConfig | null>(null)
+
+  const [rawMap, setRawMap] = useState<Record<string, RustMediaDescriptor>>({})
+  const [coverUrls, setCoverUrls] = useState<Record<string, string>>({})
+  const [localPaths, setLocalPaths] = useState<Record<string, string>>({})
+  const [mediaIds, setMediaIds] = useState<string[]>([])
+  const [fresh, setFresh] = useState<string[]>([])
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [sourceFilter, setSourceFilter] = useState<string | null>(null)
+  const [linkText, setLinkText] = useState('')
+  const [parsing, setParsing] = useState<{ count: number } | null>(null)
+  const [syncing, setSyncing] = useState(false)
+
+  const tasksStoreRef = useRef<TasksStore | null>(null)
+  if (!tasksStoreRef.current) tasksStoreRef.current = new TasksStore()
+  const tasksStore = tasksStoreRef.current
+  const [tasksStructureKey, setTasksStructureKey] = useState('')
+  const [settings, setSettings] = useState<RustAppSettings>(DEFAULT_SETTINGS)
+  const [proxy, setProxy] = useState<ProxyConfig>({ mode: 'clash', host: '127.0.0.1', port: '7890', protocol: 'socks5' })
+  const [downloadDir, setDownloadDir] = useState('')
+  const [detectedProxies, setDetectedProxies] = useState<DetectedProxy[]>([])
+  const [detectedPlayers, setDetectedPlayers] = useState<DetectedPlayer[]>([])
+  const [multiPlatform, setMultiPlatform] = useState<MultiPlatformStatus>(DEFAULT_MULTI_PLATFORM)
+  const [bridgeAddr, setBridgeAddr] = useState('127.0.0.1:0')
+  const [memory, setMemory] = useState<MemoryTelemetry>(DEFAULT_MEMORY)
+  const [diskFreeBytes, setDiskFreeBytes] = useState(0)
+
+  const [banner, setBanner] = useState<Banner | null>(null)
+  const [dialog, setDialog] = useState<ErrorInfo | null>(null)
+  const [toasts, setToasts] = useState<Toast[]>([])
+  const [streamSession, setStreamSession] = useState<{ mediaId: string; pip: boolean } | null>(null)
+  const [chatBrowserOpen, setChatBrowserOpen] = useState(false)
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
+  const [quota, setQuota] = useState<DailyQuotaSnapshot>(DEFAULT_QUOTA)
+  const [quotaOpen, setQuotaOpen] = useState(false)
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(max-width: 1023px)')
+    const onChange = () => setIsCompactViewport(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  const isMobileLayout = isMobileOs || isCompactViewport
+
+  const account = useMemo(() => authStateToAccount(authState, homeDc), [authState, homeDc])
+  const configured = !!savedConfig
+
+  const mediaById = useMemo(() => {
+    const out: Record<string, MediaItem> = {}
+    for (const id of mediaIds) {
+      const raw = rawMap[id]
+      if (!raw) continue
+      const item = descriptorToMediaItem(raw, coverUrls[id], localPaths[id])
+      item.fileName = computeDisplayFileName(raw, settings, localPaths[id])
+      out[id] = item
+    }
+    return out
+  }, [mediaIds, rawMap, coverUrls, localPaths, settings.filename_pattern, settings.organize_by_source])
+
+  const live = useRef({
+    account,
+    savedConfig,
+    mediaIds,
+    mediaById,
+    rawMap,
+    tasks: tasksStore.snapshot.tasks,
+    settings,
+    proxy,
+    downloadDir,
+    selectedId,
+  })
+  live.current = {
+    account,
+    savedConfig,
+    mediaIds,
+    mediaById,
+    rawMap,
+    tasks: tasksStore.snapshot.tasks,
+    settings,
+    proxy,
+    downloadDir,
+    selectedId,
+  }
+
+  const setTasks = (updater: DownloadTask[] | ((prev: DownloadTask[]) => DownloadTask[])) => {
+    const prevStruct = tasksStore.snapshot.structureKey
+    const snap = tasksStore.set(updater)
+    live.current.tasks = snap.tasks
+    if (snap.structureKey !== prevStruct) {
+      setTasksStructureKey(snap.structureKey)
+    }
+  }
+
+  const lastHistoryAt = useRef<Record<string, number>>({})
+
+  const showBanner = (b: Omit<Banner, 'id'>) => setBanner({ ...b, id: nid() })
+  const dismissBanner = () => setBanner(null)
+  const pushToast = (t: Omit<Toast, 'id'>) => setToasts((ts) => [...ts.slice(-3), { ...t, id: nid() }])
+  const dismissToast = (id: number) => setToasts((ts) => ts.filter((t) => t.id !== id))
+
+  /* ——— 持久化 ui_state（后端会话代次 + 客户端已观测归属序号 + 成功后推进序号 + 失败显式告警） ——— */
+  const canPersistRef = useRef(false)
+  const uiSessionEpochRef = useRef(0)
+  const ownedMediaSeqRef = useRef(0)
+  const saveRevRef = useRef(0)
+  const lastSaveErrToastAt = useRef(0)
+
+  const noteOwnedMediaSeq = (seq?: number | null) => {
+    if (typeof seq === 'number' && Number.isFinite(seq) && seq > ownedMediaSeqRef.current) {
+      ownedMediaSeqRef.current = seq
+    }
+  }
+
+  const persistUiStateNow = () => {
+    if (!canPersistRef.current || !backend.isTauri()) return
+    const items: RustMediaDescriptor[] = []
+    for (const id of live.current.mediaIds) {
+      const d = live.current.rawMap[id]
+      if (d) items.push(d)
+    }
+    const persistedTasks: PersistedTask[] = live.current.tasks.map((t) => ({
+      id: t.id,
+      media_id: t.mediaId,
+      status: t.status,
+      received: t.received,
+      total: t.total,
+      queued_at: t.queuedAt,
+      created_at: t.createdAt,
+      finished_at: t.finishedAt ?? null,
+      resume_at: t.resumeAt ?? null,
+      interrupted: !!t.interrupted,
+      error: t.error ?? null,
+      local_path: t.localPath ?? null,
+    }))
+    const rev = ++saveRevRef.current
+    const epoch = uiSessionEpochRef.current
+    const observedSeq = ownedMediaSeqRef.current
+    void backend
+      .saveUiState(
+        {
+          media_items: items,
+          tasks: persistedTasks,
+          selected_id: live.current.selectedId,
+        },
+        epoch,
+        rev,
+        observedSeq,
+      )
+      .catch((err) => {
+        const now = Date.now()
+        if (now - lastSaveErrToastAt.current > 8_000) {
+          lastSaveErrToastAt.current = now
+          pushToast({
+            kind: 'inline',
+            tone: 'bad',
+            title: '本地列表状态保存失败',
+            body: String(err),
+          })
+        }
+      })
+  }
+
+  const persistTimer = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    if (!bootstrapped || !backend.isTauri()) return
+    window.clearTimeout(persistTimer.current)
+    persistTimer.current = window.setTimeout(persistUiStateNow, 400)
+    return () => window.clearTimeout(persistTimer.current)
+  }, [bootstrapped, mediaIds, rawMap, selectedId, tasksStructureKey])
+
+  useEffect(() => {
+    if (!bootstrapped || !backend.isTauri()) return
+    const hasDownloading = live.current.tasks.some((t) => t.status === 'downloading')
+    if (!hasDownloading) return
+    const iv = window.setInterval(persistUiStateNow, 10_000)
+    return () => window.clearInterval(iv)
+  }, [bootstrapped, tasksStructureKey])
+
+  useEffect(() => {
+    if (!bootstrapped || !backend.isTauri()) return
+    const onUnload = () => persistUiStateNow()
+    window.addEventListener('beforeunload', onUnload)
+    return () => window.removeEventListener('beforeunload', onUnload)
+  }, [bootstrapped])
+
+  /* ——— 启动加载与 Tauri 事件监听 ——— */
+  useEffect(() => {
+    let active = true
+    const unlisteners: (() => void)[] = []
+
+    const init = async () => {
+      if (!backend.isTauri()) {
+        setBootstrapped(true)
+        return
+      }
+      try {
+        const boot = await backend.getBootstrapState()
+        if (!active) return
+
+        setPlatformOs(boot.platform_os || 'windows')
+        setIsMobileOs(!!boot.is_mobile)
+        setAuthState(boot.auth_state)
+        setHomeDc(boot.home_dc)
+        setSavedConfig(boot.saved_config)
+        setBridgeAddr(boot.bridge_addr)
+        setMemory(boot.memory)
+        setSettings(boot.settings)
+        setDetectedProxies(boot.detected_proxies)
+        setDetectedPlayers(boot.detected_players)
+        if (boot.multi_platform) setMultiPlatform(boot.multi_platform)
+        if (boot.quota) setQuota(boot.quota)
+        setDiskFreeBytes(boot.disk_free_bytes)
+
+        const dlDir = boot.saved_config?.download_dir || 'Downloads\\TelePulse OSS'
+        setDownloadDir(dlDir)
+        if (boot.saved_config?.proxy_url) {
+          setProxy(proxyUrlToConfig(boot.saved_config.proxy_url))
+        } else if (boot.detected_proxies.length > 0) {
+          const p0 = boot.detected_proxies[0]
+          setProxy({
+            mode: p0.port === 7890 ? 'clash' : p0.port === 10808 ? 'v2rayn' : 'custom',
+            host: p0.host,
+            port: String(p0.port),
+            protocol: p0.protocol === 'http' ? 'http' : 'socks5',
+          })
+        } else {
+          setProxy(proxyUrlToConfig(null))
+        }
+
+        const rMap: Record<string, RustMediaDescriptor> = {}
+        const ids: string[] = []
+        for (const d of boot.ui_state.media_items) {
+          rMap[d.media_id] = d
+          ids.push(d.media_id)
+        }
+        setRawMap(rMap)
+        setMediaIds(ids)
+        setCoverUrls(boot.cover_urls || {})
+
+        const lPaths: Record<string, string> = {}
+        const restoredTasks: DownloadTask[] = boot.ui_state.tasks
+          .filter((t) => rMap[t.media_id])
+          .map((t) => {
+            if (t.local_path) lPaths[t.media_id] = t.local_path
+            return {
+              id: t.id,
+              mediaId: t.media_id,
+              status: (t.status as TaskStatus) || 'paused',
+              received: t.received,
+              total: t.total,
+              speed: 0,
+              queuedAt: t.queued_at,
+              createdAt: t.created_at,
+              finishedAt: t.finished_at ?? undefined,
+              resumeAt: t.resume_at ?? undefined,
+              interrupted: t.interrupted,
+              error: t.error ?? undefined,
+              localPath: t.local_path ?? undefined,
+              history: [],
+            }
+          })
+        setTasks(restoredTasks)
+        setLocalPaths(lPaths)
+        setSelectedId(boot.ui_state.selected_id && rMap[boot.ui_state.selected_id] ? boot.ui_state.selected_id : ids[0] ?? null)
+        uiSessionEpochRef.current = boot.ui_session_epoch ?? 1
+        ownedMediaSeqRef.current = boot.owned_media_seq ?? 0
+        saveRevRef.current = 0
+        canPersistRef.current = true
+
+        if (boot.saved_config && boot.auth_state.state === 'authorized') {
+          // 后台顺便探测真实代理延迟供顶栏展示
+          void backend.testProxyConnection(boot.saved_config.proxy_url).then((r) => {
+            if (active && r.ok && r.latency_ms) setLatencyMs(r.latency_ms)
+          })
+        }
+      } catch (err) {
+        canPersistRef.current = false
+        if (active) {
+          showBanner({ tone: 'error', title: '初始化核心运行时失败（已冻结自动落盘以保护历史记录）', detail: String(err) })
+        }
+      } finally {
+        if (active) setBootstrapped(true)
+      }
+    }
+
+    void init()
+
+    const bind = <T,>(ev: string, cb: (payload: T) => void) =>
+      backend
+        .on<T>(ev, cb)
+        .then((un) => {
+          if (!active) {
+            un()
+          } else {
+            unlisteners.push(un)
+          }
+        })
+        .catch((err) => {
+          console.error(`[TelePulse] 订阅事件 ${ev} 失败:`, err)
+        })
+
+    void Promise.allSettled([
+      bind<AuthEventPayload>('telepulse://auth-changed', (p) => {
+        if (!active) return
+        setAuthState(p.state)
+        setHomeDc(p.home_dc)
+      }),
+
+      bind<TransferProgressEvent[]>('telepulse://progress-batch', (updates) => {
+        if (!active || !updates.length) return
+        const byMedia = new Map(updates.map((u) => [u.media_id, u]))
+        const now = Date.now()
+        setTasks((prev) => {
+          let changed = false
+          const next = prev.map((t) => {
+            const u = byMedia.get(t.mediaId)
+            if (!u) return t
+            const status: TaskStatus =
+              u.phase === 'completed'
+                ? 'done'
+                : u.phase === 'paused'
+                  ? 'paused'
+                  : u.phase === 'queued'
+                    ? 'queued'
+                    : 'downloading'
+            const spd = status === 'downloading' ? u.speed_bps : 0
+            const newTotal = Math.max(t.total, u.total_bytes)
+            if (
+              t.status === status &&
+              t.received === u.downloaded_bytes &&
+              t.total === newTotal &&
+              t.speed === spd &&
+              t.activeWorkers === u.active_workers
+            ) {
+              return t
+            }
+            changed = true
+            let hist = t.history
+            if (status === 'downloading') {
+              const lastAt = lastHistoryAt.current[t.id] ?? 0
+              if (now - lastAt >= 500) {
+                lastHistoryAt.current[t.id] = now
+                hist = [...t.history.slice(-59), spd]
+              }
+            } else if (status === 'done' || status === 'paused') {
+              delete lastHistoryAt.current[t.id]
+            }
+            return {
+              ...t,
+              status,
+              received: u.downloaded_bytes,
+              total: newTotal,
+              speed: spd,
+              activeWorkers: u.active_workers,
+              startedAt: status === 'downloading' ? t.startedAt ?? now : t.startedAt,
+              finishedAt: status === 'done' ? t.finishedAt ?? now : t.finishedAt,
+              history: hist,
+            }
+          })
+          return changed ? next : prev
+        })
+      }),
+
+      bind<DownloadFinishedEvent>('telepulse://download-finished', (ev) => {
+        if (!active) return
+        noteOwnedMediaSeq(ev.owned_media_seq)
+        setLocalPaths((p) => ({ ...p, [ev.media_id]: ev.path }))
+        if (ev.thumb_url) {
+          setCoverUrls((c) => ({ ...c, [ev.media_id]: ev.thumb_url! }))
+        }
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.mediaId === ev.media_id
+              ? {
+                  ...t,
+                  status: 'done',
+                  received: ev.size_bytes || t.total,
+                  total: ev.size_bytes || t.total,
+                  speed: 0,
+                  interrupted: false,
+                  localPath: ev.path,
+                  finishedAt: Date.now(),
+                }
+              : t,
+          ),
+        )
+        const raw = live.current.rawMap[ev.media_id]
+        const m = live.current.mediaById[ev.media_id]
+        if (raw && m) {
+          const thumb = ev.thumb_url || m.thumb
+          showBanner({
+            tone: 'success',
+            title: `下载完成 · ${m.title}`,
+            detail: ev.path,
+            action: { label: '打开文件夹', run: () => void backend.revealInExplorer(ev.path) },
+          })
+          if (live.current.settings.notify_on_done) {
+            const savedName = ev.path.split(/[\\/]/).pop() || m.fileName
+            pushToast({
+              kind: 'system',
+              title: '下载完成',
+              body: savedName,
+              thumb,
+              actions: [
+                { label: '打开', run: () => void backend.openLocalFile(ev.path) },
+                { label: '打开文件夹', run: () => void backend.revealInExplorer(ev.path) },
+              ],
+            })
+          }
+          if (live.current.settings.open_folder_on_done) {
+            void backend.revealInExplorer(ev.path)
+          }
+        }
+      }),
+
+      bind<DownloadFailedEvent>('telepulse://download-failed', (ev) => {
+        if (!active) return
+        setTasks((prev) =>
+          prev.map((t) => {
+            if (t.mediaId !== ev.media_id) return t
+            if (ev.paused_or_cancelled || t.status === 'paused') {
+              return { ...t, status: 'paused', speed: 0 }
+            }
+            return { ...t, status: 'failed', speed: 0, error: ev.error }
+          }),
+        )
+      }),
+
+      bind<MemoryTelemetry>('telepulse://memory-trimmed', (m) => {
+        if (active) setMemory(m)
+      }),
+
+      bind<ThumbnailReadyEvent>('telepulse://thumbnail-ready', (ev) => {
+        if (!active || !ev.thumb_url) return
+        setCoverUrls((c) => ({ ...c, [ev.media_id]: ev.thumb_url }))
+      }),
+
+      bind<DailyQuotaSnapshot>('telepulse://quota-updated', (q) => {
+        if (active && q) setQuota(q)
+      }),
+    ])
+
+    return () => {
+      active = false
+      unlisteners.forEach((fn) => fn())
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  type ThumbFetchEntry = {
+    status: 'inflight' | 'retryable' | 'permanent_none'
+    attempts: number
+    nextRetryAt: number
+    contextKey: string
+  }
+  const thumbStateRef = useRef<Map<string, ThumbFetchEntry>>(new Map())
+  const [thumbRetryTick, setThumbRetryTick] = useState(0)
+
+  useEffect(() => {
+    if (!bootstrapped || !backend.isTauri()) return
+    const now = Date.now()
+    const MAX_CONCURRENT_THUMB_FETCHES = 6
+    const MAX_LOCAL_ATTEMPTS = 2
+    const MAX_REMOTE_ATTEMPTS = 3
+    const MAX_ERROR_ATTEMPTS = 4
+
+    // 先清理已拿到封面或已不在媒体库中的状态记录
+    const activeIds = new Set(mediaIds)
+    for (const key of Array.from(thumbStateRef.current.keys())) {
+      if (!activeIds.has(key) || coverUrls[key]) {
+        thumbStateRef.current.delete(key)
+      }
+    }
+
+    let inFlightCount = 0
+    for (const entry of thumbStateRef.current.values()) {
+      if (entry.status === 'inflight') inFlightCount += 1
+    }
+
+    const taskLocalPathByMedia = new Map<string, string>()
+    for (const t of live.current.tasks) {
+      if (t.localPath) taskLocalPathByMedia.set(t.mediaId, t.localPath)
+    }
+
+    // 先按实际可处理条件（本地文件 / 已登录 Telegram / 外站直链）过滤，再按并发上限切片（修复 P2 #5）
+    let earliestRetryAt = Infinity
+    const eligible: { id: string; lp: string | null; link: string | null; contextKey: string }[] = []
+    for (const id of mediaIds) {
+      if (coverUrls[id]) continue
+      const lp = localPaths[id] || taskLocalPathByMedia.get(id) || null
+      const raw = rawMap[id]
+      const link = raw?.original_link?.trim() || null
+      const isExtWithLink = id.startsWith('ext:') && !!link
+      if (!lp && !account && !isExtWithLink) continue
+
+      const contextKey = `${lp ?? ''}|${account ? 'auth' : 'anon'}|${link ?? ''}`
+      const prev = thumbStateRef.current.get(id)
+      if (prev && prev.contextKey !== contextKey && prev.status !== 'inflight') {
+        thumbStateRef.current.delete(id)
+      }
+      const cur = thumbStateRef.current.get(id)
+      if (cur) {
+        if (cur.status === 'inflight' || cur.status === 'permanent_none') continue
+        if (cur.status === 'retryable' && now < cur.nextRetryAt) {
+          if (cur.nextRetryAt < earliestRetryAt) earliestRetryAt = cur.nextRetryAt
+          continue
+        }
+      }
+      eligible.push({ id, lp, link, contextKey })
+    }
+
+    const availableSlots = Math.max(0, MAX_CONCURRENT_THUMB_FETCHES - inFlightCount)
+    const batch = eligible.slice(0, availableSlots)
+    for (const item of batch) {
+      const prevAttempts = thumbStateRef.current.get(item.id)?.attempts ?? 0
+      const attemptNo = prevAttempts + 1
+      thumbStateRef.current.set(item.id, {
+        status: 'inflight',
+        attempts: attemptNo,
+        nextRetryAt: 0,
+        contextKey: item.contextKey,
+      })
+      void backend
+        .ensureMediaThumbnail(item.id, item.lp, item.link)
+        .then((url) => {
+          if (url) {
+            thumbStateRef.current.delete(item.id)
+            setCoverUrls((c) => (c[item.id] ? c : { ...c, [item.id]: url }))
+          } else {
+            const maxEmptyAttempts = item.lp ? MAX_LOCAL_ATTEMPTS : MAX_REMOTE_ATTEMPTS
+            if (attemptNo >= maxEmptyAttempts) {
+              thumbStateRef.current.set(item.id, {
+                status: 'permanent_none',
+                attempts: attemptNo,
+                nextRetryAt: 0,
+                contextKey: item.contextKey,
+              })
+            } else {
+              const backoffMs = 5_000 * Math.pow(3, attemptNo - 1)
+              thumbStateRef.current.set(item.id, {
+                status: 'retryable',
+                attempts: attemptNo,
+                nextRetryAt: Date.now() + backoffMs,
+                contextKey: item.contextKey,
+              })
+            }
+          }
+          setThumbRetryTick((t) => t + 1)
+        })
+        .catch(() => {
+          if (attemptNo >= MAX_ERROR_ATTEMPTS) {
+            thumbStateRef.current.set(item.id, {
+              status: 'permanent_none',
+              attempts: attemptNo,
+              nextRetryAt: 0,
+              contextKey: item.contextKey,
+            })
+          } else {
+            const backoffMs = 4_000 * Math.pow(2.5, attemptNo - 1)
+            thumbStateRef.current.set(item.id, {
+              status: 'retryable',
+              attempts: attemptNo,
+              nextRetryAt: Date.now() + backoffMs,
+              contextKey: item.contextKey,
+            })
+          }
+          setThumbRetryTick((t) => t + 1)
+        })
+    }
+
+    if (Number.isFinite(earliestRetryAt)) {
+      const delay = Math.max(500, earliestRetryAt - Date.now())
+      const timer = window.setTimeout(() => setThumbRetryTick((t) => t + 1), delay)
+      return () => window.clearTimeout(timer)
+    }
+  }, [bootstrapped, account, mediaIds, coverUrls, localPaths, rawMap, tasksStructureKey, thumbRetryTick])
+
+  useEffect(() => {
+    if (!banner || banner.sticky || banner.tone === 'loading' || banner.tone === 'error') return
+    const id = banner.id
+    const t = window.setTimeout(() => setBanner((b) => (b?.id === id ? null : b)), 6500)
+    return () => clearTimeout(t)
+  }, [banner])
+
+  useEffect(() => {
+    if (!fresh.length) return
+    const t = window.setTimeout(() => setFresh([]), 9000)
+    return () => clearTimeout(t)
+  }, [fresh])
+
+  const reveal = (path: string) => {
+    void backend.revealInExplorer(path).catch((e) => {
+      pushToast({ kind: 'inline', tone: 'bad', title: '无法打开目录', body: String(e) })
+    })
+  }
+
+  const openFile = (m: MediaItem, explicitPath?: string) => {
+    const p = explicitPath || filePath(m, live.current.downloadDir)
+    void backend.openLocalFile(p).catch((e) => {
+      pushToast({ kind: 'inline', tone: 'bad', title: '无法打开文件', body: String(e) })
+    })
+  }
+
+  const openExternal = (url: string) => {
+    const full = url.startsWith('http') || url.startsWith('tg://') ? url : `https://${url}`
+    void backend.openExternalUrl(full).catch((e) => {
+      pushToast({ kind: 'inline', tone: 'bad', title: '无法打开链接', body: String(e) })
+    })
+  }
+
+  const playStream = (m: MediaItem) => {
+    const pName = PLAYER_NAMES[live.current.settings.player]
+    const raw = live.current.rawMap[m.id]
+    const isSaved = raw?.source_label?.includes('收藏夹') || raw?.original_link?.toLowerCase().includes('tg://saved') || false
+    if (m.localPath || m.loopbackStreamUrl) {
+      const target = m.localPath || m.loopbackStreamUrl!
+      void backend
+        .launchPlayer(live.current.settings.player, target)
+        .then(() => {
+          pushToast({
+            kind: 'inline',
+            tone: 'info',
+            title: `已调用 ${pName} ${m.localPath ? '播放本地文件' : '边下边播'}`,
+            body: target,
+          })
+        })
+        .catch((e) => {
+          pushToast({ kind: 'inline', tone: 'bad', title: `调用 ${pName} 失败`, body: String(e) })
+        })
+      return
+    }
+    pushToast({ kind: 'inline', tone: 'info', title: `正在为 ${pName} 准备边下边播流地址…`, body: m.title })
+    void backend
+      .prepareStreamPlayback({
+        mediaId: m.id,
+        originalLink: raw?.original_link || (m.url ? `https://${m.url}` : ''),
+        isSaved,
+        fileName: m.fileName,
+        localPath: m.localPath ?? null,
+      })
+      .then((res) =>
+        backend.launchPlayer(live.current.settings.player, res.stream_url).then(() => {
+          pushToast({
+            kind: 'inline',
+            tone: 'info',
+            title: `已调用 ${pName} 边下边播`,
+            body: res.stream_url,
+          })
+        }),
+      )
+      .catch((e) => {
+        const msg = String(e)
+        if (handleDailyQuotaError(msg)) return
+        pushToast({ kind: 'inline', tone: 'bad', title: `调用 ${pName} 失败`, body: msg })
+      })
+  }
+
+  const playMedia = (m: MediaItem, forceMode?: 'internal' | 'external', startPip = false) => {
+    const mode = forceMode ?? live.current.settings.default_play_mode ?? 'internal'
+    if (mode === 'external') {
+      playStream(m)
+      return
+    }
+    setStreamSession({ mediaId: m.id, pip: startPip })
+  }
+  const setStreamPip = (pip: boolean) => setStreamSession((prev) => (prev ? { ...prev, pip } : null))
+  const closeStream = () => setStreamSession(null)
+  const openChatBrowser = () => {
+    setChatBrowserOpen(true)
+  }
+  const closeChatBrowser = () => setChatBrowserOpen(false)
+
+  const quickConnectQr = async () => {
+    try {
+      const cfg = live.current.savedConfig
+      if (!cfg?.api_id || !cfg?.api_hash) {
+        pushToast({
+          kind: 'inline',
+          tone: 'info',
+          title: '请先填入个人 Telegram API 凭据',
+          body: '前往 my.telegram.org 申请个人 api_id 与 api_hash 后即可扫码或手机号登录；纯外站/直链解析可直接跳过此步。',
+        })
+        setOnboarding('config')
+        return
+      }
+      let p = live.current.proxy
+      if (p.mode === 'none') {
+        const list = await refreshProxies()
+        if (list.length > 0) {
+          const p0 = list[0]
+          p = {
+            mode: p0.port === 7890 ? 'clash' : p0.port === 10808 ? 'v2rayn' : 'custom',
+            host: p0.host,
+            port: String(p0.port),
+            protocol: p0.protocol === 'http' ? 'http' : 'socks5',
+          }
+        }
+      }
+      const dir = cfg.download_dir || live.current.downloadDir || 'Downloads\\TelePulse'
+      const res = await connectConfig(cfg.api_id, cfg.api_hash, p, dir)
+      if (res.state.state === 'authorized') {
+        setOnboarding(null)
+        pushToast({ kind: 'inline', tone: 'ok', title: 'Telegram 会话已自动连接并就绪' })
+      } else {
+        setOnboarding('login')
+      }
+    } catch (e) {
+      pushToast({ kind: 'inline', tone: 'bad', title: '连接 Telegram 失败，请检查代理或 API 配置', body: String(e) })
+      setOnboarding('config')
+    }
+  }
+
+  /* ——— 导航与弹窗 ——— */
+  const navigate = (v: View) => {
+    setView(v)
+  }
+  const openSettings = (section?: SettingsSection) => {
+    if (section) setSettingsSection(section)
+    setOnboarding(null)
+    navigate('settings')
+  }
+  const openOnboarding = (step?: OnboardingStep) => {
+    if (step) {
+      setOnboarding(step)
+      return
+    }
+    setOnboarding(live.current.savedConfig ? 'login' : 'platform')
+  }
+
+  const inviteError = (url: string): ErrorInfo => ({
+    title: '无法直接解析邀请链接',
+    message: '这是一条群组邀请链接。需先通过该邀请加入目标群组，然后复制具体的视频消息链接才能解析。',
+    code: 'INVITE_LINK_JOIN_REQUIRED',
+    suggestions: [
+      '点击下方按钮在 Telegram 客户端中打开邀请链接并加入群组',
+      '或请群成员把视频转发到你的「收藏夹」，然后点击「同步收藏夹」',
+    ],
+    primary: {
+      label: '在 Telegram 中打开邀请',
+      run: () => openExternal(url),
+    },
+  })
+
+  const showErrorDialogFromMessage = (rawErr: string, hasExternal = false) => {
+    const clean = rawErr
+      .replace(/^AUTH_REQUIRED::/, '')
+      .replace(/^COMPLIANCE_BLOCKED::/, '')
+      .replace(/^INVALID_LINK::/, '')
+      .replace(/^NOT_FOUND::/, '')
+
+    if (!hasExternal && (rawErr.startsWith('AUTH_REQUIRED::') || clean.includes('登录') || clean.includes('游客'))) {
+      showBanner({
+        tone: 'warning',
+        sticky: true,
+        title: '私密/受限 Telegram 视频需扫码验证一次',
+        detail: clean,
+        action: { label: '⚡ 一键扫码连接', run: () => void quickConnectQr() },
+      })
+      return
+    }
+    showBanner({
+      tone: 'error',
+      title: '解析失败',
+      detail: clean,
+      action: {
+        label: '查看详情',
+        run: () =>
+          setDialog({
+            title: '解析视频链接失败',
+            message: clean,
+            code: hasExternal ? 'MULTI_PLATFORM_RESOLVE_ERROR' : 'MTPROTO_RESOLVE_ERROR',
+            suggestions: hasExternal
+              ? [
+                  '海外平台（YouTube / X / TikTok 等）请确保已在「网络与代理」连接本机代理，国内平台保持「智能分流（国内直连）」',
+                  '抖音 / 小红书 / B站高清或受限内容建议在「设置 → 账号与多平台」配置 Firefox Cookies 或 cookies.txt',
+                ]
+              : [
+                  '确认已加入目标私密群组，或公开频道用户名与消息 ID 正确',
+                  '确认本机代理（Clash / v2rayN）正常运行且已在「网络与代理」测通',
+                ],
+            primary: {
+              label: hasExternal ? '前往账号与多平台设置' : '前往网络设置',
+              run: () => openSettings(hasExternal ? 'accounts' : 'network'),
+            },
+          }),
+      },
+    })
+  }
+
+  /* ——— 解析链接 & 同步收藏夹 ——— */
+  const upsertResolvedDescriptors = (list: RustMediaDescriptor[]) => {
+    if (!list.length) return [] as string[]
+    const existingIds = new Set(live.current.mediaIds)
+    const addedIds: string[] = []
+    setRawMap((prev) => {
+      const next = { ...prev }
+      for (const d of list) {
+        next[d.media_id] = d
+      }
+      return next
+    })
+    const orderedIds = list.map((d) => d.media_id)
+    for (const id of orderedIds) {
+      if (!existingIds.has(id)) addedIds.push(id)
+    }
+    setMediaIds((prev) => [...orderedIds, ...prev.filter((id) => !orderedIds.includes(id))])
+    return addedIds
+  }
+
+  const parse = (text: string) => {
+    const links = detectLinks(text)
+    if (!links.length) {
+      showBanner({
+        tone: 'warning',
+        title: '没有识别到链接',
+        detail: '支持粘贴 Telegram 链接、YouTube / X / TikTok 或 B站 / 抖音 / 小红书分享口令。',
+      })
+      return
+    }
+    const ok = links.filter((l) => l.supported)
+    if (!ok.length) {
+      const l = links[0]
+      if (l.kind === 'channel') {
+        showBanner({
+          tone: 'warning',
+          title: '这是频道主页，请粘贴具体的消息链接',
+          detail: `例如 t.me/${l.handle?.slice(1)}/1024 —— 在 Telegram 中右键消息 → 复制消息链接`,
+        })
+      } else {
+        showBanner({
+          tone: 'warning',
+          title: '无法识别的链接',
+          detail: '支持 t.me/... 链接，或以 http:// / https:// 开头的国内外视频链接与分享口令。',
+        })
+      }
+      return
+    }
+
+    if (ok.every((l) => l.kind === 'invite')) {
+      showBanner({
+        tone: 'error',
+        title: '无法直接解析群组邀请链接',
+        detail: '请先加入群组，再复制消息链接解析。',
+        action: { label: '查看详情', run: () => setDialog(inviteError(ok[0].url)) },
+      })
+      return
+    }
+
+    const targets = ok.filter((l) => l.kind !== 'invite')
+    const hasExternal = targets.some((l) => l.platform !== 'telegram')
+
+    setParsing({ count: Math.min(targets.length, 4) })
+    showBanner({
+      tone: 'loading',
+      title: targets.length > 1 ? `正在解析 ${targets.length} 条链接…` : '正在解析视频链接…',
+      detail:
+        targets.length > 1
+          ? '正在并行提取多平台视频元数据与封面'
+          : `${targets[0].url} · ${targets[0].label}`,
+    })
+
+    void (async () => {
+      const allResolved: RustMediaDescriptor[] = []
+      let lastErr: string | null = null
+      for (const l of targets) {
+        try {
+          const items = await backend.resolveLink(l.url)
+          for (const it of items) {
+            if (!allResolved.some((x) => x.media_id === it.media_id)) allResolved.push(it)
+          }
+        } catch (err) {
+          lastErr = String(err)
+        }
+      }
+      setParsing(null)
+
+      if (!allResolved.length) {
+        if (lastErr) {
+          if (handleDailyQuotaError(lastErr)) return
+          showErrorDialogFromMessage(lastErr, hasExternal)
+        } else {
+          showBanner({ tone: 'warning', title: '该消息或页面中未检测到可下载的视频', detail: '请确认链接包含公开或已授权的视频内容。' })
+        }
+        return
+      }
+
+      const added = upsertResolvedDescriptors(allResolved)
+      setFresh(added)
+      setSelectedId(allResolved[0].media_id)
+      setSourceFilter(null)
+      if (added.length) {
+        showBanner({
+          tone: 'success',
+          title: `解析完成 · 新增 ${added.length} 个视频`,
+          detail: allResolved[0].title || allResolved[0].video.file_name,
+        })
+      } else {
+        showBanner({ tone: 'info', title: '该视频已在列表中', detail: '已为你定位到对应条目。' })
+      }
+    })()
+  }
+
+  const applyImportedLocal = (res: {
+    descriptor: RustMediaDescriptor
+    local_path: string
+    cover_url: string | null
+    owned_media_seq?: number
+  }) => {
+    noteOwnedMediaSeq(res.owned_media_seq)
+    upsertResolvedDescriptors([res.descriptor])
+    setLocalPaths((prev) => ({ ...prev, [res.descriptor.media_id]: res.local_path }))
+    if (res.cover_url) {
+      setCoverUrls((prev) => ({ ...prev, [res.descriptor.media_id]: res.cover_url! }))
+    }
+    setSelectedId(res.descriptor.media_id)
+    setFresh([res.descriptor.media_id])
+    setSourceFilter(null)
+    navigate('workbench')
+    pushToast({
+      kind: 'inline',
+      tone: 'ok',
+      title: '已导入本地视频',
+      body: res.descriptor.title,
+    })
+  }
+
+  const importLocalVideo = async () => {
+    try {
+      const picked = await backend.pickLocalVideo(live.current.downloadDir)
+      if (!picked) return
+      showBanner({ tone: 'loading', title: '正在读取本地视频元数据…', detail: picked })
+      const res = await backend.importLocalVideoPath(picked)
+      dismissBanner()
+      applyImportedLocal(res)
+    } catch (e) {
+      showBanner({ tone: 'error', title: '导入本地视频失败', detail: String(e) })
+    }
+  }
+
+  const importLocalVideoFile = async (file: File) => {
+    let uploadId: string | null = null
+    try {
+      const maxBytes = 300 * 1024 * 1024
+      if (file.size <= 0) {
+        showBanner({ tone: 'warning', title: '所选视频文件为空', detail: file.name })
+        return
+      }
+      if (file.size > maxBytes) {
+        showBanner({
+          tone: 'warning',
+          title: '文件过大（移动端单次流式导入上限 300 MB）',
+          detail: '大体积片源建议使用标准直链或局域网共享直接打开播放。',
+        })
+        return
+      }
+      showBanner({ tone: 'loading', title: '正在分块流式导入本地视频…', detail: file.name })
+      uploadId = await backend.beginImportLocalVideo(file.name, file.size)
+      const chunkSize = 2 * 1024 * 1024
+      for (let offset = 0; offset < file.size; offset += chunkSize) {
+        const slice = file.slice(offset, Math.min(offset + chunkSize, file.size))
+        const chunkBuf = await slice.arrayBuffer()
+        await backend.appendImportLocalVideoChunk(uploadId, new Uint8Array(chunkBuf))
+      }
+      // 保留 uploadId 直到 finishImportLocalVideo 真正返回，失败时 catch 仍可向原生层发送 abort 兜底清理（修复 P1 #6）
+      const res = await backend.finishImportLocalVideo(uploadId)
+      uploadId = null
+      dismissBanner()
+      applyImportedLocal(res)
+    } catch (e) {
+      if (uploadId) {
+        void backend.abortImportLocalVideo(uploadId).catch(() => {})
+      }
+      showBanner({ tone: 'error', title: '导入本地视频失败', detail: String(e) })
+    }
+  }
+
+  const syncSaved = () => {
+    if (!live.current.account) {
+      showBanner({
+        tone: 'warning',
+        sticky: true,
+        title: '同步收藏夹需要登录 Telegram 账号',
+        detail: '收藏夹（Saved Messages）属于个人云端隐私数据。',
+        action: { label: '立即登录', run: () => openOnboarding() },
+      })
+      openOnboarding()
+      return
+    }
+    if (syncing) return
+    setSyncing(true)
+    showBanner({ tone: 'loading', title: '正在同步收藏夹 (Saved Messages)…', detail: '读取你转发给自己的视频消息' })
+    void backend
+      .syncSavedMessages()
+      .then((list) => {
+        if (!list.length) {
+          showBanner({ tone: 'info', title: '收藏夹中暂无视频消息', detail: '向自己的 Saved Messages 转发一条视频后即可在此同步' })
+          return
+        }
+        const added = upsertResolvedDescriptors(list)
+        setFresh(added)
+        setSelectedId(list[0].media_id)
+        if (added.length) {
+          showBanner({
+            tone: 'success',
+            title: `收藏夹已同步 · 新增 ${added.length} 个视频`,
+            detail: `本次读取到 ${list.length} 个视频`,
+          })
+        } else {
+          showBanner({ tone: 'success', title: '收藏夹已是最新', detail: `共 ${list.length} 个视频` })
+        }
+      })
+      .catch((err) => showErrorDialogFromMessage(String(err)))
+      .finally(() => setSyncing(false))
+  }
+
+  const cancelAndDropTasksForMediaIds = (dropSet: Set<string>) => {
+    const matching = live.current.tasks.filter((t) => dropSet.has(t.mediaId))
+    for (const t of matching) {
+      if (t.status !== 'done') {
+        const m = live.current.mediaById[t.mediaId]
+        const raw = live.current.rawMap[t.mediaId]
+        void backend.cancelDownload(
+          t.mediaId,
+          raw?.video.file_name ?? m?.fileName,
+          raw?.source_label,
+          raw?.title ?? m?.title,
+        )
+      }
+    }
+    if (matching.length > 0) {
+      setTasks((prev) => prev.filter((t) => !dropSet.has(t.mediaId)))
+    }
+  }
+
+  const removeMedia = (id: string) => {
+    cancelAndDropTasksForMediaIds(new Set([id]))
+    setMediaIds((ids) => ids.filter((i) => i !== id))
+    setSelectedId((s) => (s === id ? null : s))
+    if (id.startsWith('local:')) {
+      setLocalPaths((prev) => {
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }
+    void backend.removeMediaCache([id]).catch(() => {})
+  }
+
+  const removeManyMedia = (ids: string[]) => {
+    if (!ids.length) return
+    const dropSet = new Set(ids)
+    cancelAndDropTasksForMediaIds(dropSet)
+    setMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
+    setSelectedId((cur) => (cur && dropSet.has(cur) ? null : cur))
+    setLocalPaths((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const id of ids) {
+        if (id.startsWith('local:') && id in next) {
+          delete next[id]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+    void backend.removeMediaCache(ids).catch(() => {})
+    pushToast({ kind: 'inline', tone: 'info', title: `已从列表移除 ${ids.length} 个视频` })
+  }
+
+  /* ——— 下载调度与队列 ——— */
+  const startTaskInBackend = (
+    mediaId: string,
+    overrideRaw?: RustMediaDescriptor,
+    qualityOverride?: DownloadQuality,
+  ) => {
+    const raw = overrideRaw ?? live.current.rawMap[mediaId]
+    if (!raw) return
+    const isSaved = raw.source_label.includes('收藏夹') || raw.original_link.toLowerCase().includes('tg://saved')
+    const baseName = raw.video.file_name || 'video.mp4'
+    void backend
+      .startDownload({
+        mediaId,
+        originalLink: raw.original_link || '',
+        isSaved,
+        fileName: baseName,
+        sourceLabel: raw.source_label,
+        title: raw.title,
+        qualityOverride: qualityOverride ?? null,
+      })
+      .catch((e) => {
+        const msg = String(e)
+        if (handleDailyQuotaError(msg)) {
+          setTasks((ts) => ts.filter((t) => t.mediaId !== mediaId))
+          return
+        }
+        setTasks((ts) =>
+          ts.map((t) => (t.mediaId === mediaId ? { ...t, status: 'failed', error: msg } : t)),
+        )
+      })
+  }
+
+  const enqueue = (mediaId: string, qualityOverride?: DownloadQuality) => {
+    if (
+      !mediaId.startsWith('ext:') &&
+      !mediaId.startsWith('direct:') &&
+      !mediaId.startsWith('hls:') &&
+      !mediaId.startsWith('local:') &&
+      !live.current.savedConfig &&
+      !live.current.account
+    ) {
+      if (isMobileLayout) {
+        openOnboarding('login')
+      } else {
+        void quickConnectQr()
+      }
+      return
+    }
+    const existing = live.current.tasks.find((t) => t.mediaId === mediaId)
+    if (existing) {
+      if (existing.status === 'paused' || existing.status === 'failed') {
+        setTasks((ts) =>
+          ts.map((t) =>
+            t.id === existing.id
+              ? { ...t, status: 'queued', queuedAt: Date.now(), interrupted: false, error: undefined }
+              : t,
+          ),
+        )
+        startTaskInBackend(mediaId, undefined, qualityOverride)
+      } else if (existing.status === 'done' && qualityOverride) {
+        // Allow re-downloading in another quality or extracting M4A audio!
+        setTasks((ts) =>
+          ts.map((t) =>
+            t.id === existing.id
+              ? { ...t, status: 'queued', received: 0, speed: 0, queuedAt: Date.now(), error: undefined }
+              : t,
+          ),
+        )
+        startTaskInBackend(mediaId, undefined, qualityOverride)
+      }
+      return
+    }
+    const m = live.current.mediaById[mediaId]
+    if (!m) return
+    const now = Date.now()
+    setTasks((ts) => [
+      {
+        id: `t-${nid()}`,
+        mediaId,
+        status: 'queued',
+        received: 0,
+        total: m.sizeBytes,
+        speed: 0,
+        queuedAt: now,
+        createdAt: now,
+        history: [],
+      },
+      ...ts,
+    ])
+    startTaskInBackend(mediaId, undefined, qualityOverride)
+    pushToast({
+      kind: 'inline',
+      tone: 'ok',
+      title: '已加入多线程下载队列',
+      body: m.title,
+      actions: [{ label: '查看', run: () => navigate('downloads') }],
+    })
+  }
+
+  const importDescriptors = (list: RustMediaDescriptor[], autoDownload = false) => {
+    if (!list.length) return
+    const added = upsertResolvedDescriptors(list)
+    setFresh(added)
+    setSelectedId(list[0].media_id)
+    setSourceFilter(null)
+    navigate('workbench')
+
+    if (!autoDownload) {
+      showBanner({
+        tone: 'success',
+        title: `已导入 ${list.length} 个视频到工作台`,
+        detail: `其中新增 ${added.length} 个视频`,
+      })
+      return
+    }
+
+    const toCreate: DownloadTask[] = []
+    const toResumeIds: string[] = []
+    const startItems: RustMediaDescriptor[] = []
+    const now = Date.now()
+    const existingByMedia = new Map(live.current.tasks.map((t) => [t.mediaId, t]))
+
+    list.forEach((d, idx) => {
+      const ex = existingByMedia.get(d.media_id)
+      if (!ex) {
+        toCreate.push({
+          id: `t-${nid()}`,
+          mediaId: d.media_id,
+          status: 'queued',
+          received: 0,
+          total: d.video.file_size_bytes,
+          speed: 0,
+          queuedAt: now + idx,
+          createdAt: now + idx,
+          history: [],
+        })
+        startItems.push(d)
+      } else if (ex.status === 'paused' || ex.status === 'failed') {
+        toResumeIds.push(ex.id)
+        startItems.push(d)
+      }
+    })
+
+    if (toCreate.length || toResumeIds.length) {
+      const resumeSet = new Set(toResumeIds)
+      setTasks((ts) => [
+        ...toCreate,
+        ...ts.map((t) =>
+          resumeSet.has(t.id)
+            ? {
+                ...t,
+                status: 'queued' as const,
+                queuedAt: Date.now(),
+                interrupted: false,
+                error: undefined,
+              }
+            : t,
+        ),
+      ])
+      for (const d of startItems) {
+        startTaskInBackend(d.media_id, d)
+      }
+    }
+    pushToast({
+      kind: 'inline',
+      tone: 'ok',
+      title: `已导入并开始批量下载 ${startItems.length} 个视频`,
+      actions: [{ label: '下载管理', run: () => navigate('downloads') }],
+    })
+  }
+
+  const pause = (id: string) => {
+    const task = live.current.tasks.find((x) => x.id === id)
+    if (!task) return
+    void backend.pauseDownload(task.mediaId)
+    setTasks((ts) =>
+      ts.map((t) =>
+        t.id === id && (t.status === 'downloading' || t.status === 'queued')
+          ? {
+              ...t,
+              status: 'paused',
+              speed: 0,
+              resumeAt: t.total > 0 ? t.received / t.total : undefined,
+            }
+          : t,
+      ),
+    )
+  }
+
+  const resume = (id: string) => {
+    const task = live.current.tasks.find((x) => x.id === id)
+    if (!task) return
+    setTasks((ts) =>
+      ts.map((t) =>
+        t.id === id && (t.status === 'paused' || t.status === 'failed')
+          ? {
+              ...t,
+              status: 'queued',
+              queuedAt: Date.now(),
+              resumeAt: t.total > 0 && t.received > 0 ? t.received / t.total : t.resumeAt,
+              interrupted: false,
+              error: undefined,
+            }
+          : t,
+      ),
+    )
+    startTaskInBackend(task.mediaId)
+  }
+
+  const cancel = (id: string) => {
+    const t = live.current.tasks.find((x) => x.id === id)
+    if (t) {
+      const m = live.current.mediaById[t.mediaId]
+      const raw = live.current.rawMap[t.mediaId]
+      void backend.cancelDownload(
+        t.mediaId,
+        raw?.video.file_name ?? m?.fileName,
+        raw?.source_label,
+        raw?.title ?? m?.title,
+      )
+      pushToast({ kind: 'inline', tone: 'info', title: '已取消下载并清理临时分片', body: m?.title })
+    }
+    setTasks((ts) => ts.filter((x) => x.id !== id))
+  }
+
+  const removeTask = (id: string) => setTasks((ts) => ts.filter((x) => x.id !== id))
+
+  const prioritize = (id: string) =>
+    setTasks((ts) => ts.map((t) => (t.id === id && t.status === 'queued' ? { ...t, queuedAt: 1 } : t)))
+
+  const pauseAll = () => {
+    const targets = live.current.tasks.filter((t) => t.status === 'downloading' || t.status === 'queued')
+    for (const t of targets) void backend.pauseDownload(t.mediaId)
+    setTasks((ts) =>
+      ts.map((t) =>
+        t.status === 'downloading' || t.status === 'queued'
+          ? { ...t, status: 'paused', speed: 0, resumeAt: t.total > 0 ? t.received / t.total : undefined }
+          : t,
+      ),
+    )
+  }
+
+  const startAll = () => {
+    const targets = live.current.tasks.filter((t) => t.status === 'paused' || t.status === 'failed')
+    setTasks((ts) =>
+      ts.map((t, i) =>
+        t.status === 'paused' || t.status === 'failed'
+          ? {
+              ...t,
+              status: 'queued',
+              queuedAt: Date.now() + i,
+              resumeAt: t.total > 0 && t.received > 0 ? t.received / t.total : t.resumeAt,
+              interrupted: false,
+              error: undefined,
+            }
+          : t,
+      ),
+    )
+    for (const t of targets) startTaskInBackend(t.mediaId)
+  }
+
+  const resumeInterrupted = () => {
+    const targets = live.current.tasks.filter((t) => t.interrupted)
+    setTasks((ts) =>
+      ts.map((t, i) =>
+        t.interrupted
+          ? {
+              ...t,
+              status: 'queued',
+              queuedAt: Date.now() + i,
+              resumeAt: t.total > 0 && t.received > 0 ? t.received / t.total : t.resumeAt,
+              interrupted: false,
+              error: undefined,
+            }
+          : t,
+      ),
+    )
+    for (const t of targets) startTaskInBackend(t.mediaId)
+  }
+
+  const clearDone = () => setTasks((ts) => ts.filter((t) => t.status !== 'done'))
+  const taskFor = (mediaId: string) => tasksStore.snapshot.byMedia.get(mediaId)
+  const queuePosition = (taskId: string) => tasksStore.snapshot.queuePos.get(taskId) ?? 0
+
+  /* ——— 设置与并发控制 ——— */
+  const updateSettings = (patch: Partial<RustAppSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch }
+      void backend.saveAppSettings(next)
+      return next
+    })
+  }
+
+  const setConcurrency = (n: number) => {
+    const clamped = Math.min(5, Math.max(1, n))
+    updateSettings({ max_concurrent_tasks: clamped })
+    void backend.setDownloadConcurrency(clamped, live.current.settings.workers_per_task)
+  }
+
+  const setWorkersPerTask = (w: number) => {
+    const clamped = Math.min(16, Math.max(1, w))
+    updateSettings({ workers_per_task: clamped })
+    void backend.setDownloadConcurrency(live.current.settings.max_concurrent_tasks, clamped)
+  }
+
+  const setNotify = (b: boolean) => updateSettings({ notify_on_done: b })
+  const setPlayer = (p: PlayerId) => updateSettings({ player: p })
+
+  const handleSetProxy = (p: ProxyConfig) => {
+    setProxy(p)
+    const cfg = live.current.savedConfig
+    if (cfg) {
+      const nextCfg = { ...cfg, proxy_url: proxyConfigToUrl(p) }
+      setSavedConfig(nextCfg)
+    }
+  }
+
+  const handleSetDownloadDir = (dir: string) => {
+    setDownloadDir(dir)
+    const cfg = live.current.savedConfig
+    if (cfg) {
+      const nextCfg = { ...cfg, download_dir: dir }
+      setSavedConfig(nextCfg)
+      void backend.connectTelegram(nextCfg).catch(() => {})
+    }
+    void backend.getDiskFreeBytes(dir).then(setDiskFreeBytes).catch(() => {})
+  }
+
+  const refreshProxies = async () => {
+    const list = await backend.detectLocalProxies()
+    setDetectedProxies(list)
+    return list
+  }
+
+  const refreshPlayers = async () => {
+    const list = await backend.detectPlayers()
+    setDetectedPlayers(list)
+    return list
+  }
+
+  const refreshMultiPlatform = async () => {
+    const st = await backend.getMultiPlatformStatus()
+    setMultiPlatform(st)
+    return st
+  }
+
+  const refreshDiskFree = async (dir: string) => {
+    const free = await backend.getDiskFreeBytes(dir)
+    setDiskFreeBytes(free)
+  }
+
+  const trimMemory = async () => {
+    const m = await backend.trimMemory('moderate')
+    setMemory(m)
+    pushToast({ kind: 'inline', tone: 'ok', title: '已释放空闲缓冲分片', body: `当前占用 ${(m.used_bytes / 1048576).toFixed(1)} MB` })
+  }
+
+  const getResumeBitmapFor = (mediaId: string, fallbackFileName: string, fallbackTitle?: string) => {
+    const raw = live.current.rawMap[mediaId]
+    return backend.getResumeBitmap(raw?.video.file_name || fallbackFileName, live.current.downloadDir, {
+      mediaId,
+      sourceLabel: raw?.source_label,
+      title: raw?.title ?? fallbackTitle,
+    })
+  }
+
+  /* ——— 账号与配置连接 ——— */
+  const applyAuthResult = (res: AuthEventPayload, latMs?: number) => {
+    setAuthState(res.state)
+    setHomeDc(res.home_dc)
+    if (latMs !== undefined) setLatencyMs(latMs)
+  }
+
+  const connectConfig = async (apiId: number, apiHash: string, p: ProxyConfig, dir: string) => {
+    const t0 = performance.now()
+    const proxyUrl = proxyConfigToUrl(p)
+    const res = await backend.connectTelegram({
+      api_id: apiId,
+      api_hash: apiHash,
+      proxy_url: proxyUrl,
+      download_dir: dir,
+    })
+    const lat = Math.max(1, Math.round(performance.now() - t0))
+    setSavedConfig({ api_id: apiId, api_hash: apiHash, proxy_url: proxyUrl, download_dir: dir })
+    setProxy(p)
+    setDownloadDir(dir)
+    applyAuthResult(res, lat)
+    void refreshDiskFree(dir)
+    return res
+  }
+
+  const finishOnboarding = () => {
+    setOnboarding(null)
+    setBanner(null)
+    navigate('workbench')
+  }
+
+  const logout = () => {
+    pauseAll()
+    void backend.logoutTelegram().then((res) => {
+      applyAuthResult(res)
+      showBanner({
+        tone: 'warning',
+        sticky: true,
+        title: '已退出登录',
+        detail: '解析私密群组与收藏夹需要重新登录 Telegram，已下载的本地文件与断点不受影响。',
+        action: { label: '重新登录', run: () => openOnboarding('login') },
+      })
+    })
+  }
+
+  const applyQuota = (snap: DailyQuotaSnapshot) => setQuota(snap)
+  const refreshQuota = async () => {
+    if (!backend.isTauri()) return quota
+    const next = await backend.getQuotaStatus()
+    setQuota(next)
+    return next
+  }
+  const handleDailyQuotaError = (rawMsg: string): boolean => {
+    const match = rawMsg.match(/DAILY_LIMIT_(REACHED|CLOCK|TAMPERED)::([\s\S]*)/)
+    if (!match) return false
+    const kind = match[1]
+    const clean = match[2].trim()
+    void refreshQuota()
+    setQuotaOpen(true)
+    const title =
+      kind === 'CLOCK'
+        ? '检测到系统时间回拨'
+        : kind === 'TAMPERED'
+          ? '本地加密配额状态异常'
+          : '今日 2 个视频免费额度已用完'
+    showBanner({
+      tone: 'warning',
+      title,
+      detail: clean,
+      action: { label: '查看额度', run: () => setQuotaOpen(true) },
+    })
+    return true
+  }
+
+  const value: AppStore = {
+    bootstrapped,
+    edition,
+    platformOs,
+    isMobileOs,
+    isMobileLayout,
+    mobileInspectorOpen,
+    setMobileInspectorOpen,
+    view,
+    onboarding,
+    authState,
+    account,
+    homeDc,
+    latencyMs,
+    savedConfig,
+    configured,
+    mediaIds,
+    mediaById,
+    fresh,
+    selectedId,
+    sourceFilter,
+    linkText,
+    parsing,
+    syncing,
+    tasksStructureKey,
+    concurrency: settings.max_concurrent_tasks,
+    workersPerTask: settings.workers_per_task,
+    notify: settings.notify_on_done,
+    banner,
+    dialog,
+    toasts,
+    streamSession,
+    chatBrowserOpen,
+    settingsSection,
+    quota,
+    quotaOpen,
+    proxy,
+    downloadDir,
+    player: settings.player,
+    settings,
+    detectedProxies,
+    detectedPlayers,
+    multiPlatform,
+    bridgeAddr,
+    memory,
+    diskFreeBytes,
+    navigate,
+    select: setSelectedId,
+    setSourceFilter,
+    setLinkText,
+    parse,
+    importLocalVideo,
+    importLocalVideoFile,
+    syncSaved,
+    removeMedia,
+    removeManyMedia,
+    importDescriptors,
+    enqueue,
+    pause,
+    resume,
+    cancel,
+    prioritize,
+    removeTask,
+    pauseAll,
+    startAll,
+    resumeInterrupted,
+    clearDone,
+    setConcurrency,
+    setWorkersPerTask,
+    setNotify,
+    updateSettings,
+    refreshProxies,
+    refreshPlayers,
+    refreshMultiPlatform,
+    refreshDiskFree,
+    trimMemory,
+    getResumeBitmapFor,
+    taskFor,
+    queuePosition,
+    openChatBrowser,
+    closeChatBrowser,
+    quickConnectQr,
+    openOnboarding,
+    setOnboardingStep: setOnboarding,
+    closeOnboarding: () => setOnboarding(null),
+    applyAuthResult,
+    connectConfig,
+    finishOnboarding,
+    logout,
+    openSettings,
+    setSettingsSection,
+    setProxy: handleSetProxy,
+    setDownloadDir: handleSetDownloadDir,
+    setPlayer,
+    showBanner,
+    dismissBanner,
+    pushToast,
+    dismissToast,
+    openDialog: setDialog,
+    closeDialog: () => setDialog(null),
+    reveal,
+    openFile,
+    playStream,
+    playMedia,
+    setStreamPip,
+    closeStream,
+    openExternal,
+    setQuotaOpen,
+    refreshQuota,
+    applyQuota,
+  }
+
+  return (
+    <TasksStoreCtx.Provider value={tasksStore}>
+      <AppCtx.Provider value={value}>{children}</AppCtx.Provider>
+    </TasksStoreCtx.Provider>
+  )
+}

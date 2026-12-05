@@ -1,0 +1,691 @@
+import { useState, type ReactNode } from 'react'
+import {
+  ArrowRight,
+  Check,
+  ChevronDown,
+  CircleAlert,
+  CircleCheck,
+  Clock,
+  Copy,
+  Download,
+  Ellipsis,
+  ExternalLink,
+  Folder,
+  FolderOpen,
+  History,
+  Link2,
+  MonitorPlay,
+  MousePointerClick,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCw,
+  Shield,
+  Smartphone,
+  Timer,
+  Trash2,
+  X,
+  type LucideIcon,
+} from 'lucide-react'
+import { Button, Chip, Dropdown, IconButton, MenuItem, MenuLabel, MenuSeparator, Progress, StatusDot, Tooltip } from '@/components/ui'
+import { backend } from '@/lib/backend'
+import { formatBytes, formatClock, formatEtaWords, formatSpeed } from '@/lib/format'
+import { useFlag } from '@/lib/hooks'
+import { useI18n, type MessageKey } from '@/lib/i18n'
+import { DC_LOCATION, PlatformGlyph, SOURCE_KIND_LABEL, platformById, platformDisplayName } from '@/lib/platforms'
+import { cn, copyText } from '@/lib/utils'
+import { PLAYER_NAMES, filePath, useAppStore, useQueuePosition, useTaskFor } from '@/store'
+import type { DownloadQuality, DownloadTask, MediaItem } from '@/types'
+import { resLabel } from './MediaCard'
+
+export function Inspector() {
+  const s = useAppStore()
+  const { t } = useI18n()
+  const media = s.selectedId ? s.mediaById[s.selectedId] : null
+
+  if (s.isMobileLayout) {
+    if (!s.mobileInspectorOpen || !media) return null
+    return (
+      <div
+        className="fixed inset-0 z-[120] flex items-end bg-black/65 animate-fade-in"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) s.setMobileInspectorOpen(false)
+        }}
+      >
+        <aside className="pb-safe flex max-h-[84dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-line-strong bg-panel shadow-[0_-18px_50px_rgb(0_0_0/0.8)] animate-slide-up">
+          <InspectorBody key={media.id} media={media} onCloseMobile={() => s.setMobileInspectorOpen(false)} />
+        </aside>
+      </div>
+    )
+  }
+
+  return (
+    <aside className="flex w-[292px] shrink-0 flex-col border-l border-line bg-panel xl:w-[316px] 2xl:w-[344px]">
+      {media ? (
+        <InspectorBody key={media.id} media={media} />
+      ) : (
+        <div className="flex flex-1 flex-col items-center justify-center px-10 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-white/[0.03] text-fg-3">
+            <MousePointerClick size={20} />
+          </div>
+          <div className="mt-4 text-body font-medium text-fg-2">{t('inspector.emptyTitle')}</div>
+          <p className="mt-1 text-micro text-fg-3">{t('inspector.emptyDesc')}</p>
+        </div>
+      )}
+    </aside>
+  )
+}
+
+function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobile?: () => void }) {
+  const s = useAppStore()
+  const { locale, t } = useI18n()
+  const task = useTaskFor(media.id)
+
+  const handleExportPublic = async (targetPath: string) => {
+    try {
+      const savedPath = await backend.exportToPublicMedia(targetPath)
+      s.pushToast({
+        kind: 'inline',
+        tone: 'ok',
+        title: '已存入系统公共媒体目录',
+        body: savedPath,
+      })
+    } catch (e) {
+      s.pushToast({
+        kind: 'inline',
+        tone: 'bad',
+        title: '导出到公共相册失败',
+        body: String(e),
+      })
+    }
+  }
+
+  return (
+    <>
+      <div className="flex h-11 shrink-0 items-center gap-0.5 border-b border-line pr-2 pl-4">
+        <span className="flex-1 text-xs font-medium text-fg-3">{t('inspector.title')}</span>
+        {onCloseMobile && <IconButton icon={X} label="关闭详情" onClick={onCloseMobile} />}
+        {media.url && (
+          <IconButton
+            icon={ExternalLink}
+            label={`在 ${platformById(media.platform).name} 中打开`}
+            onClick={() => s.openExternal(media.url!)}
+          />
+        )}
+        {media.url && <CopyIconButton text={`https://${media.url}`} label="复制原始链接" />}
+        <Dropdown
+          width={200}
+          trigger={({ toggle }) => <IconButton icon={Ellipsis} label="更多操作" onClick={toggle} />}
+        >
+          {(close) => (
+            <>
+              {media.url && (
+                <MenuItem
+                  icon={RefreshCw}
+                  onClick={() => {
+                    close()
+                    s.setLinkText(media.url!)
+                    s.parse(media.url!)
+                  }}
+                >
+                  重新解析
+                </MenuItem>
+              )}
+              <MenuItem icon={Link2} onClick={() => { close(); void copyText(media.fileName) }}>
+                复制文件名
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem
+                icon={Trash2}
+                danger
+                onClick={() => {
+                  close()
+                  s.removeMedia(media.id)
+                }}
+              >
+                从列表移除
+              </MenuItem>
+            </>
+          )}
+        </Dropdown>
+      </div>
+
+      <div className="flex-1 overflow-y-auto">
+        <div className="space-y-4 p-4 animate-fade-in">
+          <div className="group relative aspect-video overflow-hidden rounded-xl bg-black ring-1 ring-white/[0.08]">
+            <img
+              src={media.thumb}
+              alt=""
+              draggable={false}
+              className={cn('h-full w-full object-cover', media.selfDestruct && 'scale-110 blur-lg brightness-75')}
+            />
+            <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,transparent_50%,rgb(0_0_0/0.7)_100%)]" />
+            <button
+              type="button"
+              aria-label={s.settings.default_play_mode === 'external' ? '外部播放器边下边播' : '程序内边下边播'}
+              onClick={() => s.playMedia(media)}
+              className="absolute inset-0 flex items-center justify-center"
+            >
+              <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/70 text-white ring-1 ring-white/25 transition-[background-color,transform,box-shadow] duration-200 group-hover:scale-105 group-hover:bg-accent group-hover:ring-accent">
+                <Play size={20} className="ml-0.5" fill="currentColor" />
+              </span>
+            </button>
+            <span className="absolute bottom-2 left-2.5 text-micro font-medium text-white/85">
+              {resLabel(media)} · {media.fps} fps
+            </span>
+            <span className="absolute right-2.5 bottom-2 font-mono text-micro text-white/85">{formatClock(media.duration)}</span>
+          </div>
+
+          <div>
+            <h2 className="text-title font-semibold text-fg">{media.title}</h2>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-fg-3">
+              <PlatformGlyph id={media.platform} size={14} />
+              <span className="text-fg-2">{media.source.name}</span>
+              {media.source.kind !== 'saved' && <span className="font-mono text-[11.5px]">{media.source.handle}</span>}
+              <Chip size="xs">{SOURCE_KIND_LABEL[media.source.kind]}</Chip>
+            </div>
+          </div>
+
+          {media.protected && (
+            <Notice icon={Shield} title="已开启「禁止转发」保护" desc="不影响下载与本地播放。请仅用于个人存档，勿二次传播。" />
+          )}
+          {media.selfDestruct && (
+            <Notice icon={Timer} title="限时视频（阅后即焚）" desc="在 Telegram 中查看后会自动销毁，TelePulse 仍可下载，建议尽快保存。" />
+          )}
+
+          <DownloadBlock
+            media={media}
+            task={task}
+            onExportPublic={handleExportPublic}
+          />
+
+          <div className="flex flex-wrap gap-2">
+            <PlayerButton media={media} />
+          </div>
+
+          <StreamField media={media} />
+        </div>
+
+        <Section title={t('inspector.fileInfo')}>
+          <Row label={t('inspector.fileName')} mono>
+            <span className="select-text">{media.fileName}</span>
+          </Row>
+          <Row label={t('inspector.size')}>{formatBytes(media.sizeBytes)}</Row>
+          <Row label={t('inspector.resolution')}>
+            {media.width} × {media.height} <span className="text-fg-3">({resLabel(media)})</span>
+          </Row>
+          <Row label={t('inspector.fps')}>{media.fps} fps</Row>
+          <Row label={t('inspector.duration')}>{formatClock(media.duration)}</Row>
+          <Row label={t('inspector.codec')}>{media.codec}</Row>
+        </Section>
+        <Section
+          title={
+            <>
+              <PlatformGlyph id={media.platform} size={13} />
+              {t('inspector.sourceInfo')} · {platformDisplayName(media.platform, locale)}
+            </>
+          }
+        >
+          <Row label={media.platform === 'telegram' ? '来源' : '作者/频道'}>
+            {media.source.name}
+            {media.platform === 'telegram' && media.source.kind !== 'saved' && (
+              <span className="ml-1.5 font-mono text-[11.5px] text-fg-3">{media.source.handle}</span>
+            )}
+          </Row>
+          {media.platform === 'telegram' ? (
+            <>
+              <Row label="消息 ID" mono>
+                #{media.messageId}
+              </Row>
+              <Row label="数据中心">
+                DC{media.dc} · {DC_LOCATION[media.dc] ?? '云节点'}
+              </Row>
+              <Row label="内容保护">
+                {media.protected ? (
+                  <span className="text-guard">禁止转发（不影响下载）</span>
+                ) : media.selfDestruct ? (
+                  <span className="text-guard">限时查看</span>
+                ) : (
+                  '无'
+                )}
+              </Row>
+            </>
+          ) : (
+            <Row label="网络路由">
+              {platformById(media.platform).region === 'domestic' ? '国内站点 · 默认直连' : '海外站点 · 智能代理/直连'}
+            </Row>
+          )}
+        </Section>
+      </div>
+
+    </>
+  )
+}
+
+function Notice({ icon: Icon, title, desc }: { icon: LucideIcon; title: string; desc: string }) {
+  return (
+    <div className="flex gap-2.5 rounded-xl border border-guard/15 bg-guard/[0.06] px-3 py-2.5">
+      <Icon size={15} className="mt-0.5 shrink-0 text-guard" />
+      <div>
+        <div className="text-xs font-medium text-fg">{title}</div>
+        <div className="mt-0.5 text-micro text-fg-3">{desc}</div>
+      </div>
+    </div>
+  )
+}
+
+const QUALITY_PILLS: { value: DownloadQuality; labelKey: MessageKey }[] = [
+  { value: '1080', labelKey: 'quality.1080' },
+  { value: '720', labelKey: 'quality.720' },
+  { value: '480', labelKey: 'quality.480' },
+]
+
+function DownloadBlock({
+  media,
+  task,
+  onExportPublic,
+}: {
+  media: MediaItem
+  task?: DownloadTask
+  onExportPublic: (path: string) => void
+}) {
+  const s = useAppStore()
+  const { t } = useI18n()
+  const qPos = useQueuePosition(task?.status === 'queued' ? task.id : undefined)
+  const supportsQualityChoice =
+    media.platform !== 'telegram' && media.platform !== 'local' && media.platform !== 'direct'
+  const [selectedQuality, setSelectedQuality] = useState<DownloadQuality>(() => {
+    const def = s.settings.web_video_quality || '1080'
+    return def === '720' || def === '480' ? def : '1080'
+  })
+
+  if (media.platform === 'local' && media.localPath && !task) {
+    return (
+      <div className="rounded-xl border border-line-strong bg-white/[0.02] p-3.5">
+        <div className="flex items-center gap-2 text-body font-medium text-fg">
+          <CircleCheck size={15} className="text-ok" />
+          已就绪本地视频
+        </div>
+        <p className="mt-1 truncate font-mono text-[11.5px] text-fg-3 select-text" title={media.localPath}>
+          {media.localPath}
+        </p>
+        {s.isMobileOs && (
+          <div className="mt-2.5 flex gap-1.5">
+            <Button size="sm" icon={Smartphone} onClick={() => onExportPublic(media.localPath!)} className="flex-1">
+              {t('inspector.savePublic')}
+            </Button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  if (!task) {
+    return (
+      <div className="space-y-2.5">
+        {supportsQualityChoice && (
+          <div className="rounded-xl border border-line bg-white/[0.02] p-2.5">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] text-fg-3">
+              <span>{t('inspector.qualityLabel')}</span>
+              <span className="text-[10.5px] text-fg-4">OSS 上限 1080p</span>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {QUALITY_PILLS.map((opt) => {
+                const active = selectedQuality === opt.value
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setSelectedQuality(opt.value)}
+                    className={cn(
+                      'flex h-7 items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium transition-colors',
+                      active
+                        ? 'border-accent/60 bg-accent/15 text-accent-fg'
+                        : 'border-line bg-black/20 text-fg-3 hover:border-line-strong hover:text-fg-2',
+                    )}
+                  >
+                    <span className="truncate">{t(opt.labelKey)}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        <Button
+          variant="primary"
+          size="lg"
+          block
+          icon={Download}
+          onClick={() => s.enqueue(media.id, supportsQualityChoice ? selectedQuality : undefined)}
+          className="h-11 text-[14px]"
+        >
+          {`${t('inspector.downloadFast')}（${s.workersPerTask} 线程）`}
+        </Button>
+        <div className="flex items-center gap-1.5 px-0.5 text-micro text-fg-3">
+          <Folder size={12} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate font-mono" title={s.downloadDir}>
+            {s.downloadDir}
+          </span>
+          <button type="button" className="shrink-0 font-medium text-accent-fg hover:underline" onClick={() => s.openSettings('downloads')}>
+            {t('inspector.changeDir')}
+          </button>
+        </div>
+      </div>
+    )
+  }
+  const pct = task.total ? task.received / task.total : 0
+  const frame = 'rounded-xl border p-3.5'
+  const resolvedPath = task.localPath || filePath(media, s.downloadDir)
+  switch (task.status) {
+    case 'downloading':
+      return (
+        <div className={cn(frame, 'border-accent/25 bg-accent/[0.05]')}>
+          <div className="flex items-baseline justify-between">
+            <span className="font-mono text-[22px] leading-7 font-semibold text-fg tabular-nums">
+              {(pct * 100).toFixed(1)}
+              <span className="ml-0.5 text-sm text-fg-3">%</span>
+            </span>
+            <span className="font-mono text-xs text-accent-fg tabular-nums">
+              {task.speed > 0 ? formatSpeed(task.speed) : '握手分片中…'}
+            </span>
+          </div>
+          <Progress value={pct} status="downloading" resumeAt={task.resumeAt} size="sm" className="mt-2" />
+          <div className="mt-2 flex justify-between text-micro text-fg-3 tabular-nums">
+            <span>
+              {formatBytes(task.received)} / {formatBytes(task.total)}
+            </span>
+            <span>
+              {task.speed > 0 ? `剩余 ${formatEtaWords((task.total - task.received) / Math.max(task.speed, 1))}` : `${task.activeWorkers ?? s.workersPerTask} 连接并发`}
+            </span>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            <Button size="sm" icon={Pause} onClick={() => s.pause(task.id)} className="min-w-[84px] flex-1">
+              暂停
+            </Button>
+            <Button size="sm" variant="ghost" icon={X} onClick={() => s.cancel(task.id)}>
+              取消
+            </Button>
+            <Button size="sm" variant="ghost" iconRight={ArrowRight} onClick={() => s.navigate('downloads')}>
+              下载管理
+            </Button>
+          </div>
+        </div>
+      )
+    case 'queued':
+      return (
+        <div className={cn(frame, 'border-line-strong bg-white/[0.02]')}>
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-2 text-body font-medium text-fg">
+              <Clock size={15} className="text-fg-3" />
+              排队中 · 第 {Math.max(1, qPos)} 位
+            </span>
+            <Chip size="xs">同时下载上限 {s.concurrency}</Chip>
+          </div>
+          <Progress value={pct} status="queued" size="sm" className="mt-3" />
+          <p className="mt-2 text-micro text-fg-3">前方任务完成后将自动开始。</p>
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            <Button size="sm" icon={Play} onClick={() => s.prioritize(task.id)} className="min-w-[84px] flex-1">
+              排到队首
+            </Button>
+            <Button size="sm" variant="ghost" icon={X} onClick={() => s.cancel(task.id)}>
+              取消
+            </Button>
+          </div>
+        </div>
+      )
+    case 'paused':
+      return (
+        <div className={cn(frame, 'border-line-strong bg-white/[0.02]')}>
+          <div className="flex items-center justify-between">
+            <span className="text-body font-medium text-fg">已暂停 · {(pct * 100).toFixed(1)}%</span>
+            {task.interrupted && (
+              <Chip tone="warn" size="xs" icon={History}>
+                上次未完成
+              </Chip>
+            )}
+          </div>
+          <Progress value={pct} status="paused" size="sm" className="mt-3" />
+          <p className="mt-2 text-micro text-fg-3">
+            已保存 {formatBytes(task.received)}（`.resume.json` 位图已落盘），继续将从断点续传。
+          </p>
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            <Button size="sm" variant="primary" icon={Play} onClick={() => s.resume(task.id)} className="min-w-[84px] flex-1">
+              继续下载
+            </Button>
+            <Button size="sm" variant="ghost" icon={X} onClick={() => s.cancel(task.id)}>
+              取消
+            </Button>
+          </div>
+        </div>
+      )
+    case 'failed':
+      return (
+        <div className={cn(frame, 'border-bad/25 bg-bad/[0.05]')}>
+          <div className="flex items-center gap-2 text-body font-medium text-fg">
+            <CircleAlert size={15} className="text-bad" />
+            下载失败
+          </div>
+          <p className="mt-1.5 text-micro text-fg-2">{task.error}</p>
+          <Progress value={pct} status="failed" size="sm" className="mt-3" />
+          <p className="mt-2 text-micro text-fg-3">已下载的 {Math.floor(pct * 100)}% 已保留，重试将从断点继续。</p>
+          <div className="mt-3 flex gap-1.5">
+            <Button size="sm" variant="primary" icon={RotateCw} onClick={() => s.resume(task.id)} className="flex-1">
+              重试
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => s.openSettings('network')}>
+              检查网络设置
+            </Button>
+          </div>
+        </div>
+      )
+    case 'done':
+      return (
+        <div className={cn(frame, 'border-ok/20 bg-ok/[0.05]')}>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-body font-medium text-fg">
+              <CircleCheck size={15} className="text-ok" />
+              {t('inspector.downloaded')}
+            </div>
+            <button
+              type="button"
+              onClick={() => s.openSettings('downloads')}
+              className="text-[11px] font-medium text-accent-fg hover:underline"
+            >
+              {t('inspector.changeDir')}
+            </button>
+          </div>
+          <p className="mt-1.5 truncate font-mono text-[11.5px] text-fg-3 select-text" title={resolvedPath}>
+            {resolvedPath}
+          </p>
+          <div className="mt-3 flex gap-1.5">
+            <Button size="sm" icon={Play} onClick={() => s.openFile(media, resolvedPath)} className="flex-1">
+              {t('inspector.openFile')}
+            </Button>
+            <Button size="sm" icon={FolderOpen} onClick={() => s.reveal(resolvedPath)} className="flex-1">
+              {t('inspector.openFolder')}
+            </Button>
+          </div>
+          {s.isMobileOs && (
+            <div className="mt-2 flex gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={Smartphone}
+                onClick={() => onExportPublic(resolvedPath)}
+                className="flex-1"
+              >
+                {t('inspector.savePublic')}
+              </Button>
+            </div>
+          )}
+        </div>
+      )
+  }
+}
+
+function PlayerButton({ media }: { media: MediaItem }) {
+  const s = useAppStore()
+  const { t } = useI18n()
+  const list = s.detectedPlayers.length
+    ? s.detectedPlayers
+    : [
+        { id: 'potplayer' as const, name: 'PotPlayer', path: null, installed: false },
+        { id: 'vlc' as const, name: 'VLC', path: null, installed: false },
+        { id: 'mpv' as const, name: 'MPV', path: null, installed: false },
+        { id: 'system' as const, name: 'System Player', path: null, installed: true },
+      ]
+
+  const useInternal = s.settings.default_play_mode !== 'external'
+
+  return (
+    <div className="flex min-w-[210px] flex-[2_1_210px]">
+      <Tooltip label={useInternal ? t('inspector.playInternal') : `${PLAYER_NAMES[s.player]}`} className="min-w-0 flex-1">
+        <Button icon={MonitorPlay} onClick={() => s.playMedia(media)} className="w-full !rounded-r-none">
+          {useInternal ? t('inspector.playInternal') : t('inspector.playExternal')}
+        </Button>
+      </Tooltip>
+      <Dropdown
+        width={256}
+        trigger={({ toggle, open }) => (
+          <button
+            type="button"
+            onClick={toggle}
+            title={useInternal ? t('inspector.modeBuiltIn') : PLAYER_NAMES[s.player]}
+            className={cn(
+              'flex h-8 max-w-[116px] shrink-0 items-center gap-1 rounded-r-lg border border-l-0 border-line-strong bg-raised px-2 text-micro text-fg-3 transition-colors hover:bg-hover hover:text-fg-2',
+              open && 'bg-hover text-fg-2',
+            )}
+          >
+            <span className="truncate">{useInternal ? t('inspector.modeBuiltIn') : PLAYER_NAMES[s.player]}</span>
+            <ChevronDown size={12} className="shrink-0" />
+          </button>
+        )}
+      >
+        {(close) => (
+          <>
+            <MenuLabel>立即播放方式</MenuLabel>
+            <MenuItem
+              icon={Play}
+              onClick={() => {
+                s.playMedia(media, 'internal', false)
+                close()
+              }}
+            >
+              程序内影院边下边播
+            </MenuItem>
+            <MenuItem
+              icon={MonitorPlay}
+              onClick={() => {
+                s.playMedia(media, 'internal', true)
+                close()
+              }}
+            >
+              右下角小窗悬浮播放
+            </MenuItem>
+            <MenuItem
+              icon={ExternalLink}
+              onClick={() => {
+                s.playMedia(media, 'external')
+                close()
+              }}
+            >
+              立即用 {PLAYER_NAMES[s.player]} 外部播放
+            </MenuItem>
+            <MenuSeparator />
+            <MenuLabel>切换外部播放器</MenuLabel>
+            {list.map((p) => {
+              const custom = s.settings.custom_player_paths[p.id]
+              const pathHint = custom || p.path || (p.id === 'system' ? '系统关联应用' : '未在本机默认路径检测到（点击仍可回退系统打开）')
+              return (
+                <MenuItem
+                  key={p.id}
+                  active={s.player === p.id}
+                  hint={pathHint}
+                  trailing={s.player === p.id ? <Check size={14} className="text-accent-fg" /> : undefined}
+                  onClick={() => {
+                    s.setPlayer(p.id)
+                    s.playMedia(media, 'external')
+                    close()
+                  }}
+                >
+                  {p.name}
+                </MenuItem>
+              )
+            })}
+          </>
+        )}
+      </Dropdown>
+    </div>
+  )
+}
+
+function StreamField({ media }: { media: MediaItem }) {
+  const url = media.loopbackStreamUrl
+  const [copied, flag] = useFlag()
+  const isTg = media.platform === 'telegram'
+  return (
+    <div>
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <span className="text-xs font-medium text-fg-2">{isTg ? '本机 HTTP 206 流地址' : '直连音视频流地址'}</span>
+        <span className="flex items-center gap-1.5 text-micro text-fg-3">
+          <StatusDot tone={url ? 'ok' : 'idle'} />
+          {url ? (isTg ? '流服务运行中' : '直链已就绪') : isTg ? '等待解析' : '分轨音视频需下载后合并播放'}
+        </span>
+      </div>
+      <div className="flex h-9 items-center gap-1 rounded-lg border border-line-strong bg-black/30 pr-1 pl-2.5">
+        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg-2 select-text">
+          {url ?? (isTg ? '点击右上角菜单「重新解析」以签发本机流会话' : '该平台高清视频采用音视频分轨传输，请点击上方按钮高速下载合并')}
+        </span>
+        {url && (
+          <Button
+            size="xs"
+            variant={copied ? 'subtle' : 'ghost'}
+            icon={copied ? Check : Copy}
+            onClick={() => {
+              void copyText(url)
+              flag()
+            }}
+            className={copied ? '!text-ok' : undefined}
+          >
+            {copied ? '已复制' : '复制'}
+          </Button>
+        )}
+      </div>
+      <p className="mt-1.5 text-micro text-fg-3">可粘贴到 PotPlayer、VLC、MPV 等任意支持 HTTP Range 的播放器</p>
+    </div>
+  )
+}
+
+function CopyIconButton({ text, label }: { text: string; label: string }) {
+  const [copied, flag] = useFlag()
+  return (
+    <IconButton
+      icon={copied ? Check : Link2}
+      label={copied ? '已复制' : label}
+      iconClassName={copied ? 'text-ok' : undefined}
+      onClick={() => {
+        void copyText(text)
+        flag()
+      }}
+    />
+  )
+}
+
+function Section({ title, children }: { title: ReactNode; children: ReactNode }) {
+  return (
+    <section className="border-t border-line px-4 py-4">
+      <h3 className="mb-3 flex items-center gap-1.5 text-micro font-medium text-fg-3">{title}</h3>
+      <dl className="space-y-2.5">{children}</dl>
+    </section>
+  )
+}
+
+function Row({ label, children, mono }: { label: string; children: ReactNode; mono?: boolean }) {
+  return (
+    <div className="flex gap-3 text-xs">
+      <dt className="min-w-16 max-w-24 shrink-0 break-words text-fg-3">{label}</dt>
+      <dd className={cn('min-w-0 flex-1 break-all text-fg-2', mono && 'font-mono text-[11.5px]')}>{children}</dd>
+    </div>
+  )
+}

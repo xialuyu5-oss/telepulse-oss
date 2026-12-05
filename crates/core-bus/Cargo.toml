@@ -1,0 +1,12 @@
+[package]
+name = "core-bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-memory.workspace = true
+core-ports.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
