@@ -2,12 +2,13 @@ import { useRef } from 'react'
 import { ArrowDownToLine, Bookmark, FolderUp, Link2, Loader2, Users, type LucideIcon } from 'lucide-react'
 import { Kbd, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { EXAMPLE_LINKS, LIVE_PLATFORMS, PlatformGlyph } from '@/lib/platforms'
+import { exampleLinks, LIVE_PLATFORMS, PlatformGlyph } from '@/lib/platforms'
 import { useAppStore } from '@/store'
 
 export function EmptyState() {
   const s = useAppStore()
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const isZh = locale.startsWith('zh')
   const fileRef = useRef<HTMLInputElement>(null)
   const tryLink = (url: string) => {
     s.setLinkText(url)
@@ -34,7 +35,7 @@ export function EmptyState() {
             e.currentTarget.value = ''
           }}
         />
-        {!s.isMobileLayout && <Illustration />}
+        {!s.isMobileLayout && <Illustration isZh={isZh} />}
         <h2 className="mt-4 text-[20px] leading-7 font-semibold tracking-tight text-fg sm:mt-8 sm:text-[22px] sm:leading-8">
           {t('empty.titlePro')}
         </h2>
@@ -44,7 +45,7 @@ export function EmptyState() {
 
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2 sm:mt-6">
           <span className="text-micro text-fg-3">{t('empty.tryDemo')}</span>
-          {EXAMPLE_LINKS.map((e) => (
+          {exampleLinks(locale).map((e) => (
             <button
               key={e.url}
               type="button"
@@ -58,8 +59,17 @@ export function EmptyState() {
         </div>
         {!s.isMobileLayout && (
           <div className="mt-3 flex items-center gap-1.5 text-micro text-fg-3">
-            复制链接后，在窗口任意位置按 <Kbd>Ctrl</Kbd>
-            <Kbd>V</Kbd> 即可直接解析
+            {isZh ? (
+              <>
+                复制链接后，在窗口任意位置按 <Kbd>Ctrl</Kbd>
+                <Kbd>V</Kbd> 即可直接解析
+              </>
+            ) : (
+              <>
+                Copy any link and press <Kbd>Ctrl</Kbd>
+                <Kbd>V</Kbd> anywhere to resolve
+              </>
+            )}
           </div>
         )}
 
@@ -96,7 +106,7 @@ export function EmptyState() {
   )
 }
 
-function Illustration() {
+function Illustration({ isZh }: { isZh: boolean }) {
   return (
     <div className="relative h-[156px] w-[340px]" aria-hidden>
       <div className="absolute top-1/2 left-1/2 h-[160px] w-[320px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent/[0.13] blur-3xl" />
@@ -123,7 +133,7 @@ function Illustration() {
         <div className="absolute right-2.5 bottom-2.5 left-2.5">
           <div className="mb-1 flex justify-between font-mono text-[9.5px] text-white/80">
             <span>MTProto</span>
-            <span>8~16 线程</span>
+            <span>{isZh ? '8~16 线程' : '8–16 Threads'}</span>
           </div>
           <div className="h-1.5 overflow-hidden rounded-full bg-white/15">
             <div className="h-full w-[68%] rounded-full bg-[linear-gradient(90deg,#2f7cf0,#64aaff)]" />

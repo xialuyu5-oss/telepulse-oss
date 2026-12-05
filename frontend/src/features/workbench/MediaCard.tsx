@@ -32,6 +32,7 @@ export const MediaCard = memo(function MediaCard({
 }) {
   const s = useAppStore()
   const { locale, t } = useI18n()
+  const isZh = locale.startsWith('zh')
   const task = useTaskFor(media.id)
   const selected = s.selectedId === media.id
   const fresh = s.fresh.includes(media.id)
@@ -96,14 +97,14 @@ export const MediaCard = memo(function MediaCard({
         </div>
         <div className="absolute top-2 right-2 flex gap-1">
           {media.protected && (
-            <Tooltip label="已开启禁止转发 · 不影响下载">
+            <Tooltip label={isZh ? '已开启禁止转发 · 不影响下载' : 'Forward-restricted · Download supported'}>
               <span className="flex h-5 w-5 items-center justify-center rounded-md bg-black/75 text-guard">
                 <Shield size={11} strokeWidth={2.4} />
               </span>
             </Tooltip>
           )}
           {media.selfDestruct && (
-            <Tooltip label="限时视频（阅后即焚）· 仍可下载">
+            <Tooltip label={isZh ? '限时视频（阅后即焚）· 仍可下载' : 'Self-destructing video · Download supported'}>
               <span className="flex h-5 w-5 items-center justify-center rounded-md bg-black/75 text-guard">
                 <Timer size={11} strokeWidth={2.4} />
               </span>
@@ -119,14 +120,22 @@ export const MediaCard = memo(function MediaCard({
           <div className="absolute inset-0 flex items-center justify-center transition-opacity group-hover:opacity-0">
             <span className="flex items-center gap-1.5 rounded-full bg-black/75 px-2.5 py-1 text-micro text-white/85">
               <Timer size={12} />
-              限时视频 · 预览已模糊
+              {isZh ? '限时视频 · 预览已模糊' : 'Timed video · Blurred'}
             </span>
           </div>
         )}
         <div className="absolute inset-0 flex items-center justify-center gap-2 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
           <HoverAction
             icon={Play}
-            label={s.settings.default_play_mode === 'external' ? '外部播放器边下边播' : '程序内边下边播'}
+            label={
+              s.settings.default_play_mode === 'external'
+                ? isZh
+                  ? '外部播放器边下边播'
+                  : 'Stream in External Player'
+                : isZh
+                  ? '程序内边下边播'
+                  : 'Stream in Built-in Player'
+            }
             onClick={() => s.playMedia(media)}
           />
         </div>
@@ -137,7 +146,7 @@ export const MediaCard = memo(function MediaCard({
         <div className="mt-1.5 flex items-center gap-1.5 text-xs text-fg-3">
           <SrcIcon size={12} className="shrink-0" />
           <span className="truncate">
-            {media.platform === 'telegram' ? (media.source.kind === 'saved' ? '我的收藏夹' : media.source.handle) : media.source.name}
+            {media.platform === 'telegram' ? (media.source.kind === 'saved' ? (isZh ? '我的收藏夹' : 'Saved Messages') : media.source.handle) : media.source.name}
           </span>
           <span className="text-fg-4">·</span>
           <span className="shrink-0 tabular-nums">{formatBytes(media.sizeBytes)}</span>
@@ -170,6 +179,7 @@ function HoverAction({ icon: Icon, label, onClick, disabled }: { icon: LucideIco
 function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) {
   const s = useAppStore()
   const { locale, t } = useI18n()
+  const isZh = locale.startsWith('zh')
   const qPos = useQueuePosition(task?.status === 'queued' ? task.id : undefined)
   if (!task) {
     return (
@@ -199,36 +209,44 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
         <>
           <span className="font-semibold text-accent-fg">{Math.floor(pct * 100)}%</span>
           <span className="truncate text-fg-3">
-            {task.speed > 0 ? `${formatSpeed(task.speed)} · 剩余 ${formatEta((task.total - task.received) / Math.max(task.speed, 1))}` : '连接分片中…'}
+            {task.speed > 0
+              ? `${formatSpeed(task.speed)} · ${isZh ? '剩余' : 'ETA'} ${formatEta((task.total - task.received) / Math.max(task.speed, 1))}`
+              : isZh
+                ? '连接分片中…'
+                : 'Connecting chunks…'}
           </span>
         </>,
-        <IconButton size="xs" icon={Pause} label="暂停" onClick={stop(() => s.pause(task.id))} />,
+        <IconButton size="xs" icon={Pause} label={isZh ? '暂停' : 'Pause'} onClick={stop(() => s.pause(task.id))} />,
       )
     case 'queued':
       return bar(
         <>
           <span className="flex items-center gap-1 text-fg-2">
             <Loader2 size={10} className="animate-spin text-fg-3" />
-            排队中
+            {isZh ? '排队中' : 'Queued'}
           </span>
-          <span className="text-fg-3">第 {Math.max(1, qPos)} 位</span>
+          <span className="text-fg-3">{isZh ? `第 ${Math.max(1, qPos)} 位` : `#${Math.max(1, qPos)}`}</span>
         </>,
-        <IconButton size="xs" icon={X} label="取消下载" onClick={stop(() => s.cancel(task.id))} />,
+        <IconButton size="xs" icon={X} label={isZh ? '取消下载' : 'Cancel'} onClick={stop(() => s.cancel(task.id))} />,
       )
     case 'paused':
       return bar(
         <>
-          <span className="text-fg-2">已暂停 · {Math.floor(pct * 100)}%</span>
-          {task.interrupted && <span className="text-warn">上次未完成</span>}
+          <span className="text-fg-2">
+            {isZh ? `已暂停 · ${Math.floor(pct * 100)}%` : `Paused · ${Math.floor(pct * 100)}%`}
+          </span>
+          {task.interrupted && <span className="text-warn">{isZh ? '上次未完成' : 'Interrupted'}</span>}
         </>,
-        <IconButton size="xs" icon={Play} label="继续下载（断点续传）" onClick={stop(() => s.resume(task.id))} />,
+        <IconButton size="xs" icon={Play} label={isZh ? '继续下载（断点续传）' : 'Resume Download'} onClick={stop(() => s.resume(task.id))} />,
       )
     case 'failed':
       return (
         <div className="flex h-7 items-center justify-between gap-2">
-          <span className="truncate text-micro text-bad">失败 · 已保留 {Math.floor(pct * 100)}%</span>
+          <span className="truncate text-micro text-bad">
+            {isZh ? `失败 · 已保留 ${Math.floor(pct * 100)}%` : `Failed · ${Math.floor(pct * 100)}% saved`}
+          </span>
           <Button size="xs" variant="subtle" icon={RotateCw} onClick={stop(() => s.resume(task.id))}>
-            重试
+            {isZh ? '重试' : 'Retry'}
           </Button>
         </div>
       )
@@ -237,10 +255,15 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
         <div className="flex h-7 items-center justify-between gap-2">
           <span className="flex items-center gap-1.5 text-micro font-medium text-ok">
             <span className="h-1.5 w-1.5 rounded-full bg-ok" />
-            已下载
+            {isZh ? '已下载' : 'Saved'}
           </span>
           <div className="flex items-center gap-0.5">
-            <IconButton size="xs" icon={FolderOpen} label="打开所在文件夹" onClick={stop(() => s.reveal(task.localPath || filePath(media, s.downloadDir)))} />
+            <IconButton
+              size="xs"
+              icon={FolderOpen}
+              label={isZh ? '打开所在文件夹' : 'Open Folder'}
+              onClick={stop(() => s.reveal(task.localPath || filePath(media, s.downloadDir)))}
+            />
           </div>
         </div>
       )

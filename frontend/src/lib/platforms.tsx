@@ -576,6 +576,18 @@ export const SOURCE_KIND_LABEL: Record<SourceKind, string> = {
   chat: '私聊',
 }
 
+const SOURCE_KIND_LABEL_EN: Record<SourceKind, string> = {
+  channel: 'Channel',
+  group: 'Private Group',
+  saved: 'Saved Messages',
+  chat: 'Direct Chat',
+}
+
+export function sourceKindLabel(kind: SourceKind, locale?: string): string {
+  if (!locale || locale.toLowerCase().startsWith('zh')) return SOURCE_KIND_LABEL[kind]
+  return SOURCE_KIND_LABEL_EN[kind]
+}
+
 export const DC_LOCATION: Record<number, string> = {
   1: '迈阿密',
   2: '阿姆斯特丹',
@@ -584,11 +596,29 @@ export const DC_LOCATION: Record<number, string> = {
   5: '新加坡',
 }
 
+const DC_LOCATION_EN: Record<number, string> = {
+  1: 'Miami',
+  2: 'Amsterdam',
+  3: 'Miami',
+  4: 'Amsterdam',
+  5: 'Singapore',
+}
+
+export function dcLocationLabel(dc: number, locale?: string): string {
+  if (!locale || locale.toLowerCase().startsWith('zh')) return DC_LOCATION[dc] ?? '云节点'
+  return DC_LOCATION_EN[dc] ?? 'Cloud Node'
+}
+
 export const EXAMPLE_LINKS = [
   { label: 'Telegram', url: 'https://t.me/Telegram/441' },
   { label: '哔哩哔哩', url: 'https://www.bilibili.com/video/BV1xx411c7mD' },
   { label: 'YouTube', url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' },
 ]
+
+export function exampleLinks(locale?: string) {
+  if (!locale || locale.toLowerCase().startsWith('zh')) return EXAMPLE_LINKS
+  return EXAMPLE_LINKS.map((item) => (item.label === '哔哩哔哩' ? { ...item, label: 'Bilibili' } : item))
+}
 
 /** Simplified crisp brand glyphs, drawn in-house so every domestic & overseas platform renders cleanly offline. */
 export function PlatformGlyph({

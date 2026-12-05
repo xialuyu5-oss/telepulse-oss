@@ -32,14 +32,15 @@ export function formatEta(sec: number) {
   return formatClock(sec)
 }
 
-export function formatEtaWords(sec: number) {
-  if (!Number.isFinite(sec) || sec < 0) return '计算中'
+export function formatEtaWords(sec: number, locale?: string) {
+  const isEn = Boolean(locale && !locale.toLowerCase().startsWith('zh'))
+  if (!Number.isFinite(sec) || sec < 0) return isEn ? 'Calculating' : '计算中'
   const s = Math.round(sec)
-  if (s < 60) return `${s} 秒`
+  if (s < 60) return isEn ? `${s}s` : `${s} 秒`
   const h = Math.floor(s / 3600)
   const m = Math.floor((s % 3600) / 60)
-  if (h) return `${h} 小时 ${m} 分`
-  return `${m} 分 ${s % 60} 秒`
+  if (h) return isEn ? `${h}h ${m}m` : `${h} 小时 ${m} 分`
+  return isEn ? `${m}m ${s % 60}s` : `${m} 分 ${s % 60} 秒`
 }
 
 /** Timecode MM:SS.FF (or HH:MM:SS.FF) where FF is the frame index. */
@@ -82,12 +83,13 @@ export function formatPercent(v: number) {
   return `${Math.floor(Math.min(1, Math.max(0, v)) * 100)}%`
 }
 
-export function formatRelative(ts: number, now = Date.now()) {
+export function formatRelative(ts: number, now = Date.now(), locale?: string) {
+  const isEn = Boolean(locale && !locale.toLowerCase().startsWith('zh'))
   const d = Math.max(0, now - ts) / 1000
-  if (d < 60) return '刚刚'
-  if (d < 3600) return `${Math.floor(d / 60)} 分钟前`
-  if (d < 86400) return `${Math.floor(d / 3600)} 小时前`
-  return `${Math.floor(d / 86400)} 天前`
+  if (d < 60) return isEn ? 'Just now' : '刚刚'
+  if (d < 3600) return isEn ? `${Math.floor(d / 60)}m ago` : `${Math.floor(d / 60)} 分钟前`
+  if (d < 86400) return isEn ? `${Math.floor(d / 3600)}h ago` : `${Math.floor(d / 3600)} 小时前`
+  return isEn ? `${Math.floor(d / 86400)}d ago` : `${Math.floor(d / 86400)} 天前`
 }
 
 export const UNITS = { KB, MB, GB }

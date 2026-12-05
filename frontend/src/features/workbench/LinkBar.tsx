@@ -84,7 +84,8 @@ export function LinkBar() {
 }
 
 function DetectChip({ links }: { links: DetectedLink[] }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const isZh = locale.startsWith('zh')
   const base = 'flex h-8 shrink-0 items-center gap-2 rounded-lg pr-2.5 text-xs font-medium'
   if (!links.length) {
     return (
@@ -103,7 +104,7 @@ function DetectChip({ links }: { links: DetectedLink[] }) {
             <PlatformGlyph key={p} id={p} size={18} className="rounded-full ring-2 ring-surface" />
           ))}
         </span>
-        {links.length} 条链接
+        {isZh ? `${links.length} 条链接` : `${links.length} links`}
       </span>
     )
   }
@@ -112,7 +113,7 @@ function DetectChip({ links }: { links: DetectedLink[] }) {
     return (
       <span className={cn(base, 'gap-1.5 bg-warn/10 pl-2.5 text-warn')}>
         <CircleHelp size={14} />
-        未识别
+        {isZh ? '未识别' : 'Unrecognized'}
       </span>
     )
   }
@@ -122,28 +123,41 @@ function DetectChip({ links }: { links: DetectedLink[] }) {
     <span className={cn(base, 'pl-1.5', soon ? 'bg-white/[0.05] text-fg-2' : l.supported ? 'bg-[#2AABEE]/[0.14] text-[#86d3fb]' : 'bg-warn/10 text-warn')}>
       <PlatformGlyph id={p.id} size={18} muted={soon} />
       {p.name}
-      {soon && <span className="rounded border border-line-strong px-1 text-[10px] leading-4 font-normal text-fg-3">即将支持</span>}
+      {soon && <span className="rounded border border-line-strong px-1 text-[10px] leading-4 font-normal text-fg-3">{isZh ? '即将支持' : 'Soon'}</span>}
     </span>
   )
 }
 
 function Helper({ links }: { links: DetectedLink[] }) {
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
   const wrap = 'mt-2 flex h-5 items-center gap-1.5 overflow-hidden px-2 text-micro whitespace-nowrap'
   if (!links.length) {
     return (
       <div className={cn(wrap, 'gap-3 text-fg-3')}>
         <span className="flex items-center gap-1.5">
-          <code className="font-mono text-fg-2">t.me/频道/123</code>Telegram
+          <code className="font-mono text-fg-2">{isZh ? 't.me/频道/123' : 't.me/channel/123'}</code>Telegram
         </span>
         <span className="flex items-center gap-1.5">
-          <code className="font-mono text-fg-2">bilibili / douyin / xhs</code>国内平台
+          <code className="font-mono text-fg-2">bilibili / douyin / xhs</code>
+          {isZh ? '国内平台' : 'CN Sites'}
         </span>
         <span className="hidden items-center gap-1.5 @[620px]:flex">
-          <code className="font-mono text-fg-2">youtube.com / x.com / tiktok</code>海外平台
+          <code className="font-mono text-fg-2">youtube.com / x.com / tiktok</code>
+          {isZh ? '海外平台' : 'Global Sites'}
         </span>
         <span className="ml-auto hidden items-center gap-1.5 2xl:flex">
-          在窗口任意位置按 <Kbd>Ctrl</Kbd>
-          <Kbd>V</Kbd> 直接粘贴解析
+          {isZh ? (
+            <>
+              在窗口任意位置按 <Kbd>Ctrl</Kbd>
+              <Kbd>V</Kbd> 直接粘贴解析
+            </>
+          ) : (
+            <>
+              Press <Kbd>Ctrl</Kbd>
+              <Kbd>V</Kbd> anywhere to paste &amp; resolve
+            </>
+          )}
         </span>
       </div>
     )
@@ -154,8 +168,17 @@ function Helper({ links }: { links: DetectedLink[] }) {
     return (
       <div className={cn(wrap, 'text-fg-2')}>
         <CircleCheck size={13} className="text-ok" />
-        {ok} 条可解析{skip > 0 && <span className="text-fg-3"> · {skip} 条暂不支持，将被跳过</span>}
-        <span className="ml-auto text-fg-3">按 Enter 批量解析</span>
+        {isZh ? (
+          <>
+            {ok} 条可解析{skip > 0 && <span className="text-fg-3"> · {skip} 条暂不支持，将被跳过</span>}
+            <span className="ml-auto text-fg-3">按 Enter 批量解析</span>
+          </>
+        ) : (
+          <>
+            {ok} supported{skip > 0 && <span className="text-fg-3"> · {skip} skipped</span>}
+            <span className="ml-auto text-fg-3">Press Enter to resolve batch</span>
+          </>
+        )}
       </div>
     )
   }
@@ -164,7 +187,9 @@ function Helper({ links }: { links: DetectedLink[] }) {
     return (
       <div className={cn(wrap, 'text-warn')}>
         <TriangleAlert size={13} />
-        群组邀请链接 · 需要当前账号已加入该群组才能读取视频
+        {isZh
+          ? '群组邀请链接 · 需要当前账号已加入该群组才能读取视频'
+          : 'Group invite link · Your signed-in account must already be a member'}
       </div>
     )
   }
@@ -172,7 +197,9 @@ function Helper({ links }: { links: DetectedLink[] }) {
     return (
       <div className={cn(wrap, 'text-warn')}>
         <TriangleAlert size={13} />
-        这是频道主页链接 · 请在 Telegram 中右键具体消息 → 复制消息链接
+        {isZh
+          ? '这是频道主页链接 · 请在 Telegram 中右键具体消息 → 复制消息链接'
+          : 'Channel profile URL · Right-click a specific message in Telegram → Copy Message Link'}
       </div>
     )
   }
@@ -180,15 +207,17 @@ function Helper({ links }: { links: DetectedLink[] }) {
     return (
       <div className={cn(wrap, 'text-bad')}>
         <CircleHelp size={13} />
-        无法识别该链接 · 请确认粘贴 t.me 或 http(s):// 视频页链接
+        {isZh
+          ? '无法识别该链接 · 请确认粘贴 t.me 或 http(s):// 视频页链接'
+          : 'Unrecognized link · Paste a valid t.me or http(s):// video URL'}
       </div>
     )
   }
   return (
     <div className={cn(wrap, 'text-fg-2')}>
       <CircleCheck size={13} className="text-ok" />
-      已识别 · {l.label}
-      <span className="ml-auto text-fg-3">按 Enter 立即解析</span>
+      {isZh ? `已识别 · ${l.label}` : `Detected · ${l.label}`}
+      <span className="ml-auto text-fg-3">{isZh ? '按 Enter 立即解析' : 'Press Enter to resolve'}</span>
     </div>
   )
 }

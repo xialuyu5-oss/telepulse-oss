@@ -3,7 +3,7 @@ import { Check, ChevronDown, Globe, LogOut, Minus, Network, Plus, RefreshCw, Shi
 import { Avatar, Dropdown, MenuItem, MenuLabel, MenuSeparator, StatusDot } from '@/components/ui'
 import { backend, proxyConfigToUrl } from '@/lib/backend'
 import { LOCALE_OPTIONS, normalizeLocale, useI18n } from '@/lib/i18n'
-import { DC_LOCATION, PlatformGlyph } from '@/lib/platforms'
+import { dcLocationLabel, PlatformGlyph } from '@/lib/platforms'
 import { cn } from '@/lib/utils'
 import { useAppStore } from '@/store'
 
@@ -120,7 +120,7 @@ function QuotaPill() {
 
 function ConnectionPill() {
   const s = useAppStore()
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const connected = !!s.account || s.configured
   if (!connected) {
     return (
@@ -153,7 +153,7 @@ function ConnectionPill() {
       <StatusDot tone={s.account ? 'ok' : 'warn'} pulse={!!s.account} />
       <span className="text-fg-2">{s.account ? t('titlebar.connected') : t('titlebar.pendingAuth')}</span>
       <span className="hidden font-mono tabular-nums lg:inline">
-        DC{dc} · {DC_LOCATION[dc] ?? 'DC'}
+        DC{dc} · {dcLocationLabel(dc, locale)}
         {s.latencyMs != null ? ` · ${s.latencyMs} ms` : ''}
       </span>
       <span className="hidden h-3 w-px bg-line-strong md:inline-block" />
@@ -167,7 +167,7 @@ function ConnectionPill() {
 
 function AccountBadge() {
   const s = useAppStore()
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const a = s.account
   if (!a) {
     return (
@@ -223,7 +223,7 @@ function AccountBadge() {
             Telegram
             <span className="ml-auto flex items-center gap-1.5 text-micro text-ok">
               <StatusDot tone="ok" />
-              DC{a.dc} {DC_LOCATION[a.dc] ?? ''}
+              DC{a.dc} {dcLocationLabel(a.dc, locale)}
             </span>
           </div>
           <MenuItem

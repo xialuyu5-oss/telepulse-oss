@@ -32,7 +32,7 @@ import { backend } from '@/lib/backend'
 import { formatBytes, formatClock, formatEtaWords, formatSpeed } from '@/lib/format'
 import { useFlag } from '@/lib/hooks'
 import { useI18n, type MessageKey } from '@/lib/i18n'
-import { DC_LOCATION, PlatformGlyph, SOURCE_KIND_LABEL, platformById, platformDisplayName } from '@/lib/platforms'
+import { dcLocationLabel, PlatformGlyph, platformById, platformDisplayName, sourceKindLabel } from '@/lib/platforms'
 import { cn, copyText } from '@/lib/utils'
 import { PLAYER_NAMES, filePath, useAppStore, useQueuePosition, useTaskFor } from '@/store'
 import type { DownloadQuality, DownloadTask, MediaItem } from '@/types'
@@ -79,6 +79,7 @@ export function Inspector() {
 function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobile?: () => void }) {
   const s = useAppStore()
   const { locale, t } = useI18n()
+  const isZh = locale.startsWith('zh')
   const task = useTaskFor(media.id)
 
   const handleExportPublic = async (targetPath: string) => {
@@ -87,14 +88,14 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
       s.pushToast({
         kind: 'inline',
         tone: 'ok',
-        title: '已存入系统公共媒体目录',
+        title: isZh ? '已存入系统公共媒体目录' : 'Saved to Public Media Library',
         body: savedPath,
       })
     } catch (e) {
       s.pushToast({
         kind: 'inline',
         tone: 'bad',
-        title: '导出到公共相册失败',
+        title: isZh ? '导出到公共相册失败' : 'Failed to Export to Gallery',
         body: String(e),
       })
     }
@@ -104,18 +105,18 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
     <>
       <div className="flex h-11 shrink-0 items-center gap-0.5 border-b border-line pr-2 pl-4">
         <span className="flex-1 text-xs font-medium text-fg-3">{t('inspector.title')}</span>
-        {onCloseMobile && <IconButton icon={X} label="关闭详情" onClick={onCloseMobile} />}
+        {onCloseMobile && <IconButton icon={X} label={isZh ? '关闭详情' : 'Close Inspector'} onClick={onCloseMobile} />}
         {media.url && (
           <IconButton
             icon={ExternalLink}
-            label={`在 ${platformById(media.platform).name} 中打开`}
+            label={isZh ? `在 ${platformById(media.platform).name} 中打开` : `Open on ${platformDisplayName(media.platform, locale)}`}
             onClick={() => s.openExternal(media.url!)}
           />
         )}
-        {media.url && <CopyIconButton text={`https://${media.url}`} label="复制原始链接" />}
+        {media.url && <CopyIconButton text={`https://${media.url}`} label={isZh ? '复制原始链接' : 'Copy Original URL'} />}
         <Dropdown
           width={200}
-          trigger={({ toggle }) => <IconButton icon={Ellipsis} label="更多操作" onClick={toggle} />}
+          trigger={({ toggle }) => <IconButton icon={Ellipsis} label={isZh ? '更多操作' : 'More Actions'} onClick={toggle} />}
         >
           {(close) => (
             <>
@@ -128,11 +129,11 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
                     s.parse(media.url!)
                   }}
                 >
-                  重新解析
+                  {isZh ? '重新解析' : 'Re-resolve'}
                 </MenuItem>
               )}
               <MenuItem icon={Link2} onClick={() => { close(); void copyText(media.fileName) }}>
-                复制文件名
+                {isZh ? '复制文件名' : 'Copy File Name'}
               </MenuItem>
               <MenuSeparator />
               <MenuItem
@@ -143,7 +144,7 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
                   s.removeMedia(media.id)
                 }}
               >
-                从列表移除
+                {isZh ? '从列表移除' : 'Remove from Library'}
               </MenuItem>
             </>
           )}
@@ -182,15 +183,23 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
               <PlatformGlyph id={media.platform} size={14} />
               <span className="text-fg-2">{media.source.name}</span>
               {media.source.kind !== 'saved' && <span className="font-mono text-[11.5px]">{media.source.handle}</span>}
-              <Chip size="xs">{SOURCE_KIND_LABEL[media.source.kind]}</Chip>
+              <Chip size="xs">{sourceKindLabel(media.source.kind, locale)}</Chip>
             </div>
           </div>
 
           {media.protected && (
-            <Notice icon={Shield} title="已开启「禁止转发」保护" desc="不影响下载与本地播放。请仅用于个人存档，勿二次传播。" />
+            <Notice
+              icon={Shield}
+              title={isZh ? '已开启「禁止转发」保护' : 'Forwarding Restricted'}
+              desc={isZh ? '不影响下载与本地播放。请仅用于个人存档，勿二次传播。' : 'Downloads and local playback still work for personal archiving.'}
+            />
           )}
           {media.selfDestruct && (
-            <Notice icon={Timer} title="限时视频（阅后即焚）" desc="在 Telegram 中查看后会自动销毁，TelePulse 仍可下载，建议尽快保存。" />
+            <Notice
+              icon={Timer}
+              title={isZh ? '限时视频（阅后即焚）' : 'Self-Destructing Video'}
+              desc={isZh ? '在 Telegram 中查看后会自动销毁，TelePulse 仍可下载，建议尽快保存。' : 'Expires after viewing in Telegram. TelePulse can archive it locally.'}
+            />
           )}
 
           <DownloadBlock
@@ -226,7 +235,7 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
             </>
           }
         >
-          <Row label={media.platform === 'telegram' ? '来源' : '作者/频道'}>
+          <Row label={media.platform === 'telegram' ? (isZh ? '来源' : 'Source') : isZh ? '作者/频道' : 'Channel'}>
             {media.source.name}
             {media.platform === 'telegram' && media.source.kind !== 'saved' && (
               <span className="ml-1.5 font-mono text-[11.5px] text-fg-3">{media.source.handle}</span>
@@ -234,25 +243,31 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
           </Row>
           {media.platform === 'telegram' ? (
             <>
-              <Row label="消息 ID" mono>
+              <Row label={isZh ? '消息 ID' : 'Message ID'} mono>
                 #{media.messageId}
               </Row>
-              <Row label="数据中心">
-                DC{media.dc} · {DC_LOCATION[media.dc] ?? '云节点'}
+              <Row label={isZh ? '数据中心' : 'Data Center'}>
+                DC{media.dc} · {dcLocationLabel(media.dc, locale)}
               </Row>
-              <Row label="内容保护">
+              <Row label={isZh ? '内容保护' : 'Protection'}>
                 {media.protected ? (
-                  <span className="text-guard">禁止转发（不影响下载）</span>
+                  <span className="text-guard">{isZh ? '禁止转发（不影响下载）' : 'Forward-restricted (downloadable)'}</span>
                 ) : media.selfDestruct ? (
-                  <span className="text-guard">限时查看</span>
+                  <span className="text-guard">{isZh ? '限时查看' : 'Timed'}</span>
                 ) : (
-                  '无'
+                  isZh ? '无' : 'None'
                 )}
               </Row>
             </>
           ) : (
-            <Row label="网络路由">
-              {platformById(media.platform).region === 'domestic' ? '国内站点 · 默认直连' : '海外站点 · 智能代理/直连'}
+            <Row label={isZh ? '网络路由' : 'Route'}>
+              {platformById(media.platform).region === 'domestic'
+                ? isZh
+                  ? '国内站点 · 默认直连'
+                  : 'CN Site · Direct'
+                : isZh
+                  ? '海外站点 · 智能代理/直连'
+                  : 'Global · Smart Proxy / Direct'}
             </Row>
           )}
         </Section>
@@ -290,7 +305,8 @@ function DownloadBlock({
   onExportPublic: (path: string) => void
 }) {
   const s = useAppStore()
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const isZh = locale.startsWith('zh')
   const qPos = useQueuePosition(task?.status === 'queued' ? task.id : undefined)
   const supportsQualityChoice =
     media.platform !== 'telegram' && media.platform !== 'local' && media.platform !== 'direct'
@@ -327,7 +343,7 @@ function DownloadBlock({
           <div className="rounded-xl border border-line bg-white/[0.02] p-2.5">
             <div className="mb-1.5 flex items-center justify-between text-[11px] text-fg-3">
               <span>{t('inspector.qualityLabel')}</span>
-              <span className="text-[10.5px] text-fg-4">OSS 上限 1080p</span>
+              <span className="text-[10.5px] text-fg-4">{isZh ? 'OSS 上限 1080p' : 'OSS Cap: 1080p'}</span>
             </div>
             <div className="grid grid-cols-3 gap-1">
               {QUALITY_PILLS.map((opt) => {
@@ -360,7 +376,7 @@ function DownloadBlock({
           onClick={() => s.enqueue(media.id, supportsQualityChoice ? selectedQuality : undefined)}
           className="h-11 text-[14px]"
         >
-          {`${t('inspector.downloadFast')}（${s.workersPerTask} 线程）`}
+          {isZh ? `${t('inspector.downloadFast')}（${s.workersPerTask} 线程）` : `${t('inspector.downloadFast')} (${s.workersPerTask} Threads)`}
         </Button>
         <div className="flex items-center gap-1.5 px-0.5 text-micro text-fg-3">
           <Folder size={12} className="shrink-0" />
@@ -387,7 +403,7 @@ function DownloadBlock({
               <span className="ml-0.5 text-sm text-fg-3">%</span>
             </span>
             <span className="font-mono text-xs text-accent-fg tabular-nums">
-              {task.speed > 0 ? formatSpeed(task.speed) : '握手分片中…'}
+              {task.speed > 0 ? formatSpeed(task.speed) : isZh ? '握手分片中…' : 'Connecting chunks…'}
             </span>
           </div>
           <Progress value={pct} status="downloading" resumeAt={task.resumeAt} size="sm" className="mt-2" />
@@ -396,18 +412,24 @@ function DownloadBlock({
               {formatBytes(task.received)} / {formatBytes(task.total)}
             </span>
             <span>
-              {task.speed > 0 ? `剩余 ${formatEtaWords((task.total - task.received) / Math.max(task.speed, 1))}` : `${task.activeWorkers ?? s.workersPerTask} 连接并发`}
+              {task.speed > 0
+                ? isZh
+                  ? `剩余 ${formatEtaWords((task.total - task.received) / Math.max(task.speed, 1), locale)}`
+                  : `ETA ${formatEtaWords((task.total - task.received) / Math.max(task.speed, 1), locale)}`
+                : isZh
+                  ? `${task.activeWorkers ?? s.workersPerTask} 连接并发`
+                  : `${task.activeWorkers ?? s.workersPerTask} connections`}
             </span>
           </div>
           <div className="mt-3 flex flex-wrap gap-1.5">
             <Button size="sm" icon={Pause} onClick={() => s.pause(task.id)} className="min-w-[84px] flex-1">
-              暂停
+              {isZh ? '暂停' : 'Pause'}
             </Button>
             <Button size="sm" variant="ghost" icon={X} onClick={() => s.cancel(task.id)}>
-              取消
+              {isZh ? '取消' : 'Cancel'}
             </Button>
             <Button size="sm" variant="ghost" iconRight={ArrowRight} onClick={() => s.navigate('downloads')}>
-              下载管理
+              {t('nav.downloads')}
             </Button>
           </div>
         </div>
@@ -621,21 +643,46 @@ function PlayerButton({ media }: { media: MediaItem }) {
 }
 
 function StreamField({ media }: { media: MediaItem }) {
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
   const url = media.loopbackStreamUrl
   const [copied, flag] = useFlag()
   const isTg = media.platform === 'telegram'
   return (
     <div>
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-        <span className="text-xs font-medium text-fg-2">{isTg ? '本机 HTTP 206 流地址' : '直连音视频流地址'}</span>
+        <span className="text-xs font-medium text-fg-2">
+          {isTg ? (isZh ? '本机 HTTP 206 流地址' : 'Local HTTP 206 Stream URL') : isZh ? '直连音视频流地址' : 'Direct Media Stream URL'}
+        </span>
         <span className="flex items-center gap-1.5 text-micro text-fg-3">
           <StatusDot tone={url ? 'ok' : 'idle'} />
-          {url ? (isTg ? '流服务运行中' : '直链已就绪') : isTg ? '等待解析' : '分轨音视频需下载后合并播放'}
+          {url
+            ? isTg
+              ? isZh
+                ? '流服务运行中'
+                : 'Stream Ready'
+              : isZh
+                ? '直链已就绪'
+                : 'Direct URL Ready'
+            : isTg
+              ? isZh
+                ? '等待解析'
+                : 'Pending Resolve'
+              : isZh
+                ? '分轨音视频需下载后合并播放'
+                : 'Separate A/V tracks — download to mux'}
         </span>
       </div>
       <div className="flex h-9 items-center gap-1 rounded-lg border border-line-strong bg-black/30 pr-1 pl-2.5">
         <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg-2 select-text">
-          {url ?? (isTg ? '点击右上角菜单「重新解析」以签发本机流会话' : '该平台高清视频采用音视频分轨传输，请点击上方按钮高速下载合并')}
+          {url ??
+            (isTg
+              ? isZh
+                ? '点击右上角菜单「重新解析」以签发本机流会话'
+                : 'Use menu "Re-resolve" to issue a local stream session'
+              : isZh
+                ? '该平台高清视频采用音视频分轨传输，请点击上方按钮高速下载合并'
+                : 'High-res video uses separate A/V streams — click above to download & mux')}
         </span>
         {url && (
           <Button
@@ -648,21 +695,25 @@ function StreamField({ media }: { media: MediaItem }) {
             }}
             className={copied ? '!text-ok' : undefined}
           >
-            {copied ? '已复制' : '复制'}
+            {copied ? (isZh ? '已复制' : 'Copied') : isZh ? '复制' : 'Copy'}
           </Button>
         )}
       </div>
-      <p className="mt-1.5 text-micro text-fg-3">可粘贴到 PotPlayer、VLC、MPV 等任意支持 HTTP Range 的播放器</p>
+      <p className="mt-1.5 text-micro text-fg-3">
+        {isZh ? '可粘贴到 PotPlayer、VLC、MPV 等任意支持 HTTP Range 的播放器' : 'Paste into PotPlayer, VLC, MPV, or any HTTP Range player'}
+      </p>
     </div>
   )
 }
 
 function CopyIconButton({ text, label }: { text: string; label: string }) {
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
   const [copied, flag] = useFlag()
   return (
     <IconButton
       icon={copied ? Check : Link2}
-      label={copied ? '已复制' : label}
+      label={copied ? (isZh ? '已复制' : 'Copied') : label}
       iconClassName={copied ? 'text-ok' : undefined}
       onClick={() => {
         void copyText(text)

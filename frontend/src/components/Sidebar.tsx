@@ -347,6 +347,8 @@ function SourceItem({
 
 function TransferWidget({ wide }: { wide: boolean }) {
   const s = useAppStore()
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
   const tasks = useTasks()
   const live = tasks.filter((t) => t.status === 'downloading')
   const pending = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued')
@@ -368,7 +370,19 @@ function TransferWidget({ wide }: { wide: boolean }) {
 
   if (!wide) {
     return (
-      <Tooltip label={live.length ? `下载中 ${(speed / MB).toFixed(1)} MB/s` : '没有进行中的下载'} side="right" className="flex justify-center pb-2">
+      <Tooltip
+        label={
+          live.length
+            ? isZh
+              ? `下载中 ${(speed / MB).toFixed(1)} MB/s`
+              : `Downloading ${(speed / MB).toFixed(1)} MB/s`
+            : isZh
+              ? '没有进行中的下载'
+              : 'No active downloads'
+        }
+        side="right"
+        className="flex justify-center pb-2"
+      >
         <button type="button" onClick={() => s.navigate('downloads')} className="flex w-11 flex-col items-center gap-0.5 rounded-lg py-1.5 hover:bg-white/[0.04]">
           <ArrowDownToLine size={14} className={live.length ? 'text-accent-fg' : 'text-fg-4'} />
           <span className="font-mono text-[10px] text-fg-3 tabular-nums">{live.length ? (speed / MB).toFixed(1) : '—'}</span>
@@ -385,7 +399,7 @@ function TransferWidget({ wide }: { wide: boolean }) {
         className="mx-2.5 mb-2.5 flex items-center gap-2.5 rounded-xl border border-line bg-surface/60 px-3 py-2.5 text-left text-micro text-fg-3 transition-colors hover:border-white/[0.12]"
       >
         <ArrowDownToLine size={14} className="text-fg-4" />
-        没有进行中的下载
+        {isZh ? '没有进行中的下载' : 'No active downloads'}
       </button>
     )
   }
@@ -399,10 +413,10 @@ function TransferWidget({ wide }: { wide: boolean }) {
       <div className="flex items-center justify-between text-micro text-fg-3">
         <span className="flex items-center gap-1.5">
           <ArrowDownToLine size={12} className="text-accent-fg" />
-          传输中
+          {isZh ? '传输中' : 'Transferring'}
         </span>
         <span className="tabular-nums">
-          {live.length} 进行 · {queued} 排队
+          {isZh ? `${live.length} 进行 · ${queued} 排队` : `${live.length} active · ${queued} queued`}
         </span>
       </div>
       <div className="mt-1 flex items-end justify-between gap-2">

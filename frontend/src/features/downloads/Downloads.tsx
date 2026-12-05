@@ -24,7 +24,7 @@ import { Button, Chip, IconButton, Progress, Segmented, Sparkline, Switch } from
 import { backend } from '@/lib/backend'
 import { formatBytes, formatEta, formatEtaWords, formatRelative, formatSpeed } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
-import { DC_LOCATION, PlatformGlyph, platformById } from '@/lib/platforms'
+import { dcLocationLabel, PlatformGlyph, platformById, platformDisplayName } from '@/lib/platforms'
 import { cn } from '@/lib/utils'
 import { filePath, useAppStore, useQueuePosition, useTasks } from '@/store'
 import type { DownloadTask, ResumeBitmapInfo } from '@/types'
@@ -36,7 +36,8 @@ const ROW_GRID =
 
 export function Downloads() {
   const s = useAppStore()
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const isZh = locale.startsWith('zh')
   const tasks = useTasks()
   const [filter, setFilter] = useState<Filter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -148,14 +149,18 @@ export function Downloads() {
             <div className="mt-4 flex items-center gap-3 rounded-xl border border-accent/25 bg-accent/[0.06] py-2.5 pr-2.5 pl-4 animate-slide-down">
               <History size={18} className="shrink-0 text-accent-fg" />
               <div className="min-w-0 flex-1">
-                <div className="text-body font-medium text-fg">检测到 {interrupted.length} 个上次关闭时未完成的任务</div>
-                <div className="text-micro text-fg-3">分片位图已保存在 `.resume.json`，继续时会自动从断点处续传。</div>
+                <div className="text-body font-medium text-fg">
+                  {isZh ? `检测到 ${interrupted.length} 个上次关闭时未完成的任务` : `Detected ${interrupted.length} unfinished task(s) from last session`}
+                </div>
+                <div className="text-micro text-fg-3">
+                  {isZh ? '分片位图已保存在 `.resume.json`，继续时会自动从断点处续传。' : 'Chunk bitmaps are saved in .resume.json for automatic resume.'}
+                </div>
               </div>
               <Button size="sm" variant="ghost" onClick={() => setResumeDismissed(true)}>
-                稍后
+                {isZh ? '稍后' : 'Later'}
               </Button>
               <Button size="sm" variant="primary" icon={Play} onClick={s.resumeInterrupted}>
-                全部继续
+                {isZh ? '全部继续' : 'Resume All'}
               </Button>
             </div>
           )}
@@ -261,28 +266,35 @@ function Stat({ icon: Icon, label, value, sub, children }: { icon: LucideIcon; l
 }
 
 function StatusChip({ task }: { task: DownloadTask }) {
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
   const qPos = useQueuePosition(task.status === 'queued' ? task.id : undefined)
   switch (task.status) {
     case 'downloading':
       return (
         <Chip tone="accent" icon={ArrowDownToLine}>
-          下载中{task.activeWorkers ? ` · ${task.activeWorkers}T` : ''}
+          {isZh ? '下载中' : 'Downloading'}
+          {task.activeWorkers ? ` · ${task.activeWorkers}T` : ''}
         </Chip>
       )
     case 'queued':
-      return <Chip icon={Clock}>排队 · 第 {Math.max(1, qPos)} 位</Chip>
+      return (
+        <Chip icon={Clock}>
+          {isZh ? `排队 · 第 ${Math.max(1, qPos)} 位` : `Queued · #${Math.max(1, qPos)}`}
+        </Chip>
+      )
     case 'paused':
-      return <Chip icon={Pause}>已暂停</Chip>
+      return <Chip icon={Pause}>{isZh ? '已暂停' : 'Paused'}</Chip>
     case 'failed':
       return (
         <Chip tone="bad" icon={CircleAlert}>
-          失败
+          {isZh ? '失败' : 'Failed'}
         </Chip>
       )
     case 'done':
       return (
         <Chip tone="ok" icon={CircleCheck}>
-          已完成
+          {isZh ? '已完成' : 'Completed'}
         </Chip>
       )
   }
@@ -300,6 +312,8 @@ const TaskRow = memo(function TaskRow({
   onSelect: (id: string) => void
 }) {
   const s = useAppStore()
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
   const m = s.mediaById[task.mediaId]
   if (!m) return null
   const pct = task.total ? task.received / task.total : 0
@@ -312,21 +326,21 @@ const TaskRow = memo(function TaskRow({
 
   const actions: { icon: LucideIcon; label: string; run: () => void; danger?: boolean }[] = []
   if (task.status === 'downloading') {
-    actions.push({ icon: MonitorPlay, label: '程序内边下边播', run: () => s.playMedia(m, 'internal') })
-    actions.push({ icon: Pause, label: '暂停', run: () => s.pause(task.id) })
+    actions.push({ icon: MonitorPlay, label: isZh ? '程序内边下边播' : 'Stream in App', run: () => s.playMedia(m, 'internal') })
+    actions.push({ icon: Pause, label: isZh ? '暂停' : 'Pause', run: () => s.pause(task.id) })
   }
-  if (task.status === 'queued') actions.push({ icon: ArrowUp, label: '排到队首', run: () => s.prioritize(task.id) })
+  if (task.status === 'queued') actions.push({ icon: ArrowUp, label: isZh ? '排到队首' : 'Move to Top', run: () => s.prioritize(task.id) })
   if (task.status === 'paused') {
-    actions.push({ icon: MonitorPlay, label: '程序内边下边播', run: () => s.playMedia(m, 'internal') })
-    actions.push({ icon: Play, label: '继续（断点续传）', run: () => s.resume(task.id) })
+    actions.push({ icon: MonitorPlay, label: isZh ? '程序内边下边播' : 'Stream in App', run: () => s.playMedia(m, 'internal') })
+    actions.push({ icon: Play, label: isZh ? '继续（断点续传）' : 'Resume', run: () => s.resume(task.id) })
   }
-  if (task.status === 'failed') actions.push({ icon: RotateCw, label: '重试', run: () => s.resume(task.id) })
+  if (task.status === 'failed') actions.push({ icon: RotateCw, label: isZh ? '重试' : 'Retry', run: () => s.resume(task.id) })
   if (task.status === 'done') {
-    actions.push({ icon: Play, label: '打开文件', run: () => s.openFile(m, resolvedPath) })
+    actions.push({ icon: Play, label: isZh ? '打开文件' : 'Open File', run: () => s.openFile(m, resolvedPath) })
   }
-  actions.push({ icon: FolderOpen, label: '打开所在文件夹', run: () => s.reveal(resolvedPath) })
-  if (task.status === 'done') actions.push({ icon: Trash2, label: '删除记录（保留文件）', run: () => s.removeTask(task.id), danger: true })
-  else actions.push({ icon: X, label: '取消下载', run: () => s.cancel(task.id), danger: true })
+  actions.push({ icon: FolderOpen, label: isZh ? '打开所在文件夹' : 'Open Folder', run: () => s.reveal(resolvedPath) })
+  if (task.status === 'done') actions.push({ icon: Trash2, label: isZh ? '删除记录（保留文件）' : 'Remove Entry (Keep File)', run: () => s.removeTask(task.id), danger: true })
+  else actions.push({ icon: X, label: isZh ? '取消下载' : 'Cancel Download', run: () => s.cancel(task.id), danger: true })
 
   if (compact) {
     return (
@@ -362,7 +376,7 @@ const TaskRow = memo(function TaskRow({
             <div className="truncate text-body font-medium text-fg">{m.title}</div>
             <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-micro text-fg-3">
               <PlatformGlyph id={m.platform} size={12} />
-              <span className="truncate">{m.platform === 'telegram' ? (m.source.kind === 'saved' ? '收藏夹' : m.source.handle) : m.source.name}</span>
+              <span className="truncate">{m.platform === 'telegram' ? (m.source.kind === 'saved' ? (isZh ? '收藏夹' : 'Saved Messages') : m.source.handle) : m.source.name}</span>
               <span className="text-fg-4">·</span>
               <span className="shrink-0 tabular-nums">{formatBytes(task.total)}</span>
             </div>
@@ -373,7 +387,10 @@ const TaskRow = memo(function TaskRow({
           <div className="mt-1.5 flex items-center justify-between gap-2 text-micro text-fg-3 tabular-nums">
             <div className="min-w-0 flex-1 truncate">
               {task.status === 'done' ? (
-                <span>完成于 {formatRelative(task.finishedAt ?? Date.now())}</span>
+                <span>
+                  {isZh ? '完成于 ' : 'Completed '}
+                  {formatRelative(task.finishedAt ?? Date.now(), Date.now(), locale)}
+                </span>
               ) : task.status === 'failed' ? (
                 <span className="text-bad">{task.error}</span>
               ) : (
@@ -437,12 +454,12 @@ const TaskRow = memo(function TaskRow({
         <div className="truncate text-body font-medium text-fg">{m.title}</div>
         <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-micro text-fg-3">
           <PlatformGlyph id={m.platform} size={12} />
-          <span className="truncate">{m.platform === 'telegram' ? (m.source.kind === 'saved' ? '收藏夹' : m.source.handle) : m.source.name}</span>
+          <span className="truncate">{m.platform === 'telegram' ? (m.source.kind === 'saved' ? (isZh ? '收藏夹' : 'Saved Messages') : m.source.handle) : m.source.name}</span>
           <span className="text-fg-4">·</span>
           <span className="shrink-0 tabular-nums">{formatBytes(task.total)}</span>
           {task.interrupted && (
             <Chip tone="warn" size="xs" icon={History}>
-              上次未完成
+              {isZh ? '上次未完成' : 'Unfinished'}
             </Chip>
           )}
         </div>
@@ -452,7 +469,11 @@ const TaskRow = memo(function TaskRow({
         <Progress value={pct} status={task.status} resumeAt={task.resumeAt} size="sm" />
         <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-micro leading-4 text-fg-3 tabular-nums">
           {task.status === 'done' ? (
-            <span className="truncate">完成于 {formatRelative(task.finishedAt ?? Date.now())} · 双击打开文件</span>
+            <span className="truncate">
+              {isZh
+                ? `完成于 ${formatRelative(task.finishedAt ?? Date.now(), Date.now(), locale)} · 双击打开文件`
+                : `Completed ${formatRelative(task.finishedAt ?? Date.now(), Date.now(), locale)} · Double-click to open`}
+            </span>
           ) : task.status === 'failed' ? (
             <span className="truncate text-bad">{task.error}</span>
           ) : (
@@ -463,13 +484,17 @@ const TaskRow = memo(function TaskRow({
               {task.status === 'downloading' && (
                 <>
                   <span className="whitespace-nowrap text-accent-fg">{formatSpeed(task.speed)}</span>
-                  <span className="whitespace-nowrap">剩余 {formatEta(eta)}</span>
+                  <span className="whitespace-nowrap">
+                    {isZh ? '剩余' : 'ETA'} {formatEta(eta)}
+                  </span>
                 </>
               )}
-              {task.status === 'queued' && <span className="truncate">等待空闲下载槽</span>}
-              {task.status === 'paused' && <span className="truncate">进度已保存</span>}
+              {task.status === 'queued' && <span className="truncate">{isZh ? '等待空闲下载槽' : 'Waiting for slot'}</span>}
+              {task.status === 'paused' && <span className="truncate">{isZh ? '进度已保存' : 'Progress saved'}</span>}
               {task.resumeAt != null && task.status === 'downloading' && (
-                <span className="truncate text-fg-3">自 {Math.round(task.resumeAt * 100)}% 续传</span>
+                <span className="truncate text-fg-3">
+                  {isZh ? `自 ${Math.round(task.resumeAt * 100)}% 续传` : `Resuming from ${Math.round(task.resumeAt * 100)}%`}
+                </span>
               )}
             </>
           )}
@@ -497,11 +522,13 @@ const TaskRow = memo(function TaskRow({
 
 function TaskDetail({ task, compact, onClose }: { task?: DownloadTask; compact?: boolean; onClose?: () => void }) {
   const s = useAppStore()
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
   const m = task ? s.mediaById[task.mediaId] : undefined
   if (!task || !m) {
     return (
       <aside className="flex w-[280px] shrink-0 flex-col items-center justify-center border-l border-line bg-panel px-8 text-center text-micro text-fg-3 xl:w-[312px] 2xl:w-[340px]">
-        选择任务查看分片与速度详情
+        {isZh ? '选择任务查看分片与速度详情' : 'Select a task to inspect chunks & speed'}
       </aside>
     )
   }
@@ -519,8 +546,8 @@ function TaskDetail({ task, compact, onClose }: { task?: DownloadTask; compact?:
       )}
     >
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-line px-4 text-xs font-medium text-fg-3">
-        <span>任务详情</span>
-        {onClose && <IconButton size="xs" icon={X} label="关闭" onClick={onClose} />}
+        <span>{isZh ? '任务详情' : 'Task Details'}</span>
+        {onClose && <IconButton size="xs" icon={X} label={isZh ? '关闭' : 'Close'} onClick={onClose} />}
       </div>
       <div key={task.id} className="flex-1 space-y-4 overflow-y-auto p-4 animate-fade-in">
         <div className="relative aspect-video overflow-hidden rounded-xl bg-black ring-1 ring-white/[0.08]">
@@ -544,68 +571,79 @@ function TaskDetail({ task, compact, onClose }: { task?: DownloadTask; compact?:
         <Progress value={pct} status={task.status} resumeAt={task.resumeAt} size="md" />
 
         <div className="grid grid-cols-3 gap-2">
-          <MiniStat label="当前速度" value={live ? formatSpeed(task.speed) : '—'} accent={live} />
-          <MiniStat label="剩余时间" value={live && task.speed > 0 ? formatEtaWords((task.total - task.received) / task.speed) : task.status === 'done' ? '已完成' : '—'} />
-          <MiniStat label="已下载" value={formatBytes(task.received)} />
+          <MiniStat label={isZh ? '当前速度' : 'Speed'} value={live ? formatSpeed(task.speed) : '—'} accent={live} />
+          <MiniStat
+            label={isZh ? '剩余时间' : 'Remaining'}
+            value={
+              live && task.speed > 0
+                ? formatEtaWords((task.total - task.received) / task.speed, locale)
+                : task.status === 'done'
+                  ? isZh
+                    ? '已完成'
+                    : 'Done'
+                  : '—'
+            }
+          />
+          <MiniStat label={isZh ? '已下载' : 'Downloaded'} value={formatBytes(task.received)} />
         </div>
 
         <div className="rounded-xl border border-line bg-surface p-3">
-          <div className="flex items-center justify-between text-micro text-fg-3">
-            <span>实时速度 · 近 30 秒</span>
-            <span className="font-mono tabular-nums">
-              均值 {formatSpeed(avg)} · 峰值 {formatSpeed(peak)}
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-micro text-fg-3">
+            <span className="whitespace-nowrap">{isZh ? '实时速度 · 近 30 秒' : 'Speed (30s)'}</span>
+            <span className="font-mono whitespace-nowrap tabular-nums">
+              {isZh ? `均值 ${formatSpeed(avg)} · 峰值 ${formatSpeed(peak)}` : `Avg ${formatSpeed(avg)} · Peak ${formatSpeed(peak)}`}
             </span>
           </div>
           <Sparkline data={live ? task.history : []} width={290} height={52} className="mt-2.5 w-full" />
-          {!live && <div className="mt-1 text-center text-[10.5px] text-fg-4">任务未在传输</div>}
+          {!live && <div className="mt-1 text-center text-[10.5px] text-fg-4">{isZh ? '任务未在传输' : 'Not transferring'}</div>}
         </div>
 
         {m.platform === 'telegram' && <ChunkMap task={task} mediaId={m.id} fileName={m.fileName} title={m.title} />}
 
         <dl className="space-y-2.5 text-xs">
-          <DetailRow label="保存到">
+          <DetailRow label={isZh ? '保存到' : 'Save To'}>
             <span className="font-mono text-[11.5px] select-text">{resolvedPath}</span>
           </DetailRow>
-          <DetailRow label="来源">
+          <DetailRow label={isZh ? '来源' : 'Source'}>
             {m.source.name}{' '}
             <span className="font-mono text-[11.5px] text-fg-3">
-              {m.platform === 'telegram' ? (m.source.kind === 'saved' ? '' : m.source.handle) : platformById(m.platform).name}
+              {m.platform === 'telegram' ? (m.source.kind === 'saved' ? '' : m.source.handle) : platformDisplayName(m.platform, locale)}
             </span>
           </DetailRow>
           {m.url && (
-            <DetailRow label="原始链接">
+            <DetailRow label={isZh ? '原始链接' : 'Origin URL'}>
               <span className="font-mono text-[11.5px] select-text">{m.url}</span>
             </DetailRow>
           )}
-          <DetailRow label={m.platform === 'telegram' ? '数据中心' : '所属平台'}>
-            {m.platform === 'telegram' ? `DC${m.dc} · ${DC_LOCATION[m.dc] ?? '云节点'}` : platformById(m.platform).name}
+          <DetailRow label={m.platform === 'telegram' ? (isZh ? '数据中心' : 'Data Center') : isZh ? '所属平台' : 'Platform'}>
+            {m.platform === 'telegram' ? `DC${m.dc} · ${dcLocationLabel(m.dc, locale)}` : platformDisplayName(m.platform, locale)}
           </DetailRow>
-          <DetailRow label="创建时间">{formatRelative(task.createdAt)}</DetailRow>
+          <DetailRow label={isZh ? '创建时间' : 'Created'}>{formatRelative(task.createdAt, Date.now(), locale)}</DetailRow>
         </dl>
       </div>
       <div className="flex gap-2 border-t border-line p-3">
         {task.status === 'downloading' && (
           <Button size="sm" icon={Pause} className="flex-1" onClick={() => s.pause(task.id)}>
-            暂停
+            {isZh ? '暂停' : 'Pause'}
           </Button>
         )}
         {(task.status === 'paused' || task.status === 'failed') && (
           <Button size="sm" variant="primary" icon={task.status === 'failed' ? RotateCw : Play} className="flex-1" onClick={() => s.resume(task.id)}>
-            {task.status === 'failed' ? '重试' : '继续下载'}
+            {task.status === 'failed' ? (isZh ? '重试' : 'Retry') : isZh ? '继续下载' : 'Resume'}
           </Button>
         )}
         {task.status === 'queued' && (
           <Button size="sm" icon={ArrowUp} className="flex-1" onClick={() => s.prioritize(task.id)}>
-            排到队首
+            {isZh ? '排到队首' : 'Move to Top'}
           </Button>
         )}
         {task.status === 'done' && (
           <Button size="sm" variant="primary" icon={Play} className="flex-1" onClick={() => s.openFile(m, resolvedPath)}>
-            打开文件
+            {isZh ? '打开文件' : 'Open File'}
           </Button>
         )}
         <Button size="sm" icon={FolderOpen} className="flex-1" onClick={() => s.reveal(resolvedPath)}>
-          打开文件夹
+          {isZh ? '打开文件夹' : 'Open Folder'}
         </Button>
       </div>
     </aside>
@@ -624,7 +662,7 @@ function MiniStat({ label, value, accent }: { label: string; value: string; acce
 function DetailRow({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex gap-3">
-      <dt className="w-16 shrink-0 text-fg-3">{label}</dt>
+      <dt className="w-20 shrink-0 text-fg-3">{label}</dt>
       <dd className="min-w-0 flex-1 break-all text-fg-2">{children}</dd>
     </div>
   )
@@ -642,6 +680,8 @@ const ChunkMap = memo(function ChunkMap({
   title: string
 }) {
   const s = useAppStore()
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
   const [bitmap, setBitmap] = useState<ResumeBitmapInfo | null>(null)
 
   useEffect(() => {
@@ -696,9 +736,11 @@ const ChunkMap = memo(function ChunkMap({
   return (
     <div className="rounded-xl border border-line bg-surface p-3">
       <div className="flex items-center justify-between text-micro text-fg-3">
-        <span>真实分片位图 {bitmap ? '(.resume.json)' : ''}</span>
+        <span>
+          {isZh ? '真实分片位图' : 'Live Chunk Bitmap'} {bitmap ? '(.resume.json)' : ''}
+        </span>
         <span className="font-mono tabular-nums">
-          {doneChunks.toLocaleString()} / {chunks.toLocaleString()} 片
+          {doneChunks.toLocaleString()} / {chunks.toLocaleString()} {isZh ? '片' : 'chunks'}
         </span>
       </div>
       <div className="mt-2.5 grid gap-[3px]" style={{ gridTemplateColumns: `repeat(${COLS}, minmax(0, 1fr))` }}>
@@ -718,9 +760,9 @@ const ChunkMap = memo(function ChunkMap({
         })}
       </div>
       <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-fg-3">
-        <Legend cls={doneColor} label="已完成" />
-        {inflight > 0 && <Legend cls="bg-accent-hi" label={`并发传输 (${inflight} 连接)`} />}
-        <Legend cls="bg-white/[0.08]" label="待下载" />
+        <Legend cls={doneColor} label={isZh ? '已完成' : 'Completed'} />
+        {inflight > 0 && <Legend cls="bg-accent-hi" label={isZh ? `并发传输 (${inflight} 连接)` : `Active (${inflight} conns)`} />}
+        <Legend cls="bg-white/[0.08]" label={isZh ? '待下载' : 'Pending'} />
       </div>
     </div>
   )
