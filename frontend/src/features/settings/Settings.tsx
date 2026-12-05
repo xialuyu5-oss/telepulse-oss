@@ -675,7 +675,7 @@ function DownloadsSection() {
             label="完成后自动打开所在文件夹"
           />
         </Row>
-        <Row label="按来源群组/平台自动建子目录" desc="开启后下载文件将自动按来源归类存放（如 水蜜桃影视 2.0/xxx.mp4）">
+        <Row label="按来源群组/平台自动建子目录" desc="开启后下载文件将自动按来源归类存放（如 Telegram_Official/xxx.mp4）">
           <Switch
             checked={s.settings.organize_by_source}
             onChange={(v) => s.updateSettings({ organize_by_source: v })}

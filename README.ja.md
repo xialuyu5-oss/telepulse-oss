@@ -4,9 +4,32 @@
 
 > **共同参加。** このプロジェクトは ChatGPT、Grok Build、Devin、Antigravity が共同で参加して作られています。メンテナーが目標を定め、結果を確認し、採用を決めています。OpenAI、xAI、Cognition、Google の公式製品ではありません。
 
-![TelePulse OSS の概要。MTProto、1日2本の暗号化枠、HTTP 206、1080p](docs/images/telepulse-map.jpg)
+## 画面プレビュー
 
-*概要の図です。アプリのスクリーンショットではありません。*
+![TelePulse OSS ワークベンチ ＆ 1080p 画質選択パネル](docs/screenshots/01-workbench.png)
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/02-downloads.png" alt="ダウンロード管理と 512 KB レジュームビットマップ" /><br />
+      <sub><b>ダウンロード管理</b> — リアルタイム速度グラフと 512 KB <code>.resume.json</code> ビットマップ</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03-quota-vault.png" alt="1日2本のローカル暗号化枠ダイアログ" /><br />
+      <sub><b>暗号化日次枠</b> — 1日異なる動画2本固定（AES-256-GCM + DPAPI 保護）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04-welcome.png" alt="Obsidian Studio ウェルカム画面" /><br />
+      <sub><b>クイックスタート</b> — Telegram MTProto や Bilibili / YouTube / X / TikTok 等 27+ サイトを自動認識</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/telepulse-map.jpg" alt="TelePulse OSS 概要図" /><br />
+      <sub><b>構成概要</b> — MTProto、1日2本枠、ループバック HTTP 206、1080p 上限</sub>
+    </td>
+  </tr>
+</table>
 
 ![暗号化セッション、1日2本、ループバック HTTP 206、1080p 上限](docs/diagrams/pipeline.svg)
 

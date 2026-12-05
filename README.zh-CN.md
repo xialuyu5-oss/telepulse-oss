@@ -4,9 +4,32 @@
 
 > **共同参与。** 本项目由 ChatGPT、Grok Build、Devin 与 Antigravity 共同参与完成。维护者设定目标、审阅结果，并决定最终取舍。这是独立项目，并非 OpenAI、xAI、Cognition 或 Google 的官方产品。
 
-![总览：MTProto、每天两个视频的加密配额、HTTP 206 与 1080P](docs/images/telepulse-map.jpg)
+## 界面预览
 
-*总览插图，不是客户端截图。*
+![TelePulse OSS 工作台与 1080P 解析下载面板](docs/screenshots/01-workbench.png)
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/02-downloads.png" alt="多线程下载管理与分片断点位图" /><br />
+      <sub><b>下载管理</b> — 实时速率曲线与 512 KB <code>.resume.json</code> 真实分片位图</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03-quota-vault.png" alt="每日 2 视频本地加密配额保险箱" /><br />
+      <sub><b>加密配额</b> — 每日固定 2 个独立视频，AES-256-GCM + DPAPI 防篡改保护</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04-welcome.png" alt="欢迎页与多平台快速开始" /><br />
+      <sub><b>欢迎工作台</b> — 自动识别 Telegram、B站、YouTube、X、TikTok 等 27+ 站点</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/telepulse-map.jpg" alt="TelePulse OSS 架构总览图" /><br />
+      <sub><b>架构总览</b> — MTProto、每日 2 视频加密仓、环回 HTTP 206 与 1080P 上限</sub>
+    </td>
+  </tr>
+</table>
 
 ![四道硬限制：加密会话、每天两个视频、本机 HTTP 206、1080P 上限](docs/diagrams/pipeline.svg)
 

@@ -4,9 +4,32 @@
 
 > **Joint participation.** ChatGPT, Grok Build, Devin, and Antigravity worked on this project together. The maintainer set the goals, reviewed the results, and decided what to keep. This is an independent project, not an official product of OpenAI, xAI, Cognition, or Google.
 
-![TelePulse OSS overview: MTProto, a two-video daily vault, HTTP 206, and 1080p](docs/images/telepulse-map.jpg)
+## Interface preview
 
-*Overview illustration, not a screenshot of the app.*
+![TelePulse OSS — Workbench, 1080p Quality Selector & Multi-Thread Inspector](docs/screenshots/01-workbench.png)
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/02-downloads.png" alt="Downloads Queue & 512 KB Resume Bitmap" /><br />
+      <sub><b>Download Manager</b> — multi-connection MTProto speed graph &amp; <code>.resume.json</code> chunk bitmap</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03-quota-vault.png" alt="Encrypted 2-Video Daily Quota Vault" /><br />
+      <sub><b>Daily Quota Vault</b> — hardcoded 2 distinct videos/day backed by AES-256-GCM + DPAPI</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04-welcome.png" alt="Obsidian Studio Welcome & Quick Start" /><br />
+      <sub><b>Quick Start</b> — auto link detection for Telegram MTProto, Bilibili, YouTube, X, TikTok &amp; 27+ sites</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/telepulse-map.jpg" alt="TelePulse OSS Architecture Map" /><br />
+      <sub><b>Architecture Overview</b> — MTProto, 2-video vault, loopback HTTP 206 &amp; 1080p ceiling</sub>
+    </td>
+  </tr>
+</table>
 
 ![Four limits: encrypted session, two videos a day, loopback HTTP 206, and a 1080p ceiling](docs/diagrams/pipeline.svg)
 
