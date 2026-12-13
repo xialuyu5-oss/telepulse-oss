@@ -1,8 +1,16 @@
 # TelePulse OSS
 
-**English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
+**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · **[Gallery](https://crazysop.github.io/projects/telepulse-oss/)**
 
-> **Joint participation.** ChatGPT, Grok Build, Devin, and Antigravity worked on this project together. The maintainer set the goals, reviewed the results, and decided what to keep. This is an independent project, not an official product of OpenAI, xAI, Cognition, or Google.
+<a href="https://crazysop.github.io/projects/telepulse-oss/"><img align="right" src=".github/rootseeker.png" width="80" alt="TelePulse OSS"></a>
+
+`Source only` · Rust · Tauri 2 · React
+
+**Browse local videos and stream Telegram media through a local HTTP bridge.**
+
+Batch import and sort by duration or size. Online extraction is limited to two distinct videos a day and up to 1080p.
+
+[Workbench](docs/screenshots/01-workbench.png)
 
 ## Interface preview
 
@@ -117,3 +125,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-oss.ps1 -Carg
 ## License
 
 Released under the [MIT License](LICENSE).
+
+---
+
+> **Joint participation.** ChatGPT, Grok Build, Devin, and Antigravity worked on this project together. The maintainer set the goals, reviewed the results, and decided what to keep. This is an independent project, not an official product of OpenAI, xAI, Cognition, or Google.
+
+---
+
+[← RootSeeker · All projects](https://github.com/xialuyu5-oss/xialuyu5-oss/blob/main/README.md)

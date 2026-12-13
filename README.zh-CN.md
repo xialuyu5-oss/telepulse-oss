@@ -1,8 +1,16 @@
 # TelePulse OSS
 
-[English](README.md) | **简体中文** | [日本語](README.ja.md)
+[English](README.md) · **简体中文** · [日本語](README.ja.md) · **[作品集](https://crazysop.github.io/projects/telepulse-oss/?lang=zh-CN)**
 
-> **共同参与。** 本项目由 ChatGPT、Grok Build、Devin 与 Antigravity 共同参与完成。维护者设定目标、审阅结果，并决定最终取舍。这是独立项目，并非 OpenAI、xAI、Cognition 或 Google 的官方产品。
+<a href="https://crazysop.github.io/projects/telepulse-oss/?lang=zh-CN"><img align="right" src=".github/rootseeker.png" width="80" alt="TelePulse OSS"></a>
+
+`仅源码` · Rust · Tauri 2 · React
+
+**在桌面管理本地视频，通过本机 HTTP 服务串流 Telegram 媒体。**
+
+本地可批量导入，按时长或大小排序。在线提取每天限两个不同视频，最高 1080p。
+
+[工作台截图](docs/screenshots/01-workbench.png)
 
 ## 界面预览
 
@@ -131,3 +139,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-oss.ps1 -Carg
 ## License
 
 本项目依据 [MIT License](LICENSE) 发布。
+
+---
+
+> **共同参与。** 本项目由 ChatGPT、Grok Build、Devin 与 Antigravity 共同参与完成。维护者设定目标、审阅结果，并决定最终取舍。这是独立项目，并非 OpenAI、xAI、Cognition 或 Google 的官方产品。
+
+---
+
+[← RootSeeker · 全部作品](https://github.com/xialuyu5-oss/xialuyu5-oss/blob/main/README.zh-CN.md)
