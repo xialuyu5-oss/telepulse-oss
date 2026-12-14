@@ -2,9 +2,7 @@ import { lazy, Suspense } from 'react'
 import { DialogHost } from '@/components/DialogHost'
 import { MobileTabBar } from '@/components/MobileTabBar'
 import { MobileTopBar } from '@/components/MobileTopBar'
-import { QuotaModal } from '@/components/QuotaModal'
 import { Sidebar } from '@/components/Sidebar'
-import { StreamPlayer } from '@/components/StreamPlayer'
 import { TitleBar } from '@/components/TitleBar'
 import { Toasts } from '@/components/Toasts'
 import { Workbench } from '@/features/workbench/Workbench'
@@ -18,6 +16,8 @@ const Onboarding = lazy(() => import('@/features/onboarding/Onboarding').then((m
 const ChatBrowserModal = lazy(() =>
   import('@/features/workbench/ChatBrowserModal').then((m) => ({ default: m.ChatBrowserModal })),
 )
+const StreamPlayer = lazy(() => import('@/components/StreamPlayer').then((m) => ({ default: m.StreamPlayer })))
+const QuotaModal = lazy(() => import('@/components/QuotaModal').then((m) => ({ default: m.QuotaModal })))
 
 export default function App() {
   return (
@@ -65,13 +65,21 @@ function Shell() {
         )}
       </div>
       {s.isMobileLayout && s.bootstrapped && !s.onboarding && <MobileTabBar />}
-      <StreamPlayer />
+      {!!s.streamSession && (
+        <Suspense fallback={null}>
+          <StreamPlayer />
+        </Suspense>
+      )}
       {s.chatBrowserOpen && (
         <Suspense fallback={null}>
           <ChatBrowserModal />
         </Suspense>
       )}
-      <QuotaModal />
+      {s.quotaOpen && (
+        <Suspense fallback={null}>
+          <QuotaModal />
+        </Suspense>
+      )}
       <DialogHost />
       <Toasts />
     </div>

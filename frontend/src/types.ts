@@ -77,6 +77,16 @@ export interface MediaItem {
   selfDestruct?: boolean
 }
 
+export interface ResolvedBatch {
+  id: string
+  url: string
+  label: string
+  platform: PlatformId
+  mediaIds: string[]
+  createdAt: number
+  sourceKind?: 'single_link' | 'multi_input'
+}
+
 export type TaskStatus = 'queued' | 'downloading' | 'paused' | 'done' | 'failed'
 
 export interface DownloadTask {
@@ -97,6 +107,7 @@ export interface DownloadTask {
   interrupted?: boolean
   error?: string
   localPath?: string
+  requestedQuality?: DownloadQuality
   history: number[]
 }
 

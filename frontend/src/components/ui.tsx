@@ -666,7 +666,7 @@ export function ModalHeader({
   onClose?: () => void
 }) {
   return (
-    <div className="flex items-start gap-3 px-5 pt-5 pb-4">
+    <div className="flex shrink-0 items-start gap-3 px-5 pt-5 pb-4">
       {icon}
       <div className="min-w-0 flex-1">
         <h2 className="text-title font-semibold text-fg">{title}</h2>
@@ -678,7 +678,7 @@ export function ModalHeader({
 }
 
 export function ModalFooter({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn('flex items-center gap-2 border-t border-line bg-white/[0.015] px-5 py-3.5', className)}>{children}</div>
+  return <div className={cn('flex shrink-0 items-center gap-2 border-t border-line bg-white/[0.015] px-5 py-3.5', className)}>{children}</div>
 }
 
 /* ——— Misc ——— */

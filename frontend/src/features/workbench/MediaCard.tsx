@@ -1,5 +1,5 @@
 import { memo, type MouseEvent, type ReactNode } from 'react'
-import { Check, Download, FolderOpen, Loader2, Pause, Play, RotateCw, Shield, Timer, X, type LucideIcon } from 'lucide-react'
+import { Check, Download, FolderOpen, Loader2, Pause, Play, RotateCw, Shield, Timer, Trash2, X, type LucideIcon } from 'lucide-react'
 import { Button, Chip, IconButton, Progress, Tooltip } from '@/components/ui'
 import { SOURCE_ICON } from '@/components/Sidebar'
 import { formatBytes, formatClock, formatEta, formatSpeed } from '@/lib/format'
@@ -24,11 +24,13 @@ export const MediaCard = memo(function MediaCard({
   selectMode,
   batchChecked,
   onToggleBatch,
+  onContextMenu,
 }: {
   media: MediaItem
   selectMode?: boolean
   batchChecked?: boolean
   onToggleBatch?: (id: string) => void
+  onContextMenu?: (e: MouseEvent, media: MediaItem) => void
 }) {
   const s = useAppStore()
   const { locale, t } = useI18n()
@@ -46,6 +48,13 @@ export const MediaCard = memo(function MediaCard({
           s.select(media.id)
           if (s.isMobileLayout) s.setMobileInspectorOpen(true)
         }
+      }}
+      onContextMenu={(e) => {
+        if (!onContextMenu) return
+        e.preventDefault()
+        e.stopPropagation()
+        s.select(media.id)
+        onContextMenu(e, media)
       }}
       onDoubleClick={() => !selectMode && s.playMedia(media)}
       className={cn(
@@ -200,30 +209,56 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
             tooltipSide="left"
             onClick={stop(() => s.reveal(localTarget))}
           />
+          <IconButton
+            size="xs"
+            icon={Trash2}
+            label={t('card.remove')}
+            tooltipSide="left"
+            className="text-fg-3 hover:!bg-bad/12 hover:!text-bad"
+            onClick={stop(() => s.removeMedia(media.id))}
+          />
         </div>
       </div>
     )
   }
   if (!task) {
     return (
-      <div className="flex h-7 items-center justify-between gap-2">
+      <div className="flex h-7 items-center justify-between gap-1.5">
         <span className="truncate text-micro text-fg-3 tabular-nums">
           {media.platform === 'telegram' ? `DC${media.dc}` : platformDisplayName(media.platform, locale)} · {media.codec.split(' ')[0]}
         </span>
-        <Button size="sm" variant="subtle" icon={Download} onClick={stop(() => s.enqueue(media.id))} className="hover:!bg-accent hover:!text-white">
-          {t('card.download')}
-        </Button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <IconButton
+            size="xs"
+            icon={Trash2}
+            label={t('card.remove')}
+            tooltipSide="top"
+            className="text-fg-3 hover:!bg-bad/12 hover:!text-bad"
+            onClick={stop(() => s.removeMedia(media.id))}
+          />
+          <Button size="sm" variant="subtle" icon={Download} onClick={stop(() => s.enqueue(media.id))} className="hover:!bg-accent hover:!text-white">
+            {t('card.download')}
+          </Button>
+        </div>
       </div>
     )
   }
   const pct = task.total ? task.received / task.total : 0
   const bar = (extra: ReactNode, action?: ReactNode) => (
-    <div className="flex h-7 items-center gap-2">
+    <div className="flex h-7 items-center gap-1.5">
       <div className="flex min-w-0 flex-1 flex-col justify-center gap-1.5">
         <div className="flex items-center justify-between gap-2 text-micro leading-3 tabular-nums">{extra}</div>
         <Progress value={pct} status={task.status} resumeAt={task.resumeAt} size="xs" />
       </div>
       {action}
+      <IconButton
+        size="xs"
+        icon={Trash2}
+        label={t('card.remove')}
+        tooltipSide="left"
+        className="text-fg-3 hover:!bg-bad/12 hover:!text-bad"
+        onClick={stop(() => s.removeMedia(media.id))}
+      />
     </div>
   )
   switch (task.status) {
@@ -264,13 +299,23 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
       )
     case 'failed':
       return (
-        <div className="flex h-7 items-center justify-between gap-2">
+        <div className="flex h-7 items-center justify-between gap-1.5">
           <span className="truncate text-micro text-bad">
             {isZh ? `失败 · 已保留 ${Math.floor(pct * 100)}%` : `Failed · ${Math.floor(pct * 100)}% saved`}
           </span>
-          <Button size="xs" variant="subtle" icon={RotateCw} onClick={stop(() => s.resume(task.id))}>
-            {isZh ? '重试' : 'Retry'}
-          </Button>
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button size="xs" variant="subtle" icon={RotateCw} onClick={stop(() => s.resume(task.id))}>
+              {isZh ? '重试' : 'Retry'}
+            </Button>
+            <IconButton
+              size="xs"
+              icon={Trash2}
+              label={t('card.remove')}
+              tooltipSide="left"
+              className="text-fg-3 hover:!bg-bad/12 hover:!text-bad"
+              onClick={stop(() => s.removeMedia(media.id))}
+            />
+          </div>
         </div>
       )
     case 'done':
@@ -287,6 +332,14 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
               label={isZh ? '打开所在文件夹' : 'Open Folder'}
               tooltipSide="left"
               onClick={stop(() => s.reveal(task.localPath || media.localPath || filePath(media, s.downloadDir)))}
+            />
+            <IconButton
+              size="xs"
+              icon={Trash2}
+              label={t('card.remove')}
+              tooltipSide="left"
+              className="text-fg-3 hover:!bg-bad/12 hover:!text-bad"
+              onClick={stop(() => s.removeMedia(media.id))}
             />
           </div>
         </div>

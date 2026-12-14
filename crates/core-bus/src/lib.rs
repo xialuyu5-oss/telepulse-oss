@@ -6,6 +6,7 @@ use core_memory::{MemoryPressureLevel, MemoryTelemetry};
 use core_ports::{AuthState, ClientFormFactor, MediaDescriptor, MediaId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Notify};
@@ -100,28 +101,55 @@ impl CommandBus {
 /// 按 `MediaId` 管理的协作式取消令牌表（切换视频或取消下载时毫秒级中止后台拉流）
 #[derive(Clone, Default)]
 pub struct TaskCancellationRegistry {
-    tokens: Arc<Mutex<HashMap<MediaId, CancellationToken>>>,
+    tokens: Arc<Mutex<HashMap<MediaId, (u64, CancellationToken)>>>,
+    next_gen: Arc<AtomicU64>,
 }
 
 impl TaskCancellationRegistry {
     pub fn register(&self, media_id: MediaId) -> CancellationToken {
+        let (_, tok) = self.register_scoped(media_id);
+        tok
+    }
+
+    pub fn register_scoped(&self, media_id: MediaId) -> (u64, CancellationToken) {
         let mut guard = self.tokens.lock().expect("cancel registry poisoned");
-        if let Some(prev) = guard.remove(&media_id) {
+        if let Some((_, prev)) = guard.remove(&media_id) {
             prev.cancel();
         }
+        let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let token = CancellationToken::new();
-        guard.insert(media_id, token.clone());
-        token
+        guard.insert(media_id, (gen_id, token.clone()));
+        (gen_id, token)
+    }
+
+    pub fn unregister_scoped(&self, media_id: &MediaId, gen_id: u64) {
+        let mut guard = self.tokens.lock().expect("cancel registry poisoned");
+        if matches!(guard.get(media_id), Some((g, _)) if *g == gen_id) {
+            guard.remove(media_id);
+        }
     }
 
     pub fn cancel(&self, media_id: &MediaId) -> bool {
         let mut guard = self.tokens.lock().expect("cancel registry poisoned");
-        if let Some(tok) = guard.remove(media_id) {
+        if let Some((_, tok)) = guard.remove(media_id) {
             tok.cancel();
             true
         } else {
             false
         }
+    }
+
+    #[cfg(test)]
+    pub fn active_len(&self) -> usize {
+        self.tokens.lock().expect("cancel registry poisoned").len()
+    }
+}
+
+struct HubTaskGuard(tokio::task::AbortHandle);
+
+impl Drop for HubTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -130,6 +158,7 @@ impl TaskCancellationRegistry {
 pub struct CoalescingEventHub {
     tx: broadcast::Sender<EngineEvent>,
     dirty_progress: Arc<Mutex<HashMap<MediaId, TransferProgress>>>,
+    _task_guard: Arc<HubTaskGuard>,
 }
 
 impl CoalescingEventHub {
@@ -140,7 +169,7 @@ impl CoalescingEventHub {
 
         let tx_clone = tx.clone();
         let dirty_clone = dirty_progress.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(flush_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -156,7 +185,11 @@ impl CoalescingEventHub {
             }
         });
 
-        Self { tx, dirty_progress }
+        Self {
+            tx,
+            dirty_progress,
+            _task_guard: Arc::new(HubTaskGuard(handle.abort_handle())),
+        }
     }
 
     /// 立即发布低频关键状态事件（登录变更、解析完成、告警等）
@@ -164,13 +197,26 @@ impl CoalescingEventHub {
         let _ = self.tx.send(event);
     }
 
-    /// 记录高频分片传输进度（O(1) 覆盖旧值，不阻塞拉流线程，等待下一帧统一刷新）
+    /// 记录高频分片传输进度（O(1) 覆盖旧值，不阻塞拉流线程，等待下一帧统一刷新；保护同帧终态不被在途进度覆盖）
     pub fn record_progress(&self, progress: TransferProgress) {
         let mut guard = self
             .dirty_progress
             .lock()
             .expect("dirty progress poisoned");
+        if matches!(progress.phase, DownloadPhase::Queued | DownloadPhase::Downloading) {
+            if let Some(existing) = guard.get(&progress.media_id) {
+                if matches!(existing.phase, DownloadPhase::Paused | DownloadPhase::Completed) {
+                    return;
+                }
+            }
+        }
         guard.insert(progress.media_id.clone(), progress);
+    }
+
+    pub fn clear_pending_progress(&self, media_id: &MediaId) {
+        if let Ok(mut guard) = self.dirty_progress.lock() {
+            guard.remove(media_id);
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {

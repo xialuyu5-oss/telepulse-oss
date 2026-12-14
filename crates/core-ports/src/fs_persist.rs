@@ -995,6 +995,47 @@ pub fn read_protected_secret_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
+/// 读取敏感凭证/会话字节流；若磁盘当前仍是明文（无 `TPDPAPI1:` 头或 Unix 权限宽松），读取后立即升级回受保护格式。
+pub fn read_and_upgrade_protected_secret_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("读取敏感文件 {} 失败: {e}", path.display()))?;
+    if let Some(cipher) = raw.strip_prefix(DPAPI_MAGIC) {
+        #[cfg(windows)]
+        {
+            return dpapi_unprotect_bytes(cipher);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = cipher;
+            return Err(format!(
+                "敏感文件 {} 使用了 Windows DPAPI 加密，当前非 Windows 系统无法解密",
+                path.display()
+            ));
+        }
+    }
+
+    let needs_upgrade = {
+        #[cfg(windows)]
+        {
+            true
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path)
+                .map(|m| (m.permissions().mode() & 0o777) != 0o600)
+                .unwrap_or(true)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
+        }
+    };
+    if needs_upgrade && !raw.is_empty() {
+        let _ = write_protected_secret_bytes(path, &raw);
+    }
+    Ok(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

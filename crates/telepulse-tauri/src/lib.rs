@@ -2,10 +2,13 @@
 
 mod cache_ops;
 mod daily_quota;
+mod diag_log;
 mod local_media;
 mod multi_platform;
 mod state;
 mod system_ops;
+
+use diag_log::DiagLogEntry;
 
 use cache_ops::{
     acquire_file_lifecycle_lock, cleanup_orphaned_staging_files, clear_app_cache_with_atomic_claim,
@@ -38,8 +41,8 @@ use std::sync::{Arc, Mutex};
 use system_ops::{
     check_local_files_meta, detect_local_proxies, detect_players, get_disk_free_bytes,
     launch_player, open_external_url, read_home_dc, read_resume_bitmap, reveal_in_explorer,
-    test_proxy_connection, DetectedPlayer, DetectedProxy, LocalFileMeta, ProxyTestResult,
-    ResumeBitmapInfo,
+    test_proxy_connection, trash_local_file, DetectedPlayer, DetectedProxy, LocalFileMeta,
+    ProxyTestResult, ResumeBitmapInfo,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio_util::sync::CancellationToken;
@@ -239,6 +242,49 @@ struct AppState {
     /// Telegram 恢复/引用刷新解析阶段的共享取消令牌（覆盖 resolve 到下载启动全链路，修复 P1 #5 / P1-09）
     tg_pre_download_cancels: Mutex<HashMap<String, (u64, CancellationToken)>>,
     thumb_sem: Arc<tokio::sync::Semaphore>,
+}
+
+fn ensure_authorized_local_path(state: &AppState, raw_path: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".into());
+    }
+    let p = Path::new(trimmed);
+    let canon = std::fs::canonicalize(p)
+        .map_err(|_| format!("未找到目标文件或目录: {trimmed}"))?;
+
+    let dl_dir = state
+        .runtime
+        .load_saved_config()
+        .map(|c| c.download_dir)
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| state.default_download_dir.clone());
+    let dl_path = PathBuf::from(&dl_dir);
+    let def_dl_path = PathBuf::from(&state.default_download_dir);
+
+    for root in [&dl_path, &def_dl_path, &state.data_dir] {
+        if let Ok(root_canon) = std::fs::canonicalize(root) {
+            if canon == root_canon || canon.starts_with(&root_canon) {
+                return Ok(canon);
+            }
+        }
+    }
+
+    if state.owned_media.contains_canonical_path(&canon) {
+        return Ok(canon);
+    }
+
+    let picked_ok = state
+        .user_picked_paths
+        .lock()
+        .expect("user_picked_paths lock")
+        .iter()
+        .any(|picked| picked == &canon || same_authorized_file(picked, &canon));
+    if picked_ok {
+        return Ok(canon);
+    }
+
+    Err("安全拦截：仅允许操作下载、应用数据或经用户显式选择的本地文件".into())
 }
 
 fn is_external_media_id(media_id: &str) -> bool {
@@ -552,7 +598,7 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
     if let Ok(_lifecycle) = state.file_lifecycle_lock.lock() {
         if let Ok(_os_lifecycle) = acquire_file_lifecycle_lock(&state.data_dir) {
             let active_staged = active_staged_import_keys(&state);
-            let _ = cleanup_orphaned_staging_files(&state.data_dir, 0, &active_staged);
+            let _ = cleanup_orphaned_staging_files(&state.data_dir, 1800, &active_staged);
         }
     }
 
@@ -642,6 +688,35 @@ async fn get_multi_platform_status_cmd(
 }
 
 #[tauri::command]
+async fn get_diag_logs_cmd(
+    limit: Option<usize>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<DiagLogEntry>, String> {
+    let data_dir = state.data_dir.clone();
+    let lim = limit.unwrap_or(120);
+    tokio::task::spawn_blocking(move || diag_log::read_diag_logs(&data_dir, lim))
+        .await
+        .map_err(|e| format!("读取诊断日志失败: {e}"))
+}
+
+#[tauri::command]
+async fn clear_diag_logs_cmd(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || diag_log::clear_diag_logs(&data_dir))
+        .await
+        .map_err(|e| format!("清空诊断日志失败: {e}"))?
+}
+
+#[tauri::command]
+async fn open_diag_log_dir_cmd(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let data_dir = state.data_dir.clone();
+    let log_path = tokio::task::spawn_blocking(move || diag_log::ensure_log_dir_and_file(&data_dir))
+        .await
+        .map_err(|e| format!("准备诊断日志目录失败: {e}"))??;
+    reveal_in_explorer(&log_path.to_string_lossy())
+}
+
+#[tauri::command]
 fn save_app_settings(
     mut settings: AppSettings,
     state: State<'_, Arc<AppState>>,
@@ -649,11 +724,12 @@ fn save_app_settings(
     settings.web_video_quality = clamp_oss_quality(&settings.web_video_quality).to_string();
     let max_tasks = settings.max_concurrent_tasks.clamp(1, 5);
     let workers = settings.workers_per_task.clamp(1, 16);
-    state.runtime.set_download_concurrency(max_tasks, workers);
-    state.ext_downloads.set_concurrency(max_tasks, workers);
     let mut guard = state.settings.lock().expect("settings lock");
     save_settings(&state.data_dir, &settings)?;
     *guard = settings.clone();
+    drop(guard);
+    state.runtime.set_download_concurrency(max_tasks, workers);
+    state.ext_downloads.set_concurrency(max_tasks, workers);
     Ok(settings)
 }
 
@@ -1463,6 +1539,7 @@ fn apply_oss_quota_to_resolved_items(
     }
     let single_item = items.len() == 1;
     let mut kept = Vec::with_capacity(items.len());
+    let mut alias_keys = Vec::new();
     for desc in items {
         let link_ref = if desc.original_link.trim().is_empty() {
             raw_url
@@ -1473,11 +1550,13 @@ fn apply_oss_quota_to_resolved_items(
         match state.daily_quota.check_can_consume_video(&key) {
             Ok(true) => {
                 record_video_key_mapping(state, &desc.media_id.0, raw_url, &key, single_item);
+                alias_keys.push(key);
                 kept.push(desc);
             }
             Ok(false) => {
                 state.daily_quota.record_video_consumption(&key)?;
                 record_video_key_mapping(state, &desc.media_id.0, raw_url, &key, single_item);
+                alias_keys.push(key);
                 kept.push(desc);
             }
             Err(err) => {
@@ -1488,6 +1567,9 @@ fn apply_oss_quota_to_resolved_items(
                 break;
             }
         }
+    }
+    if !alias_keys.is_empty() {
+        state.daily_quota.record_url_aliases(raw_url, &alias_keys);
     }
     let _ = app.emit("telepulse://quota-updated", state.daily_quota.snapshot());
     Ok(kept)
@@ -1513,30 +1595,84 @@ async fn resolve_link_cmd(
 
     if !is_saved_messages {
         let pre_key = lookup_or_compute_video_key(&state, None, raw_url.trim());
-        state.daily_quota.check_can_consume_video(&pre_key)?;
+        state
+            .daily_quota
+            .check_url_or_aliases_allowed(raw_url.trim(), &pre_key)?;
     }
 
     if is_tg {
         let parsed = parsed_tg.unwrap();
         let is_authorized = matches!(state.runtime.auth_state_now(), AuthState::Authorized { .. });
+        let tg_started = std::time::Instant::now();
+        let tg_proxy_desc = effective_proxy
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "direct".into());
         if is_authorized {
-            let items = state
+            match state
                 .runtime
                 .resolve_telegram_link(&raw_url, default_form_factor())
                 .await
-                .map_err(format_port_error)?;
-            let clean: Vec<_> = items.into_iter().filter(|d| !is_builtin_demo(d)).collect();
-            let allowed = if is_saved_messages {
-                clean
-            } else {
-                apply_oss_quota_to_resolved_items(&app, &state, &raw_url, clean)?
-            };
-            spawn_thumbnail_fetches(app, Arc::clone(&*state), &allowed);
-            return Ok(allowed);
+            {
+                Ok(items) => {
+                    let clean: Vec<_> = items.into_iter().filter(|d| !is_builtin_demo(d)).collect();
+                    diag_log::append_diag_log(
+                        &state.data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "resolve".into(),
+                            engine: "mtproto".into(),
+                            platform: "Telegram".into(),
+                            url: raw_url.clone(),
+                            ok: true,
+                            elapsed_ms: tg_started.elapsed().as_millis() as u64,
+                            proxy_used: tg_proxy_desc,
+                            summary: format!("MTProto 解析成功（{} 个视频）", clean.len()),
+                            detail: String::new(),
+                        },
+                    );
+                    let allowed = if is_saved_messages {
+                        clean
+                    } else {
+                        apply_oss_quota_to_resolved_items(&app, &state, &raw_url, clean)?
+                    };
+                    spawn_thumbnail_fetches(app, Arc::clone(&*state), &allowed);
+                    return Ok(allowed);
+                }
+                Err(err) => {
+                    let msg = format_port_error(err);
+                    diag_log::append_diag_log(
+                        &state.data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "resolve".into(),
+                            engine: "mtproto".into(),
+                            platform: "Telegram".into(),
+                            url: raw_url,
+                            ok: false,
+                            elapsed_ms: tg_started.elapsed().as_millis() as u64,
+                            proxy_used: tg_proxy_desc,
+                            summary: msg.clone(),
+                            detail: String::new(),
+                        },
+                    );
+                    return Err(msg);
+                }
+            }
         }
 
-        // 未登录免配置态：公开频道/消息直连网页通道解析，私密群/收藏夹才提示一键扫码解锁
+        // 未登录免配置态：公开频道/消息直连网页通道解析，评论区/私密群/收藏夹直接提示连接账号
         match parsed {
+            Ok(TelegramLink::PublicPost {
+                comment_id: Some(cid),
+                ..
+            }) => {
+                return Err(format!(
+                    "AUTH_REQUIRED::频道评论区视频 (?comment={cid}) 存储于关联讨论群组，网页免登录通道无法读取评论楼；请先连接 Telegram 账号以直接解析原片"
+                ));
+            }
             Ok(TelegramLink::PublicPost { .. }) => {
                 match multi_platform::resolve_external_url(
                     &raw_url,
@@ -1752,7 +1888,7 @@ async fn clear_app_cache_cmd(
         gc_stale_staged_imports(&state_arc, None);
         let active_staged = active_staged_import_keys(&state_arc);
         let staged_removed =
-            cleanup_orphaned_staging_files(&state_arc.data_dir, 600, &active_staged);
+            cleanup_orphaned_staging_files(&state_arc.data_dir, 1800, &active_staged);
 
         let prot = build_cache_protection_set(&state_arc, &dl_dir);
         let prot_for_claim = prot.clone();
@@ -2070,6 +2206,7 @@ async fn start_download_cmd(
     }
 
     tokio::spawn(async move {
+        let tg_dl_started = std::time::Instant::now();
         let mut target_id = MediaId(media_id.clone());
         let msg_id_hint = extract_tg_msg_id(&media_id).unwrap_or(0);
         let resolve_input = if is_saved || original_link.trim().is_empty() {
@@ -2204,6 +2341,22 @@ async fn start_download_cmd(
                         .register_media(&media_id, &path, false)
                         .unwrap_or_else(|_| state_arc.owned_media.current_seq());
                     let size_bytes = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+                    diag_log::append_diag_log(
+                        &state_arc.data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "download".into(),
+                            engine: "mtproto".into(),
+                            platform: "Telegram".into(),
+                            url: resolve_input.clone(),
+                            ok: true,
+                            elapsed_ms: tg_dl_started.elapsed().as_millis() as u64,
+                            proxy_used: "mtproto".into(),
+                            summary: format!("MTProto 下载完成 ({size_bytes} bytes)"),
+                            detail: format!("path={}", path.display()),
+                        },
+                    );
                     // 完成落盘后在后台顺便提取单帧清晰封面（-ss 关键帧快跳约 0.15s，不解码整部视频）
                     let bucket = media_bucket_key(&media_id);
                     let cache_dir = state_arc.media_server.thumb_root().join(&bucket);
@@ -2308,6 +2461,24 @@ async fn start_download_cmd(
                     if finish_download_run_if_current(&state_arc, &media_id, run_id) {
                         let paused_or_cancelled =
                             msg.contains("任务已暂停") || msg.contains("已取消排队");
+                        if !paused_or_cancelled {
+                            diag_log::append_diag_log(
+                                &state_arc.data_dir,
+                                DiagLogEntry {
+                                    id: 0,
+                                    timestamp_ms: 0,
+                                    action: "download".into(),
+                                    engine: "mtproto".into(),
+                                    platform: "Telegram".into(),
+                                    url: resolve_input.clone(),
+                                    ok: false,
+                                    elapsed_ms: tg_dl_started.elapsed().as_millis() as u64,
+                                    proxy_used: "mtproto".into(),
+                                    summary: msg.clone(),
+                                    detail: format!("media_id={media_id}"),
+                                },
+                            );
+                        }
                         let _ = app.emit(
                             "telepulse://download-failed",
                             DownloadFailedPayload {
@@ -2476,19 +2647,36 @@ fn launch_player_cmd(
 }
 
 #[tauri::command]
-fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
-    reveal_in_explorer(&path)
+fn reveal_in_explorer_cmd(path: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let canon = ensure_authorized_local_path(&state, &path)?;
+    reveal_in_explorer(&canon.to_string_lossy())
+}
+
+#[tauri::command]
+fn trash_local_file_cmd(
+    path: String,
+    output_path: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let canon = ensure_authorized_local_path(&state, &path)?;
+    let canon_out = output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ensure_authorized_local_path(&state, s).map(|p| p.to_string_lossy().to_string()))
+        .transpose()?;
+    trash_local_file(&canon.to_string_lossy(), canon_out.as_deref())
 }
 
 #[tauri::command]
 fn open_local_file_cmd(path: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let p = Path::new(&path);
-    if !p.exists() {
+    let canon = ensure_authorized_local_path(&state, &path)?;
+    if !canon.exists() {
         return Err(format!("本地文件不存在: {path}"));
     }
     let settings = state.settings.lock().expect("settings lock").clone();
     let custom = settings.custom_player_paths.get(&settings.player).cloned();
-    launch_player(&settings.player, custom.as_deref(), &path)
+    launch_player(&settings.player, custom.as_deref(), &canon.to_string_lossy())
 }
 
 #[tauri::command]
@@ -2903,6 +3091,9 @@ pub fn run() {
             get_bootstrap_state,
             get_quota_status_cmd,
             get_multi_platform_status_cmd,
+            get_diag_logs_cmd,
+            clear_diag_logs_cmd,
+            open_diag_log_dir_cmd,
             save_app_settings,
             save_ui_state_cmd,
             pick_directory,
@@ -2945,6 +3136,7 @@ pub fn run() {
             detect_players_cmd,
             launch_player_cmd,
             reveal_in_explorer_cmd,
+            trash_local_file_cmd,
             open_local_file_cmd,
             open_external_url_cmd,
             ensure_media_thumbnail_cmd,

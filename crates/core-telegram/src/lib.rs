@@ -599,16 +599,20 @@ impl StreamSessionPort for TelegramMediaAdapter {
             let slab_bytes = match self.slab_pool.get(media_id, slab_idx) {
                 Some(hit) => hit,
                 None => {
-                    let fetched = if is_live_doc {
-                        self.live.fetch_slab_512k(media_id, slab_idx).await?
-                    } else {
+                    let is_demo = matches!(
+                        media_id.0.as_str(),
+                        "tg:public_open_cinema_1042" | "tg:protected_209918231_312"
+                    );
+                    let fetched = if is_demo {
                         Self::synthesize_slab_bytes(slab_idx, slab_size)
+                    } else {
+                        self.live.fetch_slab_512k(media_id, slab_idx).await?
                     };
                     if fetched.is_empty() {
                         break;
                     }
                     self.slab_pool.put(media_id, slab_idx, fetched.clone());
-                    if is_live_doc {
+                    if is_live_doc && !is_demo {
                         let known_total = self.live.get_media_total_size(media_id).unwrap_or(total_size);
                         self.spawn_stream_prefetch(media_id, slab_idx, known_total, slab_size);
                     }

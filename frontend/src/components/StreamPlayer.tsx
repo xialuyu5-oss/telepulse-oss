@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Download,
   ExternalLink,
+  GripHorizontal,
   Loader2,
   Maximize2,
   Minimize2,
@@ -17,6 +19,7 @@ import {
 } from 'lucide-react'
 import { Button, Chip, IconButton, Tooltip } from '@/components/ui'
 import { backend } from '@/lib/backend'
+import { clampRectToViewport, focusFloatingPanel, getActiveFloatingPanel, useFloatingZ } from '@/lib/floating'
 import { formatBytes, formatClock, formatSpeed } from '@/lib/format'
 import { PlatformGlyph, platformById } from '@/lib/platforms'
 import { clamp, cn, isTypingTarget } from '@/lib/utils'
@@ -24,20 +27,100 @@ import { filePath, useAppStore, useTaskFor } from '@/store'
 import type { MediaItem } from '@/types'
 
 const RATES = [0.75, 1, 1.25, 1.5, 2]
+const STREAM_PIP_WIN_KEY = 'telepulse.stream_pip_window.v1'
+
+interface PipWindowState {
+  x: number
+  y: number
+  w: number | null
+}
+
+function defaultPipState(): PipWindowState {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+  return {
+    x: Math.max(16, vw - 388 - 20),
+    y: Math.max(56, vh - 320 - 20),
+    w: null,
+  }
+}
+
+function loadSavedPipState(): PipWindowState {
+  const fallback = defaultPipState()
+  if (typeof window === 'undefined') return fallback
+  try {
+    const raw = window.localStorage.getItem(STREAM_PIP_WIN_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw) as Partial<PipWindowState>
+    return {
+      x: typeof parsed.x === 'number' && Number.isFinite(parsed.x) ? parsed.x : fallback.x,
+      y: typeof parsed.y === 'number' && Number.isFinite(parsed.y) ? parsed.y : fallback.y,
+      w: typeof parsed.w === 'number' && Number.isFinite(parsed.w) ? parsed.w : null,
+    }
+  } catch {
+    return fallback
+  }
+}
 
 export function StreamPlayer() {
   const s = useAppStore()
   const sess = s.streamSession
   const media = sess ? s.mediaById[sess.mediaId] : undefined
-  if (!sess || !media) return null
-  return <StreamPlayerInner key={media.id} media={media} pip={sess.pip} />
+  const [pipState, setPipState] = useState<PipWindowState>(() => loadSavedPipState())
+
+  useEffect(() => {
+    if (!sess) return
+    if (sess.pip) focusFloatingPanel('stream-pip')
+  }, [sess?.mediaId, sess?.pip])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    try {
+      window.localStorage.setItem(STREAM_PIP_WIN_KEY, JSON.stringify(pipState))
+    } catch {}
+  }, [pipState])
+
+  if (!sess || !media || typeof document === 'undefined') return null
+
+  return createPortal(
+    <StreamPlayerInner
+      key={media.id}
+      media={media}
+      pip={sess.pip}
+      pipState={pipState}
+      onPipStateChange={setPipState}
+      onResetPipState={() => setPipState(defaultPipState())}
+    />,
+    document.body,
+  )
 }
 
-function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
+function StreamPlayerInner({
+  media,
+  pip,
+  pipState,
+  onPipStateChange,
+  onResetPipState,
+}: {
+  media: MediaItem
+  pip: boolean
+  pipState: PipWindowState
+  onPipStateChange: (next: PipWindowState | ((prev: PipWindowState) => PipWindowState)) => void
+  onResetPipState: () => void
+}) {
   const s = useAppStore()
   const task = useTaskFor(media.id)
   const localFile = task?.localPath || media.localPath
   const isLocalReady = task?.status === 'done' || !!media.localPath
+  const floatingZ = useFloatingZ('stream-pip')
+
+  const [viewport, setViewport] = useState(() => ({
+    vw: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    vh: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }))
+  const [videoAspect, setVideoAspect] = useState(() =>
+    media.width > 0 && media.height > 0 ? clamp(media.width / media.height, 0.42, 2.6) : 16 / 9,
+  )
 
   const [loading, setLoading] = useState(true)
   const [streamUrl, setStreamUrl] = useState<string | null>(null)
@@ -47,7 +130,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
 
   const [playing, setPlaying] = useState(false)
   const [time, setTime] = useState(0)
-  const [duration, setDuration] = useState(() => Math.max(1, media.duration))
+  const [duration, setDuration] = useState(() => Math.max(0, media.duration))
   const [bufferedEnd, setBufferedEnd] = useState(0)
   const [muted, setMuted] = useState(false)
   const [volume, setVolume] = useState(0.9)
@@ -59,7 +142,24 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
   const boxRef = useRef<HTMLDivElement>(null)
   const barRef = useRef<HTMLDivElement>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
+  const pipInteractionRef = useRef<{
+    mode: 'drag' | 'resize'
+    startX: number
+    startY: number
+    startLeft: number
+    startTop: number
+    startW: number
+    totalH: number
+  } | null>(null)
   useEffect(() => () => dragCleanupRef.current?.(), [])
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewport({ vw: window.innerWidth, vh: window.innerHeight })
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   const isSaved =
     media.source.kind === 'saved' || media.source.name.includes('收藏夹')
@@ -85,9 +185,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
       })
       .catch((err) => {
         if (!alive) return
-        setErrorMsg(
-          String(err).replace(/^(?:AUTH_REQUIRED|DAILY_LIMIT_REACHED|DAILY_LIMIT_CLOCK|DAILY_LIMIT_TAMPERED)::/, ''),
-        )
+        setErrorMsg(String(err).replace(/^AUTH_REQUIRED::/, ''))
       })
       .finally(() => {
         if (alive) setLoading(false)
@@ -129,7 +227,17 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
   }, [])
 
   useEffect(() => {
-    if (pip) return
+    if (pip) {
+      const onPipKey = (e: KeyboardEvent) => {
+        if (e.key !== 'Escape') return
+        if (isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return
+        if (!s.chatBrowserOpen || getActiveFloatingPanel() === 'stream-pip') {
+          s.closeStream()
+        }
+      }
+      window.addEventListener('keydown', onPipKey)
+      return () => window.removeEventListener('keydown', onPipKey)
+    }
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return
       if (e.code === 'Space') {
@@ -156,7 +264,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pip, duration])
+  }, [pip, duration, s.chatBrowserOpen])
 
   const togglePlay = () => {
     const v = videoRef.current
@@ -190,15 +298,17 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
   }
 
   const handleBarSeek = (clientX: number) => {
-    if (!barRef.current) return
+    if (!barRef.current || duration <= 0) return
     const rect = barRef.current.getBoundingClientRect()
     const frac = clamp((clientX - rect.left) / Math.max(rect.width, 1), 0, 1)
     seekTo(frac * duration)
   }
 
   const dlPct = task?.total ? clamp(task.received / task.total, 0, 1) : isLocalReady ? 1 : 0
-  const bufPct = duration > 0 ? clamp(bufferedEnd / duration, 0, 1) : 0
-  const playPct = duration > 0 ? clamp(time / duration, 0, 1) : 0
+  const hasDuration = duration > 0
+  const bufPct = hasDuration ? clamp(bufferedEnd / duration, 0, 1) : 0
+  const playPct = hasDuration ? clamp(time / duration, 0, 1) : 0
+  const showBufferingBar = loading || (!errorMsg && bufferedEnd === 0 && !isLocalReady && time === 0)
 
   const modeBadge =
     streamMode === 'local' || isLocalReady
@@ -207,15 +317,93 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
         ? 'MTProto 206 边下边播'
         : 'HTTP 206 代理直连流播'
 
+  const cinemaChromeH = 132
+  const maxCinemaW = Math.max(320, Math.min(1060, viewport.vw - 32))
+  const maxCinemaStageH = Math.max(180, viewport.vh - 40 - 32 - cinemaChromeH)
+  const idealCinemaW = Math.round(maxCinemaStageH * videoAspect)
+  const cinemaBoxW = Math.min(maxCinemaW, Math.max(Math.min(460, maxCinemaW), idealCinemaW))
+  const cinemaStageH = Math.min(maxCinemaStageH, Math.round(cinemaBoxW / videoAspect))
+
+  const pipChromeH = 104
+  const autoPipW = videoAspect < 0.9 ? 276 : 388
+  const maxPipW = Math.max(260, Math.min(760, viewport.vw - 24))
+  const pipW = clamp(pipState.w ?? autoPipW, 260, maxPipW)
+  const maxPipStageH = Math.max(140, Math.min(Math.round(viewport.vh * 0.62), viewport.vh - 44 - 16 - pipChromeH))
+  const pipStageH = clamp(Math.round(pipW / videoAspect), 140, maxPipStageH)
+  const pipBoxW = Math.min(pipW, Math.max(260, Math.round(pipStageH * Math.max(videoAspect, 0.72))))
+  const clampedPip = clampRectToViewport(
+    { x: pipState.x, y: pipState.y, w: pipBoxW, h: pipStageH + pipChromeH },
+    { minW: 260, minH: 220 },
+  )
+
+  const isDesktopPip = pip && !s.isMobileLayout
+
+  const beginPipInteraction = (mode: 'drag' | 'resize', e: ReactPointerEvent<HTMLElement>) => {
+    if (!isDesktopPip || e.button !== 0) return
+    if (mode === 'drag' && (e.target as HTMLElement).closest('button, input, a, [role="button"]')) return
+    e.preventDefault()
+    e.stopPropagation()
+    focusFloatingPanel('stream-pip')
+    e.currentTarget.setPointerCapture(e.pointerId)
+    pipInteractionRef.current = {
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      startLeft: clampedPip.x,
+      startTop: clampedPip.y,
+      startW: clampedPip.w,
+      totalH: clampedPip.h,
+    }
+  }
+
+  const movePipInteraction = (e: ReactPointerEvent<HTMLElement>) => {
+    const cur = pipInteractionRef.current
+    if (!cur) return
+    const dx = e.clientX - cur.startX
+    if (cur.mode === 'drag') {
+      const dy = e.clientY - cur.startY
+      const next = clampRectToViewport(
+        { x: cur.startLeft + dx, y: cur.startTop + dy, w: cur.startW, h: cur.totalH },
+        { minW: 260, minH: 220 },
+      )
+      onPipStateChange((prev) => ({ ...prev, x: next.x, y: next.y }))
+      return
+    }
+    const nextW = clamp(cur.startW + dx, 260, maxPipW)
+    const nextStageH = clamp(Math.round(nextW / videoAspect), 140, maxPipStageH)
+    const next = clampRectToViewport(
+      { x: cur.startLeft, y: cur.startTop, w: nextW, h: nextStageH + pipChromeH },
+      { minW: 260, minH: 220 },
+    )
+    onPipStateChange({ x: next.x, y: next.y, w: next.w })
+  }
+
+  const endPipInteraction = (e: ReactPointerEvent<HTMLElement>) => {
+    if (!pipInteractionRef.current) return
+    pipInteractionRef.current = null
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+  }
+
   return (
     <div
+      data-floating-panel={pip ? 'stream-pip' : undefined}
+      onPointerDown={() => {
+        if (isDesktopPip) focusFloatingPanel('stream-pip')
+      }}
       className={cn(
         pip
           ? s.isMobileLayout
             ? 'fixed right-3 left-3 bottom-[calc(64px+env(safe-area-inset-bottom,0px))] z-[140] animate-pop-in'
-            : 'fixed right-5 bottom-5 z-[140] w-[372px] animate-pop-in'
-          : 'fixed inset-0 z-[140] flex items-center justify-center bg-black/82 p-3 sm:p-5 animate-fade-in',
+            : 'fixed animate-pop-in'
+          : 'fixed inset-x-0 top-10 bottom-0 z-[140] flex items-center justify-center bg-black/82 p-3 sm:p-4 animate-fade-in',
       )}
+      style={
+        isDesktopPip
+          ? { left: clampedPip.x, top: clampedPip.y, width: clampedPip.w, zIndex: floatingZ }
+          : undefined
+      }
       onMouseDown={(e) => {
         if (!pip && e.target === e.currentTarget) s.setStreamPip(true)
       }}
@@ -223,17 +411,29 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
       <div
         ref={boxRef}
         className={cn(
-          'flex flex-col overflow-hidden border border-line-strong bg-[#0e1015] shadow-[0_28px_80px_rgb(0_0_0/0.85)]',
-          pip ? 'w-full rounded-xl' : 'w-full max-w-[1040px] rounded-2xl',
+          'relative flex max-h-full flex-col overflow-hidden border border-line-strong bg-[#0e1015] shadow-[0_28px_80px_rgb(0_0_0/0.85)]',
+          pip ? 'w-full rounded-xl' : 'rounded-2xl',
         )}
+        style={!pip && !fullscreen ? { width: cinemaBoxW, maxHeight: '100%' } : undefined}
       >
         {/* Top Bar */}
         <div
+          onPointerDown={(e) => beginPipInteraction('drag', e)}
+          onPointerMove={movePipInteraction}
+          onPointerUp={endPipInteraction}
+          onPointerCancel={endPipInteraction}
+          onDoubleClick={(e) => {
+            if (!isDesktopPip || (e.target as HTMLElement).closest('button')) return
+            onResetPipState()
+          }}
+          title={isDesktopPip ? '按住拖动悬浮预览窗 · 双击恢复右下角默认大小' : undefined}
           className={cn(
-            'flex items-center gap-2 border-b border-line bg-panel px-3.5',
-            pip ? 'h-9' : 'h-11',
+            'flex shrink-0 items-center gap-2 border-b border-line bg-panel px-3 select-none',
+            pip ? 'h-9' : 'h-11 px-3.5',
+            isDesktopPip && 'cursor-grab active:cursor-grabbing',
           )}
         >
+          {isDesktopPip && <GripHorizontal size={14} className="shrink-0 text-fg-3" />}
           <PlatformGlyph id={media.platform} size={pip ? 14 : 16} />
           <span className={cn('min-w-0 flex-1 truncate font-medium text-fg', pip ? 'text-xs' : 'text-body')}>
             {media.title}
@@ -248,7 +448,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
               后台下载 {Math.floor(dlPct * 100)}% · {formatSpeed(task.speed)}
             </span>
           )}
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1" onPointerDown={(e) => e.stopPropagation()}>
             {!pip && (
               <Tooltip label="用外部播放器打开">
                 <IconButton
@@ -259,7 +459,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
                 />
               </Tooltip>
             )}
-            <Tooltip label={pip ? '放大回影院模式' : '切换到右下角小窗边逛边看'}>
+            <Tooltip label={pip ? '放大回影院模式' : '切换到悬浮小窗边逛边看'}>
               <IconButton
                 size="sm"
                 icon={pip ? Maximize2 : PictureInPicture2}
@@ -267,13 +467,23 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
                 onClick={() => s.setStreamPip(!pip)}
               />
             </Tooltip>
-            <IconButton size="sm" icon={X} label="关闭播放器" onClick={s.closeStream} />
+            <IconButton
+              size="sm"
+              icon={X}
+              label="关闭播放器 (Esc)"
+              onClick={s.closeStream}
+              className="text-fg-2 hover:!bg-bad/20 hover:!text-bad"
+            />
           </div>
         </div>
 
-        {/* Video Stage */}
+        {/* Video Stage (exact aspect ratio, never clips top/bottom controls) */}
         <div
-          className="relative aspect-video w-full cursor-pointer bg-black"
+          className={cn(
+            'relative w-full cursor-pointer bg-black',
+            fullscreen ? 'min-h-0 flex-1' : 'shrink-0',
+          )}
+          style={fullscreen ? undefined : { height: pip ? pipStageH : cinemaStageH }}
           onClick={() => !loading && !errorMsg && togglePlay()}
         >
           <video
@@ -283,6 +493,15 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
             poster={media.thumb}
             className="h-full w-full object-contain"
             onLoadedMetadata={(e) => {
+              const v = e.currentTarget
+              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                setVideoAspect(clamp(v.videoWidth / v.videoHeight, 0.42, 2.6))
+              }
+              if (Number.isFinite(v.duration) && v.duration > 0) {
+                setDuration(v.duration)
+              }
+            }}
+            onDurationChange={(e) => {
               const v = e.currentTarget
               if (Number.isFinite(v.duration) && v.duration > 0) {
                 setDuration(v.duration)
@@ -303,7 +522,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
               if (streamUrl) {
                 setErrorMsg(
                   media.platform === 'telegram'
-                    ? '内置 HTML5 解码器不支持该封装/编码（如 HEVC 10bit），可转交 PotPlayer/VLC 边下边播，或下载后剪辑。'
+                    ? '内置 HTML5 解码器不支持该封装/编码（如 HEVC 10bit），可转交 PotPlayer/VLC 边下边播，或直接下载到本机观看。'
                     : '在线流加载受限或暂不支持该封装格式，可尝试「转交外部播放器」或直接高速下载到本地观看。',
                 )
               }
@@ -353,13 +572,14 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
           )}
         </div>
 
-        {/* Controls */}
-        <div className={cn('border-t border-line bg-panel', pip ? 'px-3 py-2' : 'px-4 py-2.5')}>
+        {/* Controls (always visible, never clipped) */}
+        <div className={cn('shrink-0 border-t border-line bg-panel', pip ? 'px-3 py-2' : 'px-4 py-2.5')}>
           {/* Progress Seek Bar */}
           <div
             ref={barRef}
             className="group relative flex h-4 cursor-pointer items-center"
             onMouseDown={(e) => {
+              if (!hasDuration) return
               dragCleanupRef.current?.()
               setSeeking(true)
               handleBarSeek(e.clientX)
@@ -377,17 +597,21 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
               window.addEventListener('mouseup', cleanup)
             }}
           >
-            <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/[0.1]">
+            <div className="relative h-2 w-full overflow-hidden rounded-full bg-white/[0.16] ring-1 ring-white/[0.06]">
+              {/* Initial buffering shimmer while stream warms up */}
+              {showBufferingBar && (
+                <div className="absolute inset-y-0 left-0 w-1/3 bg-[linear-gradient(90deg,transparent,rgb(94_162_255/0.85),transparent)] animate-indeterminate" />
+              )}
               {/* Download progress bar (underlay) */}
               {dlPct > 0 && (
                 <div
-                  className="absolute inset-y-0 left-0 w-full origin-left bg-ok/35"
+                  className="absolute inset-y-0 left-0 w-full origin-left bg-ok/40"
                   style={{ transform: `scaleX(${dlPct})` }}
                 />
               )}
               {/* HTML5 buffered progress */}
               <div
-                className="absolute inset-y-0 left-0 w-full origin-left bg-white/25"
+                className="absolute inset-y-0 left-0 w-full origin-left bg-white/30"
                 style={{ transform: `scaleX(${bufPct})` }}
               />
               {/* Playhead progress */}
@@ -397,7 +621,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
               />
             </div>
             <span
-              className="pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow"
+              className="pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow ring-2 ring-black/40"
               style={{ left: `${playPct * 100}%` }}
             />
           </div>
@@ -417,7 +641,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
             )}
 
             <span className="font-mono text-micro text-fg-2 tabular-nums">
-              {formatClock(Math.floor(time))} / {formatClock(Math.floor(duration))}
+              {formatClock(Math.floor(time))} / {hasDuration ? formatClock(Math.floor(duration)) : '--:--'}
             </span>
 
             {!pip && (
@@ -456,7 +680,7 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
 
             <span className="flex-1" />
 
-            {/* Live Download & Clip Actions */}
+            {/* Live Download Actions */}
             {!task && (
               <Button
                 size="xs"
@@ -505,6 +729,22 @@ function StreamPlayerInner({ media, pip }: { media: MediaItem; pip: boolean }) {
             )}
           </div>
         </div>
+
+        {isDesktopPip && (
+          <div
+            onPointerDown={(e) => beginPipInteraction('resize', e)}
+            onPointerMove={movePipInteraction}
+            onPointerUp={endPipInteraction}
+            onPointerCancel={endPipInteraction}
+            title="拖拽缩放悬浮预览窗"
+            className="absolute right-0 bottom-0 flex h-3.5 w-3.5 cursor-nwse-resize items-end justify-end p-0.5 text-fg-4 hover:text-fg-2"
+            aria-hidden
+          >
+            <svg width="9" height="9" viewBox="0 0 10 10" fill="none">
+              <path d="M9 3L3 9M9 6.5L6.5 9" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            </svg>
+          </div>
+        )}
       </div>
     </div>
   )

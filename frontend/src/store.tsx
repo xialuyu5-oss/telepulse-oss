@@ -28,8 +28,10 @@ import type {
   MediaItem,
   MemoryTelemetry,
   MultiPlatformStatus,
+  PlatformId,
   PlayerId,
   ProxyConfig,
+  ResolvedBatch,
   ResumeBitmapInfo,
   TaskStatus,
 } from '@/types'
@@ -217,6 +219,8 @@ interface Store {
   mediaIds: string[]
   mediaById: Record<string, MediaItem>
   fresh: string[]
+  latestBatch: ResolvedBatch | null
+  batchFilterId: string | null
   selectedId: string | null
   sourceFilter: string | null
   linkText: string
@@ -258,8 +262,14 @@ interface Store {
   syncSaved: () => void
   removeMedia: (id: string) => void
   removeManyMedia: (ids: string[]) => void
+  removeMediaAndTrashFile: (id: string) => Promise<void>
   importDescriptors: (list: RustMediaDescriptor[], autoDownload?: boolean) => void
   enqueue: (mediaId: string, qualityOverride?: DownloadQuality) => void
+  enqueueMany: (ids: string[], qualityOverride?: DownloadQuality) => number
+  setBatchFilterId: (id: string | null) => void
+  dismissLatestBatch: () => void
+  getBatchById: (batchId: string) => ResolvedBatch | null
+  batchForMedia: (mediaId: string) => ResolvedBatch | null
   pause: (id: string) => void
   resume: (id: string) => void
   cancel: (id: string) => void
@@ -411,6 +421,37 @@ export function useStore(): Store {
 
 let seq = 100
 const nid = () => ++seq
+const uid = (prefix: string) =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? `${prefix}-${crypto.randomUUID()}`
+    : `${prefix}-${Date.now().toString(36)}-${(++seq).toString(36)}`
+
+const BATCH_STORAGE_KEY = 'telepulse.resolved_batches.v1'
+
+function loadStoredBatches(): Record<string, ResolvedBatch> {
+  try {
+    const raw = window.localStorage.getItem(BATCH_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, ResolvedBatch>
+    if (!parsed || typeof parsed !== 'object') return {}
+    return parsed
+  } catch {
+    return {}
+  }
+}
+
+function saveStoredBatches(map: Record<string, ResolvedBatch>) {
+  try {
+    const entries = Object.values(map)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 40)
+    const trimmed: Record<string, ResolvedBatch> = {}
+    for (const b of entries) trimmed[b.id] = b
+    window.localStorage.setItem(BATCH_STORAGE_KEY, JSON.stringify(trimmed))
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [bootstrapped, setBootstrapped] = useState(false)
@@ -433,6 +474,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [localPaths, setLocalPaths] = useState<Record<string, string>>({})
   const [mediaIds, setMediaIds] = useState<string[]>([])
   const [fresh, setFresh] = useState<string[]>([])
+  const [batchesById, setBatchesById] = useState<Record<string, ResolvedBatch>>(() => loadStoredBatches())
+  const [latestBatchId, setLatestBatchId] = useState<string | null>(null)
+  const [batchFilterId, setBatchFilterId] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [sourceFilter, setSourceFilter] = useState<string | null>(null)
   const [linkText, setLinkText] = useState('')
@@ -508,6 +552,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     proxy,
     downloadDir,
     selectedId,
+    isMobileLayout,
   })
   live.current = {
     account,
@@ -521,6 +566,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     proxy,
     downloadDir,
     selectedId,
+    isMobileLayout,
   }
 
   const setTasks = (updater: DownloadTask[] | ((prev: DownloadTask[]) => DownloadTask[])) => {
@@ -572,6 +618,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       interrupted: !!t.interrupted,
       error: t.error ?? null,
       local_path: t.localPath ?? null,
+      requested_quality: t.requestedQuality ?? null,
     }))
     const rev = ++saveRevRef.current
     const epoch = uiSessionEpochRef.current
@@ -699,6 +746,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               interrupted: t.interrupted,
               error: t.error ?? undefined,
               localPath: t.local_path ?? undefined,
+              requestedQuality: (t.requested_quality as DownloadQuality | null | undefined) ?? undefined,
               history: [],
             }
           })
@@ -767,6 +815,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   : u.phase === 'queued'
                     ? 'queued'
                     : 'downloading'
+            // P1-06: 终态/已暂停任务忽略仍在路上的 downloading / queued 遥测，防止界面回跳
+            if (
+              (t.status === 'done' || t.status === 'failed' || t.status === 'paused') &&
+              (status === 'downloading' || status === 'queued')
+            ) {
+              return t
+            }
             const spd = status === 'downloading' ? u.speed_bps : 0
             const newTotal = Math.max(t.total, u.total_bytes)
             if (
@@ -1251,6 +1306,105 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return addedIds
   }
 
+  const upsertBatchRecords = (items: ResolvedBatch[]) => {
+    if (!items.length) return
+    setBatchesById((prev) => {
+      const next = { ...prev }
+      for (const b of items) next[b.id] = b
+      saveStoredBatches(next)
+      return next
+    })
+  }
+
+  const filterExistingBatch = (b: ResolvedBatch | undefined | null): ResolvedBatch | null => {
+    if (!b) return null
+    const present = b.mediaIds.filter((id) => !!rawMap[id])
+    if (present.length < 2) return null
+    return present.length === b.mediaIds.length ? b : { ...b, mediaIds: present }
+  }
+
+  const synthesizeNaturalBatchFor = (mediaId: string): ResolvedBatch | null => {
+    const raw = rawMap[mediaId]
+    if (!raw) return null
+    let keyId: string | null = null
+    let matched: string[] = []
+    if (raw.media_album_id != null && raw.media_album_id !== 0) {
+      keyId = `album:${raw.chat_id}:${raw.media_album_id}`
+      matched = mediaIds.filter((id) => {
+        const r = rawMap[id]
+        return r && r.chat_id === raw.chat_id && r.media_album_id === raw.media_album_id
+      })
+    } else {
+      const xMatch = mediaId.match(/^ext:x:(\d+)_\d+$/)
+      if (xMatch) {
+        const prefix = `ext:x:${xMatch[1]}_`
+        keyId = `xtweet:${xMatch[1]}`
+        matched = mediaIds.filter((id) => id.startsWith(prefix))
+      } else {
+        const link = (raw.original_link || '').trim()
+        if (link && link !== 'tg://saved' && !link.startsWith('local-file://')) {
+          keyId = `link:${link}`
+          matched = mediaIds.filter((id) => (rawMap[id]?.original_link || '').trim() === link)
+        }
+      }
+    }
+    if (!keyId || matched.length < 2) return null
+    return {
+      id: keyId,
+      url: raw.original_link || '',
+      label: raw.source_label ? `${raw.source_label} · ${raw.title}` : raw.title,
+      platform: mediaById[mediaId]?.platform ?? (mediaId.startsWith('ext:') ? 'web' : 'telegram'),
+      mediaIds: matched,
+      createdAt: 0,
+    }
+  }
+
+  const batchForMedia = (mediaId: string): ResolvedBatch | null => {
+    const candidates = Object.values(batchesById)
+      .filter((b) => b.mediaIds.includes(mediaId) && b.sourceKind !== 'multi_input')
+      .sort((a, b) => b.createdAt - a.createdAt)
+    for (const c of candidates) {
+      const valid = filterExistingBatch(c)
+      if (valid) return valid
+    }
+    return synthesizeNaturalBatchFor(mediaId)
+  }
+
+  const getBatchById = (batchId: string): ResolvedBatch | null => {
+    const stored = filterExistingBatch(batchesById[batchId])
+    if (stored) return stored
+    if (batchId.startsWith('album:')) {
+      const rest = batchId.slice('album:'.length).split(':')
+      const cid = Number(rest[0])
+      const aid = Number(rest[1])
+      const anchor = mediaIds.find((id) => rawMap[id]?.chat_id === cid && rawMap[id]?.media_album_id === aid)
+      return anchor ? synthesizeNaturalBatchFor(anchor) : null
+    }
+    if (batchId.startsWith('xtweet:')) {
+      const sid = batchId.slice('xtweet:'.length)
+      const anchor = mediaIds.find((id) => id.startsWith(`ext:x:${sid}_`))
+      return anchor ? synthesizeNaturalBatchFor(anchor) : null
+    }
+    if (batchId.startsWith('link:')) {
+      const link = batchId.slice('link:'.length)
+      const anchor = mediaIds.find((id) => (rawMap[id]?.original_link || '').trim() === link)
+      return anchor ? synthesizeNaturalBatchFor(anchor) : null
+    }
+    return null
+  }
+
+  const latestBatch = useMemo(() => {
+    if (!latestBatchId) return null
+    return filterExistingBatch(batchesById[latestBatchId])
+  }, [latestBatchId, batchesById, rawMap])
+
+  const dismissLatestBatch = () => {
+    if (batchFilterId && batchFilterId === latestBatchId) {
+      setBatchFilterId(null)
+    }
+    setLatestBatchId(null)
+  }
+
   const parse = (text: string) => {
     const links = detectLinks(text)
     if (!links.length) {
@@ -1305,12 +1459,29 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     void (async () => {
       const allResolved: RustMediaDescriptor[] = []
+      const perLinkBatches: ResolvedBatch[] = []
       let lastErr: string | null = null
       for (const l of targets) {
         try {
           const items = await backend.resolveLink(l.url)
+          const linkIds: string[] = []
           for (const it of items) {
+            if (!linkIds.includes(it.media_id)) linkIds.push(it.media_id)
             if (!allResolved.some((x) => x.media_id === it.media_id)) allResolved.push(it)
+          }
+          if (linkIds.length >= 2) {
+            const first = items[0]
+            perLinkBatches.push({
+              id: uid('batch'),
+              url: l.url,
+              label: first.source_label
+                ? `${first.source_label} · ${first.title || l.label}`
+                : first.title || l.label,
+              platform: l.platform ?? 'web',
+              mediaIds: linkIds,
+              createdAt: Date.now(),
+              sourceKind: 'single_link',
+            })
           }
         } catch (err) {
           lastErr = String(err)
@@ -1329,10 +1500,53 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
 
       const added = upsertResolvedDescriptors(allResolved)
+      const resolvedIds = allResolved.map((d) => d.media_id)
+      const toStore = [...perLinkBatches]
+      let activeBatchId: string | null = null
+      if (resolvedIds.length >= 2) {
+        if (perLinkBatches.length === 1 && targets.length === 1) {
+          activeBatchId = perLinkBatches[0].id
+        } else {
+          const combined: ResolvedBatch = {
+            id: uid('batch'),
+            url: targets[0].url,
+            label:
+              targets.length > 1
+                ? `${targets.length} 条链接合集（共 ${resolvedIds.length} 个视频）`
+                : allResolved[0].source_label
+                  ? `${allResolved[0].source_label} · ${allResolved[0].title || targets[0].label}`
+                  : allResolved[0].title || targets[0].label,
+            platform: targets[0].platform ?? 'web',
+            mediaIds: resolvedIds,
+            createdAt: Date.now(),
+            sourceKind: targets.length > 1 ? 'multi_input' : 'single_link',
+          }
+          toStore.push(combined)
+          activeBatchId = combined.id
+        }
+      }
+      upsertBatchRecords(toStore)
+      setLatestBatchId(activeBatchId)
+      setBatchFilterId(null)
       setFresh(added)
       setSelectedId(allResolved[0].media_id)
       setSourceFilter(null)
-      if (added.length) {
+      if (resolvedIds.length >= 2) {
+        showBanner({
+          tone: 'success',
+          sticky: true,
+          title: added.length
+            ? `解析完成 · 共 ${resolvedIds.length} 个视频（新增 ${added.length} 个）`
+            : `已定位同链接 ${resolvedIds.length} 个视频`,
+          detail: allResolved[0].title || allResolved[0].video.file_name,
+          action: {
+            label: `全部下载 (${resolvedIds.length})`,
+            run: () => {
+              enqueueMany(resolvedIds)
+            },
+          },
+        })
+      } else if (added.length) {
         showBanner({
           tone: 'success',
           title: `解析完成 · 新增 ${added.length} 个视频`,
@@ -1488,11 +1702,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
         setSelectedId((cur) => (cur && dropSet.has(cur) ? null : cur))
         setTasks((prev) => prev.filter((t) => !dropSet.has(t.mediaId)))
-        setLocalPaths((prev) => {
-          const next = { ...prev }
-          for (const id of removedLocalIds) delete next[id]
-          return next
-        })
+        pruneMediaState(dropSet)
         void backend.removeMediaCache(removedLocalIds).catch(() => {})
       }
 
@@ -1625,18 +1835,82 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  const pruneMediaState = (dropSet: Set<string>) => {
+    setRawMap((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const id of dropSet) {
+        if (id in next) {
+          delete next[id]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+    setLocalPaths((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const id of dropSet) {
+        if (id in next) {
+          delete next[id]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+    setCoverUrls((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const id of dropSet) {
+        if (id in next) {
+          delete next[id]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+    setFileMetaById((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const id of dropSet) {
+        if (id in next) {
+          delete next[id]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+    const removedBatchIds = new Set<string>()
+    setBatchesById((prev) => {
+      let changed = false
+      const next: Record<string, ResolvedBatch> = {}
+      for (const [bid, batch] of Object.entries(prev)) {
+        const filteredIds = batch.mediaIds.filter((id) => !dropSet.has(id))
+        if (filteredIds.length !== batch.mediaIds.length) changed = true
+        if (filteredIds.length >= 2) {
+          next[bid] = filteredIds.length === batch.mediaIds.length ? batch : { ...batch, mediaIds: filteredIds }
+        } else {
+          removedBatchIds.add(bid)
+          changed = true
+        }
+      }
+      if (changed) saveStoredBatches(next)
+      return changed ? next : prev
+    })
+    if (removedBatchIds.size > 0) {
+      setLatestBatchId((cur) => (cur && removedBatchIds.has(cur) ? null : cur))
+      setBatchFilterId((cur) => (cur && removedBatchIds.has(cur) ? null : cur))
+    }
+  }
+
   const removeMedia = (id: string) => {
+    const title = live.current.mediaById[id]?.title
     cancelAndDropTasksForMediaIds(new Set([id]))
     setMediaIds((ids) => ids.filter((i) => i !== id))
     setSelectedId((s) => (s === id ? null : s))
-    if (id.startsWith('local:')) {
-      setLocalPaths((prev) => {
-        const next = { ...prev }
-        delete next[id]
-        return next
-      })
-    }
+    pruneMediaState(new Set([id]))
     void backend.removeMediaCache([id]).catch(() => {})
+    pushToast({ kind: 'inline', tone: 'info', title: '已从列表移除', body: title })
   }
 
   const removeManyMedia = (ids: string[]) => {
@@ -1645,19 +1919,40 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     cancelAndDropTasksForMediaIds(dropSet)
     setMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
     setSelectedId((cur) => (cur && dropSet.has(cur) ? null : cur))
-    setLocalPaths((prev) => {
-      let changed = false
-      const next = { ...prev }
-      for (const id of ids) {
-        if (id.startsWith('local:') && id in next) {
-          delete next[id]
-          changed = true
-        }
-      }
-      return changed ? next : prev
-    })
+    pruneMediaState(dropSet)
     void backend.removeMediaCache(ids).catch(() => {})
     pushToast({ kind: 'inline', tone: 'info', title: `已从列表移除 ${ids.length} 个视频` })
+  }
+
+  const removeMediaAndTrashFile = async (id: string) => {
+    const m = live.current.mediaById[id]
+    const task = live.current.tasks.find((t) => t.mediaId === id)
+    const target = task?.localPath || m?.localPath || live.current.localPaths[id]
+    if (!target) {
+      removeMedia(id)
+      return
+    }
+    try {
+      await backend.trashLocalFile(target, null)
+      cancelAndDropTasksForMediaIds(new Set([id]))
+      setMediaIds((ids) => ids.filter((i) => i !== id))
+      setSelectedId((s) => (s === id ? null : s))
+      pruneMediaState(new Set([id]))
+      void backend.removeMediaCache([id]).catch(() => {})
+      pushToast({
+        kind: 'inline',
+        tone: 'ok',
+        title: live.current.isMobileLayout ? '已从列表移除并删除本地副本' : '已移除记录并将本地文件移入回收站',
+        body: m?.title || target,
+      })
+    } catch (e) {
+      pushToast({
+        kind: 'inline',
+        tone: 'bad',
+        title: '删除本地文件失败',
+        body: String(e),
+      })
+    }
   }
 
   /* ——— 下载调度与队列 ——— */
@@ -1710,21 +2005,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     const existing = live.current.tasks.find((t) => t.mediaId === mediaId)
     if (existing) {
+      const nextQ = qualityOverride ?? existing.requestedQuality
       if (existing.status === 'paused' || existing.status === 'failed') {
         setTasks((ts) =>
           ts.map((t) =>
             t.id === existing.id
-              ? { ...t, status: 'queued', queuedAt: Date.now(), interrupted: false, error: undefined }
+              ? { ...t, status: 'queued', queuedAt: Date.now(), interrupted: false, error: undefined, requestedQuality: nextQ }
               : t,
           ),
         )
-        startTaskInBackend(mediaId, undefined, qualityOverride)
+        startTaskInBackend(mediaId, undefined, nextQ)
       } else if (existing.status === 'done' && qualityOverride) {
         // Allow re-downloading in another quality or extracting M4A audio!
         setTasks((ts) =>
           ts.map((t) =>
             t.id === existing.id
-              ? { ...t, status: 'queued', received: 0, speed: 0, queuedAt: Date.now(), error: undefined }
+              ? { ...t, status: 'queued', received: 0, speed: 0, queuedAt: Date.now(), error: undefined, requestedQuality: qualityOverride }
               : t,
           ),
         )
@@ -1737,7 +2033,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const now = Date.now()
     setTasks((ts) => [
       {
-        id: `t-${nid()}`,
+        id: uid('t'),
         mediaId,
         status: 'queued',
         received: 0,
@@ -1745,6 +2041,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         speed: 0,
         queuedAt: now,
         createdAt: now,
+        requestedQuality: qualityOverride,
         history: [],
       },
       ...ts,
@@ -1757,6 +2054,91 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       body: m.title,
       actions: [{ label: '查看', run: () => navigate('downloads') }],
     })
+  }
+
+  const enqueueMany = (ids: string[], qualityOverride?: DownloadQuality): number => {
+    const unique = [...new Set(ids)].filter((id) => {
+      const m = live.current.mediaById[id]
+      return !!m && !id.startsWith('local:') && m.platform !== 'local'
+    })
+    if (!unique.length) return 0
+
+    const needsTgAuth = unique.some(
+      (id) =>
+        !id.startsWith('ext:') &&
+        !id.startsWith('direct:') &&
+        !id.startsWith('hls:') &&
+        !id.startsWith('local:'),
+    )
+    if (needsTgAuth && !live.current.savedConfig && !live.current.account) {
+      if (isMobileLayout) openOnboarding('login')
+      else void quickConnectQr()
+      return 0
+    }
+
+    const existingByMedia = new Map(live.current.tasks.map((t) => [t.mediaId, t]))
+    const toCreate: DownloadTask[] = []
+    const toResumeIds = new Set<string>()
+    const startIds: string[] = []
+    const now = Date.now()
+
+    unique.forEach((id, idx) => {
+      const m = live.current.mediaById[id]
+      if (!m) return
+      const ex = existingByMedia.get(id)
+      if (!ex) {
+        if (live.current.localPaths[id]) return
+        toCreate.push({
+          id: uid('t'),
+          mediaId: id,
+          status: 'queued',
+          received: 0,
+          total: m.sizeBytes,
+          speed: 0,
+          queuedAt: now + idx,
+          createdAt: now + idx,
+          requestedQuality: qualityOverride,
+          history: [],
+        })
+        startIds.push(id)
+      } else if (ex.status === 'paused' || ex.status === 'failed' || (ex.status === 'done' && qualityOverride)) {
+        toResumeIds.add(ex.id)
+        startIds.push(id)
+      }
+    })
+
+    if (!startIds.length) {
+      pushToast({ kind: 'inline', tone: 'info', title: '该组视频已全部在下载队列或已完成' })
+      return 0
+    }
+
+    setTasks((ts) => [
+      ...toCreate,
+      ...ts.map((t) =>
+        toResumeIds.has(t.id)
+          ? {
+              ...t,
+              status: 'queued' as const,
+              queuedAt: Date.now(),
+              resumeAt: t.total > 0 && t.received > 0 ? t.received / t.total : t.resumeAt,
+              interrupted: false,
+              error: undefined,
+              requestedQuality: qualityOverride ?? t.requestedQuality,
+            }
+          : t,
+      ),
+    ])
+    for (const id of startIds) {
+      const effectiveQ = qualityOverride ?? existingByMedia.get(id)?.requestedQuality
+      startTaskInBackend(id, undefined, effectiveQ)
+    }
+    pushToast({
+      kind: 'inline',
+      tone: 'ok',
+      title: `已将 ${startIds.length} 个视频全部加入下载队列`,
+      actions: [{ label: '查看队列', run: () => navigate('downloads') }],
+    })
+    return startIds.length
   }
 
   const importDescriptors = (list: RustMediaDescriptor[], autoDownload = false) => {
@@ -1786,7 +2168,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const ex = existingByMedia.get(d.media_id)
       if (!ex) {
         toCreate.push({
-          id: `t-${nid()}`,
+          id: uid('t'),
           mediaId: d.media_id,
           status: 'queued',
           received: 0,
@@ -1866,7 +2248,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           : t,
       ),
     )
-    startTaskInBackend(task.mediaId)
+    startTaskInBackend(task.mediaId, undefined, task.requestedQuality)
   }
 
   const cancel = (id: string) => {
@@ -1918,7 +2300,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           : t,
       ),
     )
-    for (const t of targets) startTaskInBackend(t.mediaId)
+    for (const t of targets) startTaskInBackend(t.mediaId, undefined, t.requestedQuality)
   }
 
   const resumeInterrupted = () => {
@@ -1937,7 +2319,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           : t,
       ),
     )
-    for (const t of targets) startTaskInBackend(t.mediaId)
+    for (const t of targets) startTaskInBackend(t.mediaId, undefined, t.requestedQuality)
   }
 
   const clearDone = () => setTasks((ts) => ts.filter((t) => t.status !== 'done'))
@@ -2139,6 +2521,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     mediaIds,
     mediaById,
     fresh,
+    latestBatch,
+    batchFilterId,
     selectedId,
     sourceFilter,
     linkText,
@@ -2179,8 +2563,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     syncSaved,
     removeMedia,
     removeManyMedia,
+    removeMediaAndTrashFile,
     importDescriptors,
     enqueue,
+    enqueueMany,
+    setBatchFilterId,
+    dismissLatestBatch,
+    getBatchById,
+    batchForMedia,
     pause,
     resume,
     cancel,

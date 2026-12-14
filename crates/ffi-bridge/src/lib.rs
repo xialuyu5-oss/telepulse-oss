@@ -1,4 +1,4 @@
-//! `ffi-bridge`: 面向开源桌面与移动端核心运行时的统一门面。
+//! `ffi-bridge`: 面向原生独立桌面端 (`telepulse-desktop`) 与移动端 Flutter 的统一核心门面。
 
 use core_bus::{CoalescingEventHub, EngineEvent, TaskCancellationRegistry};
 use core_memory::{BoundedSlabPool, MemoryPressureLevel, MemoryTelemetry};
@@ -166,15 +166,7 @@ impl TelePulseRuntime {
 
     /// 入队或从断点恢复多线程下载
     pub async fn download_video_to_disk(&self, media_id: MediaId) -> Result<PathBuf, PortError> {
-        let token = self.cancel_registry.register(media_id.clone());
-        let delete_flag = Arc::new(AtomicBool::new(false));
-        self.delete_flags
-            .lock()
-            .expect("delete_flags poisoned")
-            .insert(media_id.clone(), delete_flag.clone());
-        self.telegram
-            .download_to_disk(&media_id, token, delete_flag)
-            .await
+        self.download_video_to_disk_custom(media_id, None, None).await
     }
 
     /// 入队下载并应用自定义归档目录/命名规则
@@ -184,15 +176,50 @@ impl TelePulseRuntime {
         custom_out_dir: Option<PathBuf>,
         custom_file_name: Option<String>,
     ) -> Result<PathBuf, PortError> {
-        let token = self.cancel_registry.register(media_id.clone());
+        let (gen_id, token) = self.cancel_registry.register_scoped(media_id.clone());
         let delete_flag = Arc::new(AtomicBool::new(false));
         self.delete_flags
             .lock()
             .expect("delete_flags poisoned")
             .insert(media_id.clone(), delete_flag.clone());
-        self.telegram
+
+        struct RuntimeDownloadCleanup<'a> {
+            cancel_registry: &'a TaskCancellationRegistry,
+            delete_flags: &'a Mutex<HashMap<MediaId, Arc<AtomicBool>>>,
+            media_id: MediaId,
+            gen_id: u64,
+            delete_flag: Arc<AtomicBool>,
+        }
+        impl Drop for RuntimeDownloadCleanup<'_> {
+            fn drop(&mut self) {
+                self.cancel_registry
+                    .unregister_scoped(&self.media_id, self.gen_id);
+                if let Ok(mut flags) = self.delete_flags.lock() {
+                    if flags
+                        .get(&self.media_id)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.delete_flag))
+                    {
+                        flags.remove(&self.media_id);
+                    }
+                }
+            }
+        }
+        let _cleanup = RuntimeDownloadCleanup {
+            cancel_registry: &self.cancel_registry,
+            delete_flags: &self.delete_flags,
+            media_id: media_id.clone(),
+            gen_id,
+            delete_flag: delete_flag.clone(),
+        };
+
+        let res = self
+            .telegram
             .download_to_disk_custom(&media_id, custom_out_dir, custom_file_name, token, delete_flag)
-            .await
+            .await;
+        if res.is_err() {
+            self.event_hub.clear_pending_progress(&media_id);
+        }
+        res
     }
 
     pub async fn list_joined_chats(&self, limit: usize) -> Result<Vec<JoinedChatSummary>, PortError> {

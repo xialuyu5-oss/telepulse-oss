@@ -1,6 +1,6 @@
 //! 共享子进程树生命周期管理与有界同步探测原语（修复 P1-06 + Opt #3）。
 //!
-//! 统一收敛跨平台子进程树查杀与版本探测原语：
+//! 统一收敛各模块中的平台子进程查杀与版本探测：
 //! - Windows：通过 `CREATE_NO_WINDOW` 隐藏控制台，并立即为子进程绑定内核 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）；超时/取消/析构时调用 `TerminateJobObject` 一次性终结整棵进程树——**即使父进程已先退出、孙子进程成为孤儿且继承 stdout 管道，内核仍将其完整回收**（仅在极端受限嵌套 Job 环境不可用时退回 `taskkill /F /T /PID`）。
 //! - Unix：通过 `setpgid(0, 0)` 为子进程建立独立进程组，超时/取消时用 `kill(-pgid, SIGKILL)` 一次终止整个进程组及全部孙子进程。
 //! - 同步版本探测（`probe_cmd_stdout_bounded`）：总截止时间同时约束子进程运行与 stdout 读取端；进程树终结后阻塞等待读取线程 `.join()` 收敛，零线程泄漏。
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 #[cfg(unix)]
 extern "C" {
@@ -28,6 +30,7 @@ mod win_job {
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
 
     #[repr(C)]
     struct JobObjectBasicLimitInformation {
@@ -67,6 +70,11 @@ mod win_job {
         fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtResumeProcess(process_handle: *mut c_void) -> i32;
+    }
+
     pub struct WinJobHandle(*mut c_void);
 
     // Windows 内核 Job Object 句柄跨线程安全
@@ -74,56 +82,69 @@ mod win_job {
     unsafe impl Sync for WinJobHandle {}
 
     impl WinJobHandle {
-        pub fn attach_pid(pid: u32) -> Option<Self> {
+        pub fn attach_pid_impl(pid: u32, resume_suspended: bool) -> Option<Self> {
             if pid == 0 {
                 return None;
             }
             unsafe {
-                let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-                if job.is_null() {
-                    return None;
-                }
-                let info = JobObjectExtendedLimitInformation {
-                    basic_limit_information: JobObjectBasicLimitInformation {
-                        per_process_user_time_limit: 0,
-                        per_job_user_time_limit: 0,
-                        limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                        minimum_working_set_size: 0,
-                        maximum_working_set_size: 0,
-                        active_process_limit: 0,
-                        affinity: 0,
-                        priority_class: 0,
-                        scheduling_class: 0,
-                    },
-                    io_info: [0; 6],
-                    process_memory_limit: 0,
-                    job_memory_limit: 0,
-                    peak_process_memory_used: 0,
-                    peak_job_memory_used: 0,
+                let access = if resume_suspended {
+                    PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME
+                } else {
+                    PROCESS_SET_QUOTA | PROCESS_TERMINATE
                 };
-                let ok_set = SetInformationJobObject(
-                    job,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                    &info as *const _ as *const c_void,
-                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-                );
-                if ok_set == 0 {
-                    CloseHandle(job);
-                    return None;
-                }
-                let proc_h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                let proc_h = OpenProcess(access, 0, pid);
                 if proc_h.is_null() {
-                    CloseHandle(job);
                     return None;
                 }
-                let ok_assign = AssignProcessToJobObject(job, proc_h);
+
+                let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                let mut attached: Option<Self> = None;
+                if !job.is_null() {
+                    let info = JobObjectExtendedLimitInformation {
+                        basic_limit_information: JobObjectBasicLimitInformation {
+                            per_process_user_time_limit: 0,
+                            per_job_user_time_limit: 0,
+                            limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                            minimum_working_set_size: 0,
+                            maximum_working_set_size: 0,
+                            active_process_limit: 0,
+                            affinity: 0,
+                            priority_class: 0,
+                            scheduling_class: 0,
+                        },
+                        io_info: [0; 6],
+                        process_memory_limit: 0,
+                        job_memory_limit: 0,
+                        peak_process_memory_used: 0,
+                        peak_job_memory_used: 0,
+                    };
+                    let ok_set = SetInformationJobObject(
+                        job,
+                        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                        &info as *const _ as *const c_void,
+                        std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    );
+                    if ok_set != 0 && AssignProcessToJobObject(job, proc_h) != 0 {
+                        attached = Some(Self(job));
+                    } else {
+                        CloseHandle(job);
+                    }
+                }
+
+                if resume_suspended {
+                    let _ = NtResumeProcess(proc_h);
+                }
                 CloseHandle(proc_h);
-                if ok_assign == 0 {
-                    CloseHandle(job);
-                    return None;
-                }
-                Some(Self(job))
+                attached
             }
+        }
+
+        pub fn attach_pid(pid: u32) -> Option<Self> {
+            Self::attach_pid_impl(pid, false)
+        }
+
+        pub fn attach_suspended_pid(pid: u32) -> Option<Self> {
+            Self::attach_pid_impl(pid, true)
         }
 
         pub fn terminate_and_close(mut self) {
@@ -176,6 +197,19 @@ pub fn configure_std_cmd_isolated(cmd: &mut std::process::Command) {
     }
 }
 
+/// 配置标准库 `std::process::Command` 为「Windows 挂起创建（供零竞态挂接 Job Object 后再恢复）」与 Unix `setpgid`。
+pub fn configure_std_cmd_suspended(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    }
+    #[cfg(unix)]
+    {
+        configure_std_cmd_isolated(cmd);
+    }
+}
+
 /// 终止指定根进程及其全部后代子进程（Windows 进程树回退 / Unix 进程组）。
 pub fn kill_process_tree(pid: u32) {
     if pid == 0 {
@@ -216,6 +250,17 @@ impl ChildTreeGuard {
     pub fn new(pid: Option<u32>) -> Self {
         #[cfg(target_os = "windows")]
         let job = pid.and_then(win_job::WinJobHandle::attach_pid);
+        Self {
+            pid,
+            #[cfg(target_os = "windows")]
+            job,
+        }
+    }
+
+    /// 对以 `CREATE_SUSPENDED` 创建的子进程先完成内核 Job Object 绑定再恢复执行，彻底消除 spawn->attach 之间孙子进程逃逸窗口。
+    pub fn from_suspended_pid(pid: Option<u32>) -> Self {
+        #[cfg(target_os = "windows")]
+        let job = pid.and_then(win_job::WinJobHandle::attach_suspended_pid);
         Self {
             pid,
             #[cfg(target_os = "windows")]
@@ -264,7 +309,7 @@ pub fn probe_cmd_stdout_bounded(
     max_stdout: usize,
 ) -> Option<String> {
     let mut cmd = std::process::Command::new(program);
-    configure_std_cmd_isolated(&mut cmd);
+    configure_std_cmd_suspended(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -272,7 +317,7 @@ pub fn probe_cmd_stdout_bounded(
 
     let mut child = cmd.spawn().ok()?;
     let pid = child.id();
-    let mut tree_guard = ChildTreeGuard::new(Some(pid));
+    let mut tree_guard = ChildTreeGuard::from_suspended_pid(Some(pid));
     let stdout_pipe = child.stdout.take()?;
 
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);

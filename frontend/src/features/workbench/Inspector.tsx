@@ -35,7 +35,7 @@ import { useI18n, type MessageKey } from '@/lib/i18n'
 import { dcLocationLabel, PlatformGlyph, platformById, platformDisplayName, sourceKindLabel } from '@/lib/platforms'
 import { cn, copyText } from '@/lib/utils'
 import { PLAYER_NAMES, filePath, useAppStore, useQueuePosition, useTaskFor } from '@/store'
-import type { DownloadQuality, DownloadTask, MediaItem } from '@/types'
+import type { DownloadQuality, DownloadTask, MediaItem, ResolvedBatch } from '@/types'
 import { resLabel } from './MediaCard'
 
 export function Inspector() {
@@ -81,6 +81,7 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
   const { locale, t } = useI18n()
   const isZh = locale.startsWith('zh')
   const task = useTaskFor(media.id)
+  const groupBatch = s.batchForMedia(media.id)
 
   const handleExportPublic = async (targetPath: string) => {
     try {
@@ -114,6 +115,12 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
           />
         )}
         {media.url && <CopyIconButton text={`https://${media.url}`} label={isZh ? '复制原始链接' : 'Copy Original URL'} />}
+        <IconButton
+          icon={Trash2}
+          label={t('card.remove')}
+          className="text-fg-3 hover:!bg-bad/12 hover:!text-bad"
+          onClick={() => s.removeMedia(media.id)}
+        />
         <Dropdown
           width={200}
           trigger={({ toggle }) => <IconButton icon={Ellipsis} label={isZh ? '更多操作' : 'More Actions'} onClick={toggle} />}
@@ -144,8 +151,26 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
                   s.removeMedia(media.id)
                 }}
               >
-                {isZh ? '从列表移除' : 'Remove from Library'}
+                {t('card.remove')}
               </MenuItem>
+              {(task?.localPath || media.localPath) && (
+                <MenuItem
+                  icon={Trash2}
+                  danger
+                  onClick={() => {
+                    close()
+                    void s.removeMediaAndTrashFile(media.id)
+                  }}
+                >
+                  {s.isMobileLayout
+                    ? isZh
+                      ? '移除并删除本地副本'
+                      : 'Remove & Delete Local Copy'
+                    : isZh
+                      ? '移除并删本地文件（回收站）'
+                      : 'Remove & Move File to Trash'}
+                </MenuItem>
+              )}
             </>
           )}
         </Dropdown>
@@ -207,6 +232,8 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
             task={task}
             onExportPublic={handleExportPublic}
           />
+
+          {groupBatch && <BatchGroupCard batch={groupBatch} />}
 
           <div className="flex flex-wrap gap-2">
             <PlayerButton media={media} />
@@ -277,6 +304,80 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
   )
 }
 
+function BatchGroupCard({ batch }: { batch: ResolvedBatch }) {
+  const s = useAppStore()
+  const { locale } = useI18n()
+  const isZh = locale.startsWith('zh')
+  const total = batch.mediaIds.length
+  let doneCount = 0
+  let activeCount = 0
+  let actionableCount = 0
+  for (const id of batch.mediaIds) {
+    const m = s.mediaById[id]
+    const t = s.taskFor(id)
+    const isLocal = m?.platform === 'local' || id.startsWith('local:')
+    if (isLocal || t?.status === 'done' || (!t && !!m?.localPath)) doneCount++
+    else if (t?.status === 'downloading' || t?.status === 'queued') activeCount++
+    else actionableCount++
+  }
+  const allDone = doneCount === total
+  const filtered = s.batchFilterId === batch.id
+  const dlLabel = allDone
+    ? isZh
+      ? '全部已下载'
+      : 'All Downloaded'
+    : actionableCount > 0
+      ? actionableCount === total
+        ? isZh
+          ? `全部下载 (${total})`
+          : `Download All (${total})`
+        : isZh
+          ? `下载剩余 (${actionableCount})`
+          : `Remaining (${actionableCount})`
+      : isZh
+        ? `全部已在队列 (${activeCount})`
+        : `In Queue (${activeCount})`
+
+  return (
+    <div className="rounded-xl border border-accent/20 bg-accent/[0.04] p-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 truncate text-xs font-medium text-fg">
+          {isZh ? `同链接合集 · 共 ${total} 个视频` : `Same-Link Batch · ${total} videos`}
+        </span>
+        <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-fg-3 tabular-nums">
+          {doneCount}/{total}
+        </span>
+      </div>
+      <div className="mt-2.5 flex flex-wrap gap-1.5">
+        <Button
+          size="xs"
+          variant="primary"
+          icon={allDone ? Check : Download}
+          disabled={allDone || actionableCount === 0}
+          onClick={() => s.enqueueMany(batch.mediaIds)}
+          className="min-w-0 flex-1 shrink-0 whitespace-nowrap"
+        >
+          {dlLabel}
+        </Button>
+        <Button
+          size="xs"
+          variant={filtered ? 'secondary' : 'ghost'}
+          onClick={() => {
+            if (filtered) s.setBatchFilterId(null)
+            else {
+              s.setSourceFilter(null)
+              s.setBatchFilterId(batch.id)
+            }
+          }}
+          className="shrink-0 whitespace-nowrap"
+        >
+          {filtered ? (isZh ? '取消筛选' : 'Show All') : isZh ? '仅看这组' : 'Filter Group'}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 function Notice({ icon: Icon, title, desc }: { icon: LucideIcon; title: string; desc: string }) {
   return (
     <div className="flex gap-2.5 rounded-xl border border-guard/15 bg-guard/[0.06] px-3 py-2.5">
@@ -343,7 +444,9 @@ function DownloadBlock({
           <div className="rounded-xl border border-line bg-white/[0.02] p-2.5">
             <div className="mb-1.5 flex items-center justify-between text-[11px] text-fg-3">
               <span>{t('inspector.qualityLabel')}</span>
-              <span className="text-[10.5px] text-fg-4">{isZh ? 'OSS 上限 1080p' : 'OSS Cap: 1080p'}</span>
+              <span className="text-[10.5px] text-fg-4" title={isZh ? '仅网页平台格式选择上限 1080p，Telegram 与直链保留原画' : '1080p format cap applies to web platforms only; Telegram & direct HTTP stay original'}>
+                {isZh ? '网页上限 1080p' : 'Web Cap: 1080p'}
+              </span>
             </div>
             <div className="grid grid-cols-3 gap-1">
               {QUALITY_PILLS.map((opt) => {

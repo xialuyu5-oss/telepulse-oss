@@ -129,7 +129,7 @@ export const EXTRA_MESSAGES: Partial<Record<AppLocale, Partial<Record<MessageKey
     'member.syncBtn': '枠を同期',
     'member.doneBtn': '完了',
     'member.offlineTitle': 'ローカル基本モード（クラウドノード未設定）',
-    'member.offlineDesc': '個人保存済み同期・ローカル無劣化カット・標準1080P解析がすぐ使えます。有料回数券・Pro機能・購入とキー有効化にはクラウドノードの設定が必要です。',
+    'member.offlineDesc': '個人保存済み同期（原画）・ローカル無劣化カット・外部Webサイトの1080P解析がすぐ使えます。有料回数券・Pro機能・購入とキー有効化にはクラウドノードの設定が必要です。',
     'member.offlineBullet1': '個人クラウド保存済み同期＆MTProto高速ダウンロードは無制限',
     'member.offlineBullet2': 'FFmpeg無劣化カット・MP4/MKV変換・LAN QRスマホ転送は永久無料',
     'member.offlineBullet3': '4K原画・M4A/MP3・AI文字起こし・256色GIF出力にはクラウドProが必要です',

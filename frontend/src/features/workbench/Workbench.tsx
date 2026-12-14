@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ArrowDownWideNarrow,
   ArrowUpDown,
@@ -6,9 +7,14 @@ import {
   Check,
   CheckSquare,
   Download,
+  FolderOpen,
   FolderUp,
+  Link2,
   Loader2,
+  Pause,
+  Play,
   RefreshCw,
+  RotateCw,
   SearchX,
   Trash2,
   Users,
@@ -17,14 +23,14 @@ import {
 import { StatusBanner } from '@/components/StatusBanner'
 import { Button, Dropdown, IconButton, MenuItem, Segmented } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { detectLinks, platformDisplayName } from '@/lib/platforms'
-import { cn, isTypingTarget } from '@/lib/utils'
-import { useAppStore } from '@/store'
-import type { PlatformId } from '@/types'
+import { detectLinks, PlatformGlyph, platformDisplayName } from '@/lib/platforms'
+import { cn, copyText, isTypingTarget } from '@/lib/utils'
+import { filePath, useAppStore } from '@/store'
+import type { MediaItem, PlatformId, ResolvedBatch } from '@/types'
 import { EmptyState } from './EmptyState'
 import { Inspector } from './Inspector'
 import { LinkBar } from './LinkBar'
-import { MediaCard } from './MediaCard'
+import { VirtualMediaGrid } from './VirtualMediaGrid'
 
 type StatusFilter = 'all' | 'local' | 'todo' | 'active' | 'done'
 type Sort = 'recent' | 'date' | 'size' | 'resolution' | 'duration'
@@ -45,6 +51,8 @@ export function Workbench() {
   const [sortDir, setSortDir] = useState<SortDir>('desc')
   const [selectMode, setSelectMode] = useState(false)
   const [batchSelected, setBatchSelected] = useState<Set<string>>(() => new Set())
+  const [cardCtxMenu, setCardCtxMenu] = useState<{ mediaId: string; x: number; y: number } | null>(null)
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
 
   const toggleBatch = useCallback((id: string) => {
     setBatchSelected((prev) => {
@@ -55,25 +63,75 @@ export function Workbench() {
     })
   }, [])
 
-  // Ctrl+V anywhere in the window pastes and parses immediately when clipboard watch is on.
+  const openCardContextMenu = useCallback((e: ReactMouseEvent, m: MediaItem) => {
+    setCardCtxMenu({ mediaId: m.id, x: e.clientX, y: e.clientY })
+  }, [])
+
+  // Ctrl+V pastes & parses; Delete removes selected video(s) when not typing or inside a modal.
   const actions = useRef(s)
   actions.current = s
+  const selectStateRef = useRef({ selectMode, batchSelected })
+  selectStateRef.current = { selectMode, batchSelected }
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       if (!actions.current.settings.clipboard_watch) return
-      if (isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return
+      if (
+        isTypingTarget(e.target) ||
+        document.querySelector('[role="dialog"]') ||
+        (e.target as HTMLElement | null)?.closest?.('[data-floating-panel]')
+      ) {
+        return
+      }
       const text = e.clipboardData?.getData('text') ?? ''
       if (!detectLinks(text).length) return
       const clean = text.split(/\s+/).filter(Boolean).join(' ')
       actions.current.setLinkText(clean)
       actions.current.parse(clean)
     }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete') return
+      if (
+        isTypingTarget(e.target) ||
+        document.querySelector('[role="dialog"]') ||
+        (e.target as HTMLElement | null)?.closest?.('[data-floating-panel]')
+      ) {
+        return
+      }
+      const selState = selectStateRef.current
+      if (selState.selectMode && selState.batchSelected.size > 0) {
+        e.preventDefault()
+        actions.current.removeManyMedia([...selState.batchSelected])
+        setBatchSelected(new Set())
+        setSelectMode(false)
+        setCardCtxMenu(null)
+        return
+      }
+      if (actions.current.selectedId && actions.current.mediaById[actions.current.selectedId]) {
+        e.preventDefault()
+        actions.current.removeMedia(actions.current.selectedId)
+        setCardCtxMenu(null)
+      }
+    }
     document.addEventListener('paste', onPaste)
-    return () => document.removeEventListener('paste', onPaste)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('paste', onPaste)
+      window.removeEventListener('keydown', onKeyDown)
+    }
   }, [])
+
+  const activeFilterBatch = useMemo(
+    () => (s.batchFilterId ? s.getBatchById(s.batchFilterId) : null),
+    [s.batchFilterId, s.mediaIds, s.mediaById],
+  )
+  const shownBatch = activeFilterBatch ?? s.latestBatch
 
   const items = useMemo(() => {
     let list = s.mediaIds.map((id) => s.mediaById[id]).filter(Boolean)
+    if (activeFilterBatch) {
+      const allow = new Set(activeFilterBatch.mediaIds)
+      list = list.filter((m) => allow.has(m.id))
+    }
     if (s.sourceFilter === 'saved') list = list.filter((m) => m.source.kind === 'saved')
     else if (s.sourceFilter?.startsWith('platform:')) {
       const pid = s.sourceFilter.slice('platform:'.length)
@@ -115,7 +173,7 @@ export function Workbench() {
       })
     }
     return list
-  }, [s.mediaIds, s.mediaById, s.sourceFilter, s.fileMetaById, status, sort, sortDir, s.tasksStructureKey])
+  }, [s.mediaIds, s.mediaById, s.sourceFilter, activeFilterBatch, s.fileMetaById, status, sort, sortDir, s.tasksStructureKey])
 
   const empty = !s.mediaIds.length && !s.parsing
   const matchedSource = s.sourceFilter
@@ -161,6 +219,14 @@ export function Workbench() {
                   </button>
                 </span>
               )}
+              {activeFilterBatch && (
+                <span className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-ok/12 pr-1 pl-2 text-micro font-medium text-ok">
+                  {locale.startsWith('zh') ? `合集:${activeFilterBatch.mediaIds.length} 个视频` : `Batch:${activeFilterBatch.mediaIds.length}`}
+                  <button type="button" aria-label="Clear batch filter" onClick={() => s.setBatchFilterId(null)} className="rounded p-0.5 hover:bg-white/10">
+                    <X size={11} />
+                  </button>
+                </span>
+              )}
               <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
                 <Button
                   size="sm"
@@ -173,7 +239,12 @@ export function Workbench() {
                   <RefreshCw size={13} className={cn(s.refreshingMedia && 'animate-spin')} />
                   {t('wb.refresh')}
                 </Button>
-                <Button size="sm" variant="subtle" icon={Users} onClick={s.openChatBrowser}>
+                <Button
+                  size="sm"
+                  variant={s.chatBrowserOpen ? 'secondary' : 'subtle'}
+                  icon={Users}
+                  onClick={() => (s.chatBrowserOpen ? s.closeChatBrowser() : s.openChatBrowser())}
+                >
                   {t('wb.sniffChats')}
                 </Button>
                 {!s.isMobileLayout && (
@@ -239,19 +310,40 @@ export function Workbench() {
                 </div>
               </div>
             </div>
-            <div className="touch-scroll relative flex-1 overflow-y-auto px-3.5 pt-1 pb-6 sm:px-6">
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(168px,1fr))] gap-3 sm:grid-cols-[repeat(auto-fill,minmax(200px,1fr))] sm:gap-4">
-                {s.parsing && Array.from({ length: s.parsing.count }, (_, i) => <SkeletonCard key={`sk${i}`} />)}
-                {items.map((m) => (
-                  <MediaCard
-                    key={m.id}
-                    media={m}
-                    selectMode={selectMode}
-                    batchChecked={selectMode ? batchSelected.has(m.id) : false}
-                    onToggleBatch={toggleBatch}
-                  />
-                ))}
+            {shownBatch && shownBatch.mediaIds.length >= 2 && (
+              <div className="relative px-3.5 pb-3 sm:px-6">
+                <ResolvedBatchBar
+                  batch={shownBatch}
+                  isZh={locale.startsWith('zh')}
+                  filtered={s.batchFilterId === shownBatch.id}
+                  onToggleFilter={() => {
+                    if (s.batchFilterId === shownBatch.id) {
+                      s.setBatchFilterId(null)
+                    } else {
+                      s.setSourceFilter(null)
+                      setStatus('all')
+                      s.setBatchFilterId(shownBatch.id)
+                    }
+                  }}
+                  onDownloadAll={() => s.enqueueMany(shownBatch.mediaIds)}
+                  onRemoveBatch={() => s.removeManyMedia(shownBatch.mediaIds)}
+                  onDismiss={s.dismissLatestBatch}
+                />
               </div>
+            )}
+            <div ref={setScrollEl} className="touch-scroll relative flex-1 overflow-y-auto px-3.5 pt-1 pb-6 sm:px-6">
+              <VirtualMediaGrid
+                items={items}
+                scrollEl={scrollEl}
+                responsiveMobile
+                selectMode={selectMode}
+                batchSelected={batchSelected}
+                onToggleBatch={toggleBatch}
+                onContextMenu={openCardContextMenu}
+                skeletons={
+                  s.parsing ? Array.from({ length: s.parsing.count }, (_, i) => <SkeletonCard key={`sk${i}`} />) : null
+                }
+              />
               {selectMode && items.length > 0 && (
                 <div className="sticky bottom-2 z-20 mx-auto mt-4 flex max-w-[680px] flex-wrap items-center gap-2 rounded-xl border border-line-strong bg-panel px-4 py-2.5 shadow-[0_14px_40px_rgb(0_0_0/0.65)]">
                   <Button
@@ -285,7 +377,7 @@ export function Workbench() {
                     icon={Download}
                     disabled={!batchSelected.size}
                     onClick={() => {
-                      for (const id of batchSelected) s.enqueue(id)
+                      s.enqueueMany([...batchSelected])
                       setBatchSelected(new Set())
                       setSelectMode(false)
                     }}
@@ -305,6 +397,7 @@ export function Workbench() {
                     onClick={() => {
                       setStatus('all')
                       s.setSourceFilter(null)
+                      s.setBatchFilterId(null)
                     }}
                   >
                     清除筛选
@@ -316,7 +409,260 @@ export function Workbench() {
         )}
       </main>
       {!empty && <Inspector />}
+      {cardCtxMenu && s.mediaById[cardCtxMenu.mediaId] && (
+        <MediaCardContextMenu
+          media={s.mediaById[cardCtxMenu.mediaId]}
+          x={cardCtxMenu.x}
+          y={cardCtxMenu.y}
+          batchSelectedIds={selectMode && batchSelected.has(cardCtxMenu.mediaId) && batchSelected.size > 1 ? [...batchSelected] : null}
+          onClearBatch={() => {
+            setBatchSelected(new Set())
+            setSelectMode(false)
+          }}
+          onClose={() => setCardCtxMenu(null)}
+        />
+      )}
     </div>
+  )
+}
+
+function ResolvedBatchBar({
+  batch,
+  isZh,
+  filtered,
+  onToggleFilter,
+  onDownloadAll,
+  onRemoveBatch,
+  onDismiss,
+}: {
+  batch: ResolvedBatch
+  isZh: boolean
+  filtered: boolean
+  onToggleFilter: () => void
+  onDownloadAll: () => void
+  onRemoveBatch: () => void
+  onDismiss: () => void
+}) {
+  const s = useAppStore()
+  const total = batch.mediaIds.length
+  let doneCount = 0
+  let activeCount = 0
+  let actionableCount = 0
+  for (const id of batch.mediaIds) {
+    const m = s.mediaById[id]
+    const t = s.taskFor(id)
+    const isLocal = m?.platform === 'local' || id.startsWith('local:')
+    if (isLocal || t?.status === 'done' || (!t && !!m?.localPath)) doneCount++
+    else if (t?.status === 'downloading' || t?.status === 'queued') activeCount++
+    else actionableCount++
+  }
+  const allDone = doneCount === total
+  const dlLabel = allDone
+    ? isZh
+      ? `全部已下载 (${total})`
+      : `All Downloaded (${total})`
+    : actionableCount > 0
+      ? actionableCount === total
+        ? isZh
+          ? `全部下载 (${total})`
+          : `Download All (${total})`
+        : isZh
+          ? `下载剩余 (${actionableCount})`
+          : `Remaining (${actionableCount})`
+      : isZh
+        ? `全部下载中 (${activeCount})`
+        : `Downloading (${activeCount})`
+
+  return (
+    <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-accent/25 bg-accent/[0.06] px-3.5 py-2">
+      <PlatformGlyph id={batch.platform} size={16} className="shrink-0" />
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-fg">
+          {isZh ? `本波解析 · 共 ${total} 个视频` : `Latest Batch · ${total} videos`}
+        </span>
+        <span className="shrink-0 whitespace-nowrap rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-fg-2 tabular-nums">
+          {isZh ? `已完成 ${doneCount}/${total}` : `${doneCount}/${total} done`}
+          {activeCount > 0 ? (isZh ? ` · 队列中 ${activeCount}` : ` · ${activeCount} active`) : ''}
+        </span>
+        <span className="min-w-0 truncate text-xs text-fg-3" title={batch.label}>
+          {batch.label}
+        </span>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button size="xs" variant={filtered ? 'secondary' : 'ghost'} onClick={onToggleFilter} className="shrink-0 whitespace-nowrap">
+          {filtered ? (isZh ? '显示全部' : 'Show All') : isZh ? `仅看本波 (${total})` : `Only Batch (${total})`}
+        </Button>
+        <Button
+          size="xs"
+          variant="primary"
+          icon={allDone ? Check : Download}
+          disabled={allDone || actionableCount === 0}
+          onClick={onDownloadAll}
+          className="shrink-0 whitespace-nowrap"
+        >
+          {dlLabel}
+        </Button>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon={Trash2}
+          onClick={onRemoveBatch}
+          className="shrink-0 whitespace-nowrap text-fg-2 hover:!bg-bad/12 hover:!text-bad"
+        >
+          {isZh ? '移除这组' : 'Remove Batch'}
+        </Button>
+        <IconButton size="xs" icon={X} label={isZh ? '隐藏此提示条' : 'Dismiss'} onClick={onDismiss} />
+      </div>
+    </div>
+  )
+}
+
+function MediaCardContextMenu({
+  media,
+  x,
+  y,
+  batchSelectedIds,
+  onClearBatch,
+  onClose,
+}: {
+  media: MediaItem
+  x: number
+  y: number
+  batchSelectedIds: string[] | null
+  onClearBatch: () => void
+  onClose: () => void
+}) {
+  const s = useAppStore()
+  const { locale, t } = useI18n()
+  const isZh = locale.startsWith('zh')
+  const task = s.taskFor(media.id)
+  const localTarget = task?.localPath || media.localPath || (media.platform === 'local' ? filePath(media, s.downloadDir) : '')
+  const ref = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const onPointerDown = (e: globalThis.MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) onClose()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    const onScrollOrResize = () => onClose()
+    window.addEventListener('mousedown', onPointerDown, true)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown, true)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+    }
+  }, [onClose])
+
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+  const menuW = 236
+  const menuH = 270
+  const left = Math.min(x, vw - menuW - 10)
+  const top = Math.min(y, vh - menuH - 10)
+
+  const act = (fn: () => void) => () => {
+    onClose()
+    fn()
+  }
+
+  return createPortal(
+    <div
+      ref={ref}
+      role="menu"
+      onContextMenu={(e) => e.preventDefault()}
+      style={{ left: Math.max(8, left), top: Math.max(8, top) }}
+      className="fixed z-[220] w-[236px] overflow-hidden rounded-xl border border-line-strong bg-[#151820]/98 p-1.5 shadow-[0_18px_50px_rgb(0_0_0/0.8)] backdrop-blur-xl animate-pop-in"
+    >
+      <div className="truncate px-2.5 py-1 text-[10.5px] font-medium text-fg-3" title={media.title}>
+        {media.title}
+      </div>
+      <CtxMenuBtn
+        icon={Play}
+        label={s.settings.default_play_mode === 'external' ? (isZh ? '外部播放器播放' : 'Play Externally') : isZh ? '程序内播放 / 边下边播' : 'Play in App'}
+        onClick={act(() => s.playMedia(media))}
+      />
+      {!task && !localTarget && (
+        <CtxMenuBtn icon={Download} label={t('card.download')} onClick={act(() => s.enqueue(media.id))} />
+      )}
+      {task?.status === 'downloading' && (
+        <CtxMenuBtn icon={Pause} label={isZh ? '暂停下载' : 'Pause Download'} onClick={act(() => s.pause(task.id))} />
+      )}
+      {task?.status === 'paused' && (
+        <CtxMenuBtn icon={Play} label={isZh ? '继续下载' : 'Resume Download'} onClick={act(() => s.resume(task.id))} />
+      )}
+      {task?.status === 'failed' && (
+        <CtxMenuBtn icon={RotateCw} label={isZh ? '重试下载' : 'Retry Download'} onClick={act(() => s.resume(task.id))} />
+      )}
+      {!!localTarget && (
+        <CtxMenuBtn icon={FolderOpen} label={isZh ? '打开所在文件夹' : 'Open Containing Folder'} onClick={act(() => s.reveal(localTarget))} />
+      )}
+      {media.url && (
+        <CtxMenuBtn icon={Link2} label={isZh ? '复制原始链接' : 'Copy Source Link'} onClick={act(() => void copyText(`https://${media.url}`))} />
+      )}
+      <div className="my-1 h-px bg-line" />
+      <CtxMenuBtn
+        icon={Trash2}
+        label={batchSelectedIds ? (isZh ? `移除已选 (${batchSelectedIds.length})` : `Remove Selected (${batchSelectedIds.length})`) : t('card.remove')}
+        shortcut={batchSelectedIds ? undefined : 'Del'}
+        danger
+        onClick={act(() => {
+          if (batchSelectedIds) {
+            s.removeManyMedia(batchSelectedIds)
+            onClearBatch()
+          } else {
+            s.removeMedia(media.id)
+          }
+        })}
+      />
+      {!!localTarget && (
+        <CtxMenuBtn
+          icon={Trash2}
+          label={s.isMobileLayout ? (isZh ? '移除并删除本地副本' : 'Remove & Delete Local Copy') : isZh ? '移除并移入回收站' : 'Remove & Move File to Trash'}
+          danger
+          onClick={act(() => void s.removeMediaAndTrashFile(media.id))}
+        />
+      )}
+    </div>,
+    document.body,
+  )
+}
+
+function CtxMenuBtn({
+  icon: Icon,
+  label,
+  shortcut,
+  disabled,
+  danger,
+  onClick,
+}: {
+  icon: typeof Play
+  label: string
+  shortcut?: string
+  disabled?: boolean
+  danger?: boolean
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={disabled}
+      onClick={onClick}
+      className={cn(
+        'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors disabled:pointer-events-none disabled:opacity-35',
+        danger ? 'text-bad hover:bg-bad/12' : 'text-fg-2 hover:bg-white/[0.07] hover:text-fg',
+      )}
+    >
+      <Icon size={13} className="shrink-0" />
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {shortcut && <span className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[9.5px] text-fg-3">{shortcut}</span>}
+    </button>
   )
 }
 

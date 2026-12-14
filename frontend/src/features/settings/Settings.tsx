@@ -346,7 +346,7 @@ function Accounts() {
     <>
       <Head
         title="账号与多平台"
-        desc="Telegram 使用独立 MTProto 会话；国内外主流视频平台已集成并支持最高 1080P 画质选择、智能代理分流与浏览器 Cookies。"
+        desc="Telegram 使用独立 MTProto 会话与原画流；国内外主流视频平台已集成并支持最高 1080P 网页画质选择、智能代理分流与浏览器 Cookies。"
       />
       <Group title="Telegram 已连接账号">
         <div className="flex items-center gap-4 px-4 py-4">
@@ -456,7 +456,7 @@ function Accounts() {
                 指定 yt-dlp.exe…
               </Button>
             </Row>
-            <Row label="默认下载画质" desc="工作台内仍可针对单条视频独立选择清晰度（开源版上限 1080p）">
+            <Row label="默认网页画质" desc="工作台内仍可针对单条网页视频独立选择清晰度（网页平台格式上限 1080p，Telegram/直链保持原画）">
               <Segmented
                 size="xs"
                 value={s.settings.web_video_quality}
@@ -849,7 +849,7 @@ function About() {
             </Chip>
           </div>
           <div className="text-micro text-fg-3">
-            纯 Rust MTProto + Tauri v2 开源客户端 · 每日 2 个独立视频加密限额 · 最高 1080P 解析与并发分片下载
+            纯 Rust MTProto + Tauri v2 开源客户端 · 每日 2 个独立视频加密限额 · 网页解析上限 1080P（原画直链不受限）与并发分片下载
           </div>
         </div>
       </div>

@@ -16,6 +16,7 @@ use core_ports::fs_persist::{
     lock_file_exclusive, read_protected_secret_bytes, write_protected_secret_bytes,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,6 +25,7 @@ pub const DAILY_VIDEO_LIMIT: u32 = 2;
 
 const VAULT_DIR_NAME: &str = ".tp_oss_vault";
 const VAULT_FILE_NAME: &str = "q02.bin";
+const VAULT_KEY_FILE_NAME: &str = "daily_quota.key";
 const VAULT_LOCK_NAME: &str = ".q02.lock";
 const RECORD_VERSION: u32 = 1;
 const INNER_MAGIC: &[u8; 4] = b"TPQ1";
@@ -51,6 +53,8 @@ struct QuotaLedgerRecord {
     max_seen_unix: u64,
     max_seen_day: u64,
     consumed_keys: Vec<String>,
+    #[serde(default)]
+    url_key_aliases: HashMap<String, Vec<String>>,
     mac_hex: String,
 }
 
@@ -74,8 +78,9 @@ impl DailyQuotaVault {
     pub fn open_at_with_time(vault_dir: PathBuf, now_unix: u64) -> Result<Self, String> {
         ensure_hidden_vault_dir(&vault_dir)?;
         let vault_path = vault_dir.join(VAULT_FILE_NAME);
+        let key_path = vault_dir.join(VAULT_KEY_FILE_NAME);
         let lock_path = vault_dir.join(VAULT_LOCK_NAME);
-        let key_bytes = derive_vault_key(&vault_path);
+        let key_bytes = load_or_migrate_vault_key(&key_path, &vault_path, &lock_path)?;
         let vault = Self {
             vault_path,
             lock_path,
@@ -99,6 +104,7 @@ impl DailyQuotaVault {
                 max_seen_unix: now_unix,
                 max_seen_day: day,
                 consumed_keys: Vec::new(),
+                url_key_aliases: HashMap::new(),
                 mac_hex: String::new(),
             };
             rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
@@ -211,6 +217,80 @@ impl DailyQuotaVault {
         Ok(rec)
     }
 
+    pub fn check_url_or_aliases_allowed(&self, raw_url: &str, fallback_key: &str) -> Result<(), String> {
+        self.check_url_or_aliases_allowed_at(raw_url, fallback_key, current_unix_secs())
+    }
+
+    pub fn check_url_or_aliases_allowed_at(
+        &self,
+        raw_url: &str,
+        fallback_key: &str,
+        now_unix: u64,
+    ) -> Result<(), String> {
+        let rec = self.load_and_roll_at(now_unix, true)?;
+        let clean_url = normalize_alias_url(raw_url);
+        if !clean_url.is_empty() {
+            if let Some(aliases) = rec.url_key_aliases.get(&clean_url) {
+                if aliases.iter().any(|k| rec.consumed_keys.iter().any(|c| c == k)) {
+                    return Ok(());
+                }
+            }
+        }
+        let norm_fb = normalize_video_key(fallback_key);
+        if rec.consumed_keys.iter().any(|k| k == &norm_fb) {
+            return Ok(());
+        }
+        if rec.consumed_keys.len() as u32 >= DAILY_VIDEO_LIMIT {
+            return Err(format!(
+                "DAILY_LIMIT_REACHED::开源精简版每日最多提取 {DAILY_VIDEO_LIMIT} 个不同视频，今日额度已用完（北京时间 00:00 自动重置）"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn record_url_aliases(&self, raw_url: &str, keys: &[String]) {
+        self.record_url_aliases_at(raw_url, keys, current_unix_secs());
+    }
+
+    pub fn record_url_aliases_at(&self, raw_url: &str, keys: &[String], now_unix: u64) {
+        let clean_url = normalize_alias_url(raw_url);
+        if clean_url.is_empty() || keys.is_empty() {
+            return;
+        }
+        let _mem = self.mem_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(_file_lock) = lock_file_exclusive(&self.lock_path, Duration::from_secs(5)) else {
+            return;
+        };
+        hide_windows_path(&self.lock_path);
+        let Ok(mut rec) = self.read_and_roll_unlocked(now_unix) else {
+            return;
+        };
+        let entry = rec.url_key_aliases.entry(clean_url).or_default();
+        let mut changed = false;
+        for raw_k in keys {
+            let norm = normalize_video_key(raw_k);
+            if !entry.iter().any(|existing| existing == &norm) {
+                entry.push(norm);
+                changed = true;
+            }
+        }
+        if rec.url_key_aliases.len() > 64 {
+            let first_drop = rec
+                .url_key_aliases
+                .keys()
+                .find(|k| !rec.url_key_aliases[*k].iter().any(|m| rec.consumed_keys.contains(m)))
+                .cloned();
+            if let Some(dk) = first_drop {
+                rec.url_key_aliases.remove(&dk);
+                changed = true;
+            }
+        }
+        if changed {
+            rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
+            let _ = self.write_record_locked(&rec);
+        }
+    }
+
     fn read_and_roll_unlocked(&self, now_unix: u64) -> Result<QuotaLedgerRecord, String> {
         let cur_day = beijing_day_index(now_unix);
         if !self.vault_path.exists() {
@@ -221,6 +301,7 @@ impl DailyQuotaVault {
                 max_seen_unix: now_unix,
                 max_seen_day: cur_day,
                 consumed_keys: Vec::new(),
+                url_key_aliases: HashMap::new(),
                 mac_hex: String::new(),
             };
             rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
@@ -246,6 +327,7 @@ impl DailyQuotaVault {
         if cur_day > rec.day_index {
             rec.day_index = cur_day;
             rec.consumed_keys.clear();
+            rec.url_key_aliases.clear();
         }
         rec.max_seen_unix = rec.max_seen_unix.max(now_unix);
         rec.max_seen_day = rec.max_seen_day.max(cur_day);
@@ -308,6 +390,57 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn normalize_alias_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_string()
+}
+
+fn generate_csprng_key() -> Result<[u8; 32], String> {
+    let mut key = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| "生成本地配额保险箱随机密钥失败".to_string())?;
+    Ok(key)
+}
+
+fn load_or_migrate_vault_key(
+    key_path: &Path,
+    vault_path: &Path,
+    lock_path: &Path,
+) -> Result<[u8; 32], String> {
+    let _file_lock = lock_file_exclusive(lock_path, Duration::from_secs(5))?;
+    hide_windows_path(lock_path);
+    if key_path.exists() {
+        let raw = read_protected_secret_bytes(key_path)?;
+        if raw.len() != 32 {
+            return Err("DAILY_LIMIT_TAMPERED::配额密钥长度异常，已锁定今日提取".into());
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        return Ok(out);
+    }
+
+    let fresh_key = generate_csprng_key()?;
+    if vault_path.exists() {
+        let legacy_key = derive_vault_key(vault_path);
+        if let Ok(protected) = read_protected_secret_bytes(vault_path) {
+            if let Ok(mut rec) = unseal_record(&legacy_key, &protected) {
+                rec.mac_hex = compute_record_mac(&fresh_key, &rec);
+                let re_sealed = seal_record(&fresh_key, &rec)?;
+                write_protected_secret_bytes(key_path, &fresh_key)?;
+                hide_windows_path(key_path);
+                write_protected_secret_bytes(vault_path, &re_sealed)?;
+                hide_windows_path(vault_path);
+                return Ok(fresh_key);
+            }
+        }
+        return Err("DAILY_LIMIT_TAMPERED::旧版配额密钥验证失败，拒绝静默重置".into());
+    }
+
+    write_protected_secret_bytes(key_path, &fresh_key)?;
+    hide_windows_path(key_path);
+    Ok(fresh_key)
+}
+
 fn derive_vault_key(vault_path: &Path) -> [u8; 32] {
     let user = std::env::var_os("USERNAME")
         .or_else(|| std::env::var_os("USER"))
@@ -330,14 +463,21 @@ fn derive_vault_key(vault_path: &Path) -> [u8; 32] {
 }
 
 fn mac_canonical_payload(rec: &QuotaLedgerRecord) -> String {
+    let mut alias_pairs: Vec<String> = rec
+        .url_key_aliases
+        .iter()
+        .map(|(u, ks)| format!("{u}={}", ks.join(";")))
+        .collect();
+    alias_pairs.sort();
     format!(
-        "v={}|lim={}|day={}|max_u={}|max_d={}|keys={}",
+        "v={}|lim={}|day={}|max_u={}|max_d={}|keys={}|aliases={}",
         rec.version,
         rec.daily_limit,
         rec.day_index,
         rec.max_seen_unix,
         rec.max_seen_day,
-        rec.consumed_keys.join(",")
+        rec.consumed_keys.join(","),
+        alias_pairs.join("|")
     )
 }
 
@@ -630,6 +770,71 @@ mod tests {
             .record_video_consumption_at("another_video", now + 20)
             .unwrap_err();
         assert!(err.starts_with("DAILY_LIMIT_TAMPERED::"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csprng_key_migration_and_persisted_url_aliases_survive_restart() {
+        let dir = temp_vault_dir("csprng_and_aliases");
+        let now = 1_765_000_000u64;
+        ensure_hidden_vault_dir(&dir).unwrap();
+        let vault_path = dir.join(VAULT_FILE_NAME);
+        let key_path = dir.join(VAULT_KEY_FILE_NAME);
+
+        // 1. Seed legacy vault encrypted with deterministic derive_vault_key
+        let legacy_key = derive_vault_key(&vault_path);
+        let k_single = canonical_video_key(Some("tg:ch_100"), "");
+        let k_album1 = canonical_video_key(Some("tg:ch_200"), "");
+        let mut rec = QuotaLedgerRecord {
+            version: RECORD_VERSION,
+            daily_limit: DAILY_VIDEO_LIMIT,
+            day_index: beijing_day_index(now),
+            max_seen_unix: now,
+            max_seen_day: beijing_day_index(now),
+            consumed_keys: vec![k_single.clone(), k_album1.clone()],
+            url_key_aliases: HashMap::new(),
+            mac_hex: String::new(),
+        };
+        rec.mac_hex = compute_record_mac(&legacy_key, &rec);
+        let sealed_legacy = seal_record(&legacy_key, &rec).unwrap();
+        write_protected_secret_bytes(&vault_path, &sealed_legacy).unwrap();
+
+        // 2. Open migrates legacy vault onto fresh CSPRNG daily_quota.key
+        let vault = DailyQuotaVault::open_at_with_time(dir.clone(), now + 5).unwrap();
+        assert!(key_path.exists(), "CSPRNG key file must be persisted");
+        assert_ne!(vault.key_bytes, legacy_key);
+
+        vault.record_url_aliases_at(
+            "https://t.me/chan/100",
+            std::slice::from_ref(&k_single),
+            now + 6,
+        );
+        vault.record_url_aliases_at(
+            "https://t.me/chan/200",
+            std::slice::from_ref(&k_album1),
+            now + 7,
+        );
+
+        // 3. Reopen cleanly from disk (simulating restart after 2/2 limit exhausted)
+        let vault_restarted = DailyQuotaVault::open_at_with_time(dir.clone(), now + 15).unwrap();
+        assert_eq!(vault_restarted.snapshot_at(now + 15).daily_remaining, 0);
+
+        // Previously billed Telegram post & album URLs still pass pre-resolve check!
+        let fb_100 = canonical_video_key(None, "https://t.me/chan/100");
+        assert!(vault_restarted
+            .check_url_or_aliases_allowed_at("https://t.me/chan/100", &fb_100, now + 20)
+            .is_ok());
+        let fb_200 = canonical_video_key(None, "https://t.me/chan/200");
+        assert!(vault_restarted
+            .check_url_or_aliases_allowed_at("https://t.me/chan/200", &fb_200, now + 20)
+            .is_ok());
+
+        // New unseen URL must still be rejected at 2/2!
+        let fb_300 = canonical_video_key(None, "https://t.me/chan/300");
+        assert!(vault_restarted
+            .check_url_or_aliases_allowed_at("https://t.me/chan/300", &fb_300, now + 20)
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

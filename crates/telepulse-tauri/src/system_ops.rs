@@ -527,6 +527,59 @@ pub fn reveal_in_explorer(path_str: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn recycle_file_win32(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    const FO_DELETE: u32 = 0x0003;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: *mut c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut c_void,
+        lpsz_progress_title: *const u16,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
+    }
+
+    let cleaned = strip_win32_verbatim_prefix(&path.to_string_lossy());
+    if cleaned.contains('\0') {
+        return Err("路径包含非法空字符".into());
+    }
+    let wide: Vec<u16> = Path::new(&cleaned)
+        .as_os_str()
+        .encode_wide()
+        .chain([0u16, 0u16])
+        .collect();
+
+    let mut op = ShFileOpStructW {
+        hwnd: std::ptr::null_mut(),
+        w_func: FO_DELETE,
+        p_from: wide.as_ptr(),
+        p_to: std::ptr::null(),
+        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
+        f_any_operations_aborted: 0,
+        h_name_mappings: std::ptr::null_mut(),
+        lpsz_progress_title: std::ptr::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.f_any_operations_aborted != 0 {
+        return Err(format!("移入回收站失败 (SHFileOperationW rc={rc})"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalFileMeta {
     pub exists: bool,
@@ -534,7 +587,7 @@ pub struct LocalFileMeta {
     pub modified_ms: u64,
 }
 
-/// 批量检查本地文件是否存在及其大小/修改时间，供媒体列表同步与排序使用
+/// 批量检查本地文件是否存在及其大小/修改时间，供前端媒体列表同步与按大小/日期排序使用
 pub fn check_local_files_meta(paths: &[String]) -> Vec<LocalFileMeta> {
     paths
         .iter()
@@ -574,6 +627,131 @@ pub fn check_local_files_meta(paths: &[String]) -> Vec<LocalFileMeta> {
             }
         })
         .collect()
+}
+
+/// 将指定本地原片安全移入系统回收站；严格校验文件存在且绝不与导出成片路径冲突
+pub fn trash_local_file(path_str: &str, guard_output_path: Option<&str>) -> Result<(), String> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return Err("原片路径为空".into());
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = guard_output_path;
+        let target = PathBuf::from(trimmed);
+        if !target.is_file() {
+            return Err("原片文件不存在或已被移除".into());
+        }
+        return std::fs::remove_file(&target).map_err(|e| format!("删除原片失败: {e}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let target = normalize_windows_path(trimmed);
+        if !target.is_file() {
+            return Err("原片文件不存在或已被移除".into());
+        }
+        if let Some(out_raw) = guard_output_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let out_norm = normalize_windows_path(out_raw);
+            if target
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&out_norm.to_string_lossy())
+            {
+                return Err("原片路径与导出成片路径相同，已阻止删除".into());
+            }
+        }
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            match recycle_file_win32(&target) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = e;
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = PathBuf::from(trimmed);
+        if !target.is_file() {
+            return Err("原片文件不存在或已被移除".into());
+        }
+        if let Some(out_raw) = guard_output_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if target == Path::new(out_raw) {
+                return Err("原片路径与导出成片路径相同，已阻止删除".into());
+            }
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "未检测到用户主目录，无法移入废纸篓".to_string())?;
+        let trash_dir = home.join(".Trash");
+        std::fs::create_dir_all(&trash_dir)
+            .map_err(|e| format!("无法访问系统废纸篓: {e}"))?;
+        let base_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video.mp4");
+        let mut dest = trash_dir.join(base_name);
+        if dest.exists() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            dest = trash_dir.join(format!("{nanos}_{base_name}"));
+        }
+        std::fs::rename(&target, &dest).map_err(|e| format!("移入废纸篓失败: {e}"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android", target_os = "ios")))]
+    {
+        let target = PathBuf::from(trimmed);
+        if !target.is_file() {
+            return Err("原片文件不存在或已被移除".into());
+        }
+        if let Some(out_raw) = guard_output_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if target == Path::new(out_raw) {
+                return Err("原片路径与导出成片路径相同，已阻止删除".into());
+            }
+        }
+        let mut cmd = std::process::Command::new("gio");
+        cmd.arg("trash").arg(&target);
+        if matches!(cmd.status(), Ok(st) if st.success()) {
+            return Ok(());
+        }
+        let trash_base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .ok_or_else(|| "无法定位桌面回收站目录，已阻止直接删除原片".to_string())?
+            .join("Trash");
+        let files_dir = trash_base.join("files");
+        let info_dir = trash_base.join("info");
+        std::fs::create_dir_all(&files_dir)
+            .and_then(|_| std::fs::create_dir_all(&info_dir))
+            .map_err(|e| format!("创建桌面回收站目录失败: {e}"))?;
+        let base_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video.mp4");
+        let mut trash_name = base_name.to_string();
+        if files_dir.join(&trash_name).exists() || info_dir.join(format!("{trash_name}.trashinfo")).exists() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            trash_name = format!("{nanos}_{base_name}");
+        }
+        let abs = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let info_content = format!(
+            "[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n",
+            abs.to_string_lossy()
+        );
+        std::fs::write(info_dir.join(format!("{trash_name}.trashinfo")), info_content)
+            .map_err(|e| format!("写入回收站元数据失败: {e}"))?;
+        std::fs::rename(&target, files_dir.join(&trash_name))
+            .map_err(|e| format!("移入桌面回收站失败（不会直接永久删除）: {e}"))
+    }
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {
@@ -708,7 +886,7 @@ pub fn read_resume_bitmap(
 mod tests {
     use super::{
         build_explorer_select_raw_arg, check_local_files_meta, encode_utf16_z,
-        normalize_windows_path,
+        normalize_windows_path, trash_local_file,
     };
     use std::path::Path;
 
@@ -731,9 +909,26 @@ mod tests {
     }
 
     #[test]
+    fn trash_local_file_rejects_missing_and_same_output_path() {
+        assert!(trash_local_file(r"Z:\__telepulse_definitely_missing__\none.mp4", None).is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "telepulse_next_trash_guard_{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, b"dummy").unwrap();
+        let p_str = tmp.to_string_lossy().to_string();
+        let alt_str = format!(r"\\?\{}", p_str.replace('\\', "/"));
+        let res = trash_local_file(&p_str, Some(&alt_str));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("相同"));
+    }
+
+    #[test]
     fn check_local_files_meta_detects_present_and_deleted_files() {
         let tmp = std::env::temp_dir().join(format!(
-            "telepulse_oss_meta_probe_{}.mp4",
+            "telepulse_next_meta_probe_{}.mp4",
             std::process::id()
         ));
         std::fs::write(&tmp, b"hello-video").unwrap();

@@ -43,6 +43,8 @@ pub struct AppSettings {
     pub web_cookies_browser: String,
     pub web_cookies_file: String,
     pub custom_yt_dlp_path: String,
+    #[serde(default)]
+    pub allow_ytdlp_remote_ejs: bool,
     pub organize_by_source: bool,
     pub default_play_mode: String,
     pub tg_flood_auto_retry: bool,
@@ -76,6 +78,7 @@ impl Default for AppSettings {
             web_cookies_browser: "none".into(),
             web_cookies_file: String::new(),
             custom_yt_dlp_path: String::new(),
+            allow_ytdlp_remote_ejs: false,
             organize_by_source: false,
             default_play_mode: "internal".into(),
             tg_flood_auto_retry: true,
@@ -472,6 +475,69 @@ pub fn create_exclusive_import_file(
     Err("并发导入文件名分配冲突过多，请重试".into())
 }
 
+fn is_windows_reserved_stem(raw: &str) -> bool {
+    let upper = raw.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// 统一约束单个路径/文件名组件的字节长度上限（<= 200 UTF-8 字节）并规避 Windows 保留设备名（修复 P2-05）。
+pub fn finalize_filename_component(raw_stem: &str, ext: &str, fallback_stem: &str) -> String {
+    const MAX_COMPONENT_BYTES: usize = 200;
+    let clean_ext = if ext.len() > 24 { ".mp4" } else { ext };
+    let budget = MAX_COMPONENT_BYTES.saturating_sub(clean_ext.len()).max(8);
+    let mut stem = truncate_utf8_bytes(raw_stem.trim(), budget)
+        .trim_matches(|c| c == ' ' || c == '.')
+        .to_string();
+    if stem.is_empty() {
+        stem = fallback_stem.to_string();
+    }
+    if is_windows_reserved_stem(&stem) {
+        stem = format!("_{stem}");
+    }
+    stem = truncate_utf8_bytes(&stem, budget)
+        .trim_matches(|c| c == ' ' || c == '.')
+        .to_string();
+    if stem.is_empty() {
+        stem = fallback_stem.to_string();
+    }
+    format!("{stem}{clean_ext}")
+}
+
 fn clean_path_segment(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .trim()
@@ -488,8 +554,12 @@ fn clean_path_segment(raw: &str, max_chars: usize) -> String {
         .collect();
     if cleaned.is_empty() {
         "默认分组".into()
+    } else if is_windows_reserved_stem(&cleaned) {
+        format!("_{cleaned}")
     } else {
-        cleaned
+        truncate_utf8_bytes(&cleaned, 180)
+            .trim_matches(|c| c == ' ' || c == '.')
+            .to_string()
     }
 }
 
@@ -499,10 +569,12 @@ fn extract_archive_folder_name(source_label: &str) -> String {
         return "Telegram 收藏夹".into();
     }
     if let Some(rest) = s.strip_prefix("私密群组 ") {
-        return clean_path_segment(rest, 42);
+        let base = rest.split(" · ").next().unwrap_or(rest);
+        return clean_path_segment(base, 42);
     }
     if let Some(rest) = s.strip_prefix("公开频道 ") {
-        return clean_path_segment(rest, 42);
+        let base = rest.split(" · ").next().unwrap_or(rest);
+        return clean_path_segment(base, 42);
     }
     if let Some((platform_part, _creator)) = s.split_once(" · ") {
         return clean_path_segment(platform_part, 32);
@@ -539,14 +611,15 @@ pub fn build_target_dir_and_filename(
         "media".into()
     };
 
-    let formatted = match settings.filename_pattern.trim() {
-        "" | "{title}" => format!("{title_stem}{ext}"),
-        "[{source}] {title}" => format!("[{source_tag}] {title_stem}{ext}"),
-        "{id}_{title}" => format!("{id_str}_{title_stem}{ext}"),
-        "[{source}] {fileName}" => format!("[{source_tag}] {orig_stem}{ext}"),
-        "{id}_{fileName}" => format!("{id_str}_{orig_stem}{ext}"),
-        _ => format!("{orig_stem}{ext}"),
+    let formatted_stem = match settings.filename_pattern.trim() {
+        "" | "{title}" => title_stem,
+        "[{source}] {title}" => format!("[{source_tag}] {title_stem}"),
+        "{id}_{title}" => format!("{id_str}_{title_stem}"),
+        "[{source}] {fileName}" => format!("[{source_tag}] {orig_stem}"),
+        "{id}_{fileName}" => format!("{id_str}_{orig_stem}"),
+        _ => orig_stem,
     };
+    let formatted = finalize_filename_component(&formatted_stem, &ext, &id_str);
 
     (dir.to_string_lossy().to_string(), formatted)
 }
@@ -565,6 +638,8 @@ pub struct PersistedTask {
     pub interrupted: bool,
     pub error: Option<String>,
     pub local_path: Option<String>,
+    #[serde(default)]
+    pub requested_quality: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -906,5 +981,20 @@ mod tests {
         assert!(p_fresh.exists(), "fail-closed remove MUST preserve managed file when ledger is unhealthy");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filename_component_caps_utf8_bytes_and_prefixes_reserved_windows_names() {
+        let s = AppSettings {
+            filename_pattern: "{title}".into(),
+            ..Default::default()
+        };
+        let long_cjk = "中文长标题".repeat(40);
+        let (_, name) = super::build_target_dir_and_filename("C:\\dl", "src", 42, &long_cjk, "raw.mp4", &s);
+        assert!(name.len() <= 200, "byte len was {}", name.len());
+        assert!(name.ends_with(".mp4"));
+
+        let (_, reserved) = super::build_target_dir_and_filename("C:\\dl", "src", 7, "CON", "CON.mp4", &s);
+        assert!(reserved.starts_with("_CON"), "got {reserved}");
     }
 }

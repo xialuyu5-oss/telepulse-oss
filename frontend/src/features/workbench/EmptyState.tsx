@@ -128,7 +128,7 @@ function Illustration({ isZh }: { isZh: boolean }) {
       <div className="absolute top-[46px] left-1/2 h-[108px] w-[188px] -translate-x-1/2 overflow-hidden rounded-2xl bg-[radial-gradient(circle_at_70%_20%,rgb(61_142_255/0.38),#101522_62%,#090b10_100%)] shadow-[0_24px_60px_-12px_rgb(0_0_0/0.9)] ring-1 ring-white/15">
         <PlatformGlyph id="telegram" size={18} className="absolute top-2.5 left-2.5" />
         <span className="absolute top-2.5 right-2.5 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[9px] text-white/80">
-          1080P · OSS
+          WEB 1080P · OSS
         </span>
         <div className="absolute right-2.5 bottom-2.5 left-2.5">
           <div className="mb-1 flex justify-between font-mono text-[9.5px] text-white/80">

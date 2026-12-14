@@ -2,6 +2,7 @@
 //!
 //! 严格以独立外部 CLI 子进程方式调度 `yt-dlp`（Unlicense）与系统 `ffmpeg` / `curl`，与核心 Telegram MTProto 引擎解耦。
 
+use crate::diag_log::{self, DiagLogEntry};
 use crate::state::{clamp_oss_quality, AppSettings};
 use core_bus::{DownloadPhase, DynamicPermitPool, TransferProgress};
 use core_ports::proc_guard::{self, ChildTreeGuard};
@@ -256,23 +257,49 @@ impl ExternalDownloadManager {
                 return Err("无效的视频链接，无法启动下载".to_string());
             }
         };
+        let dl_started = Instant::now();
         let is_hls = media_id.starts_with("hls:") || is_hls_playlist_url(&clean_url);
+        let yt_dlp_candidate = find_yt_dlp(data_dir, &settings.custom_yt_dlp_path);
+        // 若检测到本地 yt-dlp，即便是 fxtwitter 等外站解析出的 `.mp4` 直链（如 `video.twimg.com`），
+        // 也交由 yt-dlp 执行下载，以便自动带上 `--proxy` 与 `--referer`（reqwest 未启用 socks 特性）
         let is_single_direct = !is_hls
-            && (media_id.starts_with("direct:") || is_direct_http_media_url(&clean_url));
+            && (media_id.starts_with("direct:")
+                || (is_direct_http_media_url(&clean_url)
+                    && !(media_id.starts_with("ext:") && yt_dlp_candidate.is_some())));
 
         let platform = classify_platform(&clean_url);
+        let (target_url, target_referer) = normalize_platform_target(&clean_url, platform.id);
+        let proxy_opt = effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy);
+        let proxy_desc = proxy_label(proxy_opt.as_deref());
         let yt_dlp_opt = if is_single_direct {
             None
         } else {
-            find_yt_dlp(data_dir, &settings.custom_yt_dlp_path)
+            yt_dlp_candidate
         };
         if !is_single_direct && !is_hls && yt_dlp_opt.is_none() {
             self.clear_run_cancel(media_id, run_id);
-            return Err(if is_mobile_os() {
-                "移动端暂不支持本地运行 yt-dlp 下载外站链接；请直连标准 .mp4/.mov 直链或先用电脑端下载".into()
+            let err = if is_mobile_os() {
+                "移动端暂不支持本地运行 yt-dlp 下载外站链接；请直连标准 .mp4/.mov 直链或先用电脑端下载".to_string()
             } else {
-                "未检测到 yt-dlp 解析核心，请在「设置 → 账号与多平台」指定 yt-dlp.exe 路径或安装 yt-dlp".into()
-            });
+                "未检测到 yt-dlp 解析核心，请在「设置 → 账号与多平台」指定 yt-dlp.exe 路径或安装 yt-dlp".to_string()
+            };
+            diag_log::append_diag_log(
+                data_dir,
+                DiagLogEntry {
+                    id: 0,
+                    timestamp_ms: 0,
+                    action: "download".into(),
+                    engine: "yt-dlp".into(),
+                    platform: platform.name.into(),
+                    url: clean_url,
+                    ok: false,
+                    elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                    proxy_used: proxy_desc,
+                    summary: err.clone(),
+                    detail: "yt-dlp binary not found".into(),
+                },
+            );
+            return Err(err);
         }
 
         if let Err(e) = tokio::fs::create_dir_all(download_dir).await {
@@ -438,6 +465,46 @@ impl ExternalDownloadManager {
             )
             .await;
             self.clear_run_cancel(media_id, run_id);
+            match &res {
+                Ok(p) => {
+                    let bytes = tokio::fs::metadata(p).await.map(|m| m.len()).unwrap_or(0);
+                    diag_log::append_diag_log(
+                        data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "download".into(),
+                            engine: "direct".into(),
+                            platform: platform.name.into(),
+                            url: clean_url,
+                            ok: true,
+                            elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                            proxy_used: "direct".into(),
+                            summary: format!("直链下载完成 ({bytes} bytes)"),
+                            detail: format!("path={}", p.display()),
+                        },
+                    );
+                }
+                Err(e) if !e.contains("已暂停") && !e.contains("已取消") => {
+                    diag_log::append_diag_log(
+                        data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "download".into(),
+                            engine: "direct".into(),
+                            platform: platform.name.into(),
+                            url: clean_url,
+                            ok: false,
+                            elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                            proxy_used: "direct".into(),
+                            summary: e.clone(),
+                            detail: format!("out={}", out_path.display()),
+                        },
+                    );
+                }
+                Err(_) => {}
+            }
             return res;
         }
 
@@ -454,6 +521,46 @@ impl ExternalDownloadManager {
             )
             .await;
             self.clear_run_cancel(media_id, run_id);
+            match &res {
+                Ok(p) => {
+                    let bytes = tokio::fs::metadata(p).await.map(|m| m.len()).unwrap_or(0);
+                    diag_log::append_diag_log(
+                        data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "download".into(),
+                            engine: "ffmpeg-hls".into(),
+                            platform: platform.name.into(),
+                            url: clean_url,
+                            ok: true,
+                            elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                            proxy_used: "direct".into(),
+                            summary: format!("HLS 混流下载完成 ({bytes} bytes)"),
+                            detail: format!("path={}", p.display()),
+                        },
+                    );
+                }
+                Err(e) if !e.contains("已暂停") && !e.contains("已取消") => {
+                    diag_log::append_diag_log(
+                        data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "download".into(),
+                            engine: "ffmpeg-hls".into(),
+                            platform: platform.name.into(),
+                            url: clean_url,
+                            ok: false,
+                            elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                            proxy_used: "direct".into(),
+                            summary: e.clone(),
+                            detail: format!("out={}", out_path.display()),
+                        },
+                    );
+                }
+                Err(_) => {}
+            }
             return res;
         }
 
@@ -473,161 +580,251 @@ impl ExternalDownloadManager {
         })?;
         let rel_out_template = format!("{stem}.%(ext)s");
 
-        let workers = self.workers_per_task.load(Ordering::Relaxed).clamp(1, 8);
-        let mut cmd = new_hidden_cmd(&yt_dlp);
-        cmd.env("PYTHONUTF8", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .args([
-                "--newline",
-                "--progress",
-                "--continue",
-                "--no-warnings",
-                "--no-playlist",
-                "--socket-timeout",
-                "20",
-                "--retries",
-                "5",
-                "--fragment-retries",
-                "8",
-                "-P",
-                &format!("home:{}", owned_stage.dir.display()),
-                "-P",
-                &format!("temp:{}", owned_stage.dir.display()),
-                "--progress-template",
-                "download:TELEPULSE|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.status)s",
-                "--print",
-                "after_move:TELEPULSE_DONE|%(filepath)s",
-                "-f",
-                build_format_selector(effective_quality),
-                "-N",
-                &workers.to_string(),
-                "--merge-output-format",
-                "mp4",
-            ]);
-
-        if let Some(ffmpeg_dir) = find_ffmpeg_dir() {
-            cmd.arg("--ffmpeg-location").arg(ffmpeg_dir);
-        }
-        if let Some(node_exe) = find_node_exe() {
-            cmd.arg("--js-runtimes")
-                .arg(format!("node:{}", node_exe.display()));
-        }
-        if let Some(proxy_val) =
-            effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy)
-        {
-            cmd.arg("--proxy").arg(proxy_val);
-        }
-        apply_cookies_args(&mut cmd, settings);
-
-        cmd.arg("-o").arg(&rel_out_template).arg("--").arg(&clean_url);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| {
-                self.clear_run_cancel(media_id, run_id);
-                format!("无法启动 yt-dlp 下载进程: {e}")
-            })?;
-        let child_pid = child.id();
-        let mut tree_guard = ChildTreeGuard::new(child_pid);
-
-        let stdout = child.stdout.take().ok_or_else(|| "无法读取 yt-dlp 输出流".to_string())?;
-        let stderr = child.stderr.take().ok_or_else(|| "无法读取 yt-dlp 错误流".to_string())?;
-
-        let stderr_task = tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut limited = stderr.take(256 * 1024);
-            let mut buf = Vec::new();
-            let _ = limited.read_to_end(&mut buf).await;
-            String::from_utf8_lossy(&buf)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
-
-        let mut out_reader = BufReader::new(stdout).lines();
-        let mut final_path: Option<PathBuf> = None;
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut high_water_dl: u64 = 0;
-        let mut prev_stream_total: u64 = 0;
-        let mut acc_offset: u64 = 0;
-
-        let loop_res: Result<(), String> = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    if let Some(pid) = child_pid {
-                        proc_guard::kill_process_tree(pid);
-                    }
-                    tree_guard.disarm();
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                    let del = delete_on_cancel.load(Ordering::Relaxed);
-                    if del {
-                        purge_owned_partials(download_dir, media_id).await;
-                        break Err("已取消排队".into());
-                    }
-                    break Err("任务已暂停（.part 断点进度已保留）".into());
-                }
-                line_res = out_reader.next_line() => {
-                    match line_res {
-                        Ok(Some(line)) => {
-                            if let Some(done_path) = line.strip_prefix("TELEPULSE_DONE|") {
-                                let trimmed = done_path.trim();
-                                if !trimmed.is_empty() {
-                                    final_path = Some(PathBuf::from(trimmed));
-                                }
-                                continue;
-                            }
-                            if let Some((dl, tot, spd)) = parse_ytdlp_progress_line(&line) {
-                                if prev_stream_total > 0 && dl + 256 * 1024 < high_water_dl.saturating_sub(acc_offset) {
-                                    acc_offset += prev_stream_total;
-                                }
-                                if tot > 0 {
-                                    prev_stream_total = tot;
-                                }
-                                let reported_dl = acc_offset + dl;
-                                if reported_dl > high_water_dl {
-                                    high_water_dl = reported_dl;
-                                }
-                                let reported_tot = if acc_offset > 0 && tot > 0 {
-                                    acc_offset + tot
-                                } else {
-                                    tot
-                                };
-                                if last_emit.elapsed() >= Duration::from_millis(250) {
-                                    last_emit = Instant::now();
-                                    on_progress(TransferProgress {
-                                        media_id: mid.clone(),
-                                        downloaded_bytes: reported_dl,
-                                        total_bytes: reported_tot,
-                                        speed_bps: spd,
-                                        phase: DownloadPhase::Downloading,
-                                        active_workers: workers as u8,
-                                    });
-                                }
-                            }
-                        }
-                        Ok(None) => break Ok(()),
-                        Err(e) => break Err(format!("读取下载进度失败: {e}")),
-                    }
-                }
-            }
+        let workers = if platform.id == "youtube" {
+            self.workers_per_task.load(Ordering::Relaxed).clamp(1, 16).max(12)
+        } else {
+            self.workers_per_task.load(Ordering::Relaxed).clamp(1, 8)
         };
+        let mut final_path: Option<PathBuf> = None;
+        let mut high_water_dl: u64 = 0;
+        let had_existing_part = stage_dir_has_partials(&owned_stage.dir);
+        let mut attempt_err: Option<String> = None;
+        let mut attempts_used: usize = 0;
+        let mut last_stderr = String::new();
+
+        for attempt in 0..2 {
+            attempts_used = attempt + 1;
+            let mut cmd = new_hidden_cmd(&yt_dlp);
+            cmd.env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .args([
+                    "--newline",
+                    "--progress",
+                    "--continue",
+                    "--no-warnings",
+                    "--no-playlist",
+                    "--socket-timeout",
+                    "20",
+                    "--retries",
+                    "5",
+                    "--fragment-retries",
+                    "8",
+                    "-P",
+                    &format!("home:{}", owned_stage.dir.display()),
+                    "-P",
+                    &format!("temp:{}", owned_stage.dir.display()),
+                    "--progress-template",
+                    "download:TELEPULSE|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.status)s",
+                    "--print",
+                    "after_move:TELEPULSE_DONE|%(filepath)s",
+                    "-f",
+                    build_platform_format_selector(platform.id, effective_quality),
+                    "-N",
+                    &workers.to_string(),
+                    "--merge-output-format",
+                    "mp4",
+                ]);
+            if platform.id == "youtube" {
+                cmd.args(["-S", "proto:m3u8,ext:mp4:m4a"]);
+            }
+
+            if let Some(ffmpeg_dir) = find_ffmpeg_dir() {
+                cmd.arg("--ffmpeg-location").arg(ffmpeg_dir);
+            }
+            apply_ytdlp_node_runtime_args(&mut cmd, settings);
+            if let Some(ref proxy_val) = proxy_opt {
+                cmd.arg("--proxy").arg(proxy_val);
+            }
+            if let Some(referer) = target_referer {
+                cmd.args(["--referer", referer]);
+            }
+            apply_cookies_args(&mut cmd, settings);
+
+            cmd.arg("-o").arg(&rel_out_template).arg("--").arg(&target_url);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    self.clear_run_cancel(media_id, run_id);
+                    return Err(format!("无法启动 yt-dlp 下载进程: {e}"));
+                }
+            };
+            let child_pid = child.id();
+            let mut tree_guard = ChildTreeGuard::from_suspended_pid(child_pid);
+
+            let stdout = child.stdout.take().ok_or_else(|| "无法读取 yt-dlp 输出流".to_string())?;
+            let stderr = child.stderr.take().ok_or_else(|| "无法读取 yt-dlp 错误流".to_string())?;
+
+            let stderr_task = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut limited = stderr.take(256 * 1024);
+                let mut buf = Vec::new();
+                let _ = limited.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+
+            let mut out_reader = BufReader::new(stdout).lines();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut prev_stream_total: u64 = 0;
+            let mut acc_offset: u64 = 0;
+            final_path = None;
+            high_water_dl = 0;
+
+            let loop_res: Result<(), String> = loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        if let Some(pid) = child_pid {
+                            proc_guard::kill_process_tree(pid);
+                        }
+                        tree_guard.disarm();
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        let del = delete_on_cancel.load(Ordering::Relaxed);
+                        if del {
+                            purge_owned_partials(download_dir, media_id).await;
+                            break Err("已取消排队".into());
+                        }
+                        break Err("任务已暂停（.part 断点进度已保留）".into());
+                    }
+                    line_res = out_reader.next_line() => {
+                        match line_res {
+                            Ok(Some(line)) => {
+                                if let Some(done_path) = line.strip_prefix("TELEPULSE_DONE|") {
+                                    let trimmed = done_path.trim();
+                                    if !trimmed.is_empty() {
+                                        final_path = Some(PathBuf::from(trimmed));
+                                    }
+                                    continue;
+                                }
+                                if let Some((dl, tot, spd)) = parse_ytdlp_progress_line(&line) {
+                                    if prev_stream_total > 0 && dl + 256 * 1024 < high_water_dl.saturating_sub(acc_offset) {
+                                        acc_offset += prev_stream_total;
+                                    }
+                                    if tot > 0 {
+                                        prev_stream_total = tot;
+                                    }
+                                    let reported_dl = acc_offset + dl;
+                                    if reported_dl > high_water_dl {
+                                        high_water_dl = reported_dl;
+                                    }
+                                    let reported_tot = if acc_offset > 0 && tot > 0 {
+                                        acc_offset + tot
+                                    } else {
+                                        tot
+                                    };
+                                    if last_emit.elapsed() >= Duration::from_millis(250) {
+                                        last_emit = Instant::now();
+                                        on_progress(TransferProgress {
+                                            media_id: mid.clone(),
+                                            downloaded_bytes: reported_dl,
+                                            total_bytes: reported_tot,
+                                            speed_bps: spd,
+                                            phase: DownloadPhase::Downloading,
+                                            active_workers: workers as u8,
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(None) => break Ok(()),
+                            Err(e) => break Err(format!("读取下载进度失败: {e}")),
+                        }
+                    }
+                }
+            };
+
+            if let Err(err_msg) = loop_res {
+                self.clear_run_cancel(media_id, run_id);
+                return Err(err_msg);
+            }
+
+            let (status, stderr_txt) = {
+                enum PostLoopWait {
+                    Exited(Result<std::process::ExitStatus, std::io::Error>),
+                    Cancelled,
+                }
+                let exit_res = tokio::select! {
+                    _ = cancel.cancelled() => PostLoopWait::Cancelled,
+                    res = child.wait() => PostLoopWait::Exited(res),
+                };
+                match exit_res {
+                    PostLoopWait::Cancelled => {
+                        if let Some(pid) = child_pid {
+                            proc_guard::kill_process_tree(pid);
+                        }
+                        tree_guard.disarm();
+                        stderr_task.abort();
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        self.clear_run_cancel(media_id, run_id);
+                        if delete_on_cancel.load(Ordering::Relaxed) {
+                            purge_owned_partials(download_dir, media_id).await;
+                            return Err("已取消排队".into());
+                        }
+                        return Err("任务已暂停（.part 断点进度已保留）".into());
+                    }
+                    PostLoopWait::Exited(res) => {
+                        let status = res.map_err(|e| format!("等待 yt-dlp 进程结束失败: {e}"))?;
+                        tree_guard.disarm();
+                        let mut stderr_handle = stderr_task;
+                        let stderr_txt = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                stderr_handle.abort();
+                                self.clear_run_cancel(media_id, run_id);
+                                if delete_on_cancel.load(Ordering::Relaxed) {
+                                    purge_owned_partials(download_dir, media_id).await;
+                                    return Err("已取消排队".into());
+                                }
+                                return Err("任务已暂停（.part 断点进度已保留）".into());
+                            }
+                            r = &mut stderr_handle => r.unwrap_or_default(),
+                        };
+                        (status, stderr_txt)
+                    }
+                }
+            };
+            last_stderr = stderr_txt.clone();
+
+            if status.success() {
+                attempt_err = None;
+                break;
+            }
+
+            if attempt == 0 && had_existing_part && is_stale_partial_http_error(&stderr_txt) {
+                purge_stage_partials_only(&owned_stage.dir).await;
+                continue;
+            }
+            attempt_err = Some(format_ytdlp_error(platform.name, &stderr_txt));
+            break;
+        }
 
         self.clear_run_cancel(media_id, run_id);
-        loop_res?;
-
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("等待 yt-dlp 进程结束失败: {e}"))?;
-        tree_guard.disarm();
-        let stderr_txt = stderr_task.await.unwrap_or_default();
-
-        if !status.success() {
-            return Err(format_ytdlp_error(platform.name, &stderr_txt));
+        if let Some(err) = attempt_err {
+            diag_log::append_diag_log(
+                data_dir,
+                DiagLogEntry {
+                    id: 0,
+                    timestamp_ms: 0,
+                    action: "download".into(),
+                    engine: "yt-dlp".into(),
+                    platform: platform.name.into(),
+                    url: clean_url,
+                    ok: false,
+                    elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                    proxy_used: proxy_desc,
+                    summary: err.clone(),
+                    detail: format!(
+                        "attempts={attempts_used} target={target_url} cookies={}\n{last_stderr}",
+                        settings.web_cookies_browser
+                    ),
+                },
+            );
+            return Err(err);
         }
 
         // 从己方专属隔离目录定位成品并原子不覆盖发布到 `download_dir`，发布成功后再核验归属令牌清理隔离目录（修复 P1 #4 / P1-12）
@@ -646,6 +843,25 @@ impl ExternalDownloadManager {
             .await
             .map(|m| m.len())
             .unwrap_or(high_water_dl);
+        diag_log::append_diag_log(
+            data_dir,
+            DiagLogEntry {
+                id: 0,
+                timestamp_ms: 0,
+                action: "download".into(),
+                engine: "yt-dlp".into(),
+                platform: platform.name.into(),
+                url: clean_url,
+                ok: true,
+                elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                proxy_used: proxy_desc,
+                summary: format!("下载完成 ({size_bytes} bytes)"),
+                detail: format!(
+                    "path={} attempts={attempts_used} workers={workers}",
+                    resolved_path.display()
+                ),
+            },
+        );
         on_progress(TransferProgress {
             media_id: mid,
             downloaded_bytes: size_bytes,
@@ -659,10 +875,20 @@ impl ExternalDownloadManager {
     }
 }
 
+fn apply_ytdlp_node_runtime_args(cmd: &mut Command, settings: &AppSettings) {
+    if let Some(node_exe) = find_node_exe() {
+        cmd.arg("--js-runtimes")
+            .arg(format!("node:{}", node_exe.display()));
+        if settings.allow_ytdlp_remote_ejs {
+            cmd.args(["--remote-components", "ejs:github"]);
+        }
+    }
+}
+
 fn new_hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(proc_guard::CREATE_NO_WINDOW);
+    cmd.creation_flags(proc_guard::CREATE_NO_WINDOW | proc_guard::CREATE_SUSPENDED);
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(proc_guard::pre_exec_setpgid);
@@ -698,7 +924,7 @@ async fn run_hidden_cmd_bounded(
         .spawn()
         .map_err(|e| format!("启动外部解析子进程失败: {e}"))?;
     let child_pid = child.id();
-    let mut tree_guard = ChildTreeGuard::new(child_pid);
+    let mut tree_guard = ChildTreeGuard::from_suspended_pid(child_pid);
     let mut stdout_pipe = child.stdout.take().expect("stdout piped");
     let mut stderr_pipe = child.stderr.take().expect("stderr piped");
 
@@ -826,11 +1052,17 @@ pub fn extract_primary_url(raw: &str) -> Option<String> {
         "kuaishou.com/",
         "v.kuaishou.com/",
         "weibo.com/",
+        "m.weibo.cn/",
         "ixigua.com/",
+        "www.ixigua.com/",
+        "toutiao.com/",
+        "www.toutiao.com/",
         "acfun.cn/",
         "www.acfun.cn/",
         "x.com/",
         "twitter.com/",
+        "fxtwitter.com/",
+        "vxtwitter.com/",
         "tiktok.com/",
         "www.tiktok.com/",
         "vt.tiktok.com/",
@@ -838,10 +1070,16 @@ pub fn extract_primary_url(raw: &str) -> Option<String> {
         "www.instagram.com/",
         "reddit.com/",
         "www.reddit.com/",
+        "old.reddit.com/",
+        "redd.it/",
+        "v.redd.it/",
         "twitch.tv/",
-        "www.twitch.tv/",
+        "clips.twitch.tv/",
         "vimeo.com/",
+        "player.vimeo.com/",
         "facebook.com/",
+        "www.facebook.com/",
+        "m.facebook.com/",
         "fb.watch/",
         "zhihu.com/",
         "www.zhihu.com/",
@@ -967,6 +1205,7 @@ pub fn classify_platform(url: &str) -> PlatformMeta {
         || host_matches(host, "twitter.com")
         || host_matches(host, "fxtwitter.com")
         || host_matches(host, "vxtwitter.com")
+        || host_matches(host, "twimg.com")
     {
         return PlatformMeta {
             id: "x",
@@ -1126,12 +1365,93 @@ pub fn effective_proxy_arg(
     }
 }
 
+fn proxy_label(proxy_opt: Option<&str>) -> String {
+    match proxy_opt.map(str::trim) {
+        Some("") => "direct".into(),
+        Some(p) => p.to_string(),
+        None => "system".into(),
+    }
+}
+
+/// 为特定平台规整目标播放 URL 与所需 `Referer`（如将 `vimeo.com/<id>` 转为免登录 `player.vimeo.com/video/<id>`）
+pub fn normalize_platform_target(url: &str, platform_id: &str) -> (String, Option<&'static str>) {
+    if platform_id == "vimeo" {
+        let lower = url.to_ascii_lowercase();
+        let host = extract_host(&lower);
+        if host == "player.vimeo.com" {
+            return (url.to_string(), Some("https://vimeo.com/"));
+        }
+        if host == "vimeo.com" {
+            let no_frag = url.split('#').next().unwrap_or(url);
+            let no_q = no_frag.split('?').next().unwrap_or(no_frag);
+            if let Some(pos) = no_q.to_ascii_lowercase().find("vimeo.com/") {
+                let path = &no_q[pos + "vimeo.com/".len()..];
+                let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                match segs.as_slice() {
+                    [id] if id.chars().all(|c| c.is_ascii_digit()) => {
+                        return (
+                            format!("https://player.vimeo.com/video/{id}"),
+                            Some("https://vimeo.com/"),
+                        );
+                    }
+                    [id, hash]
+                        if id.chars().all(|c| c.is_ascii_digit())
+                            && hash.chars().all(|c| c.is_ascii_alphanumeric())
+                            && !matches!(
+                                hash.to_ascii_lowercase().as_str(),
+                                "video" | "channels" | "groups" | "ondemand" | "showcase"
+                            ) =>
+                    {
+                        return (
+                            format!("https://player.vimeo.com/video/{id}?h={hash}"),
+                            Some("https://vimeo.com/"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (url.to_string(), None)
+}
+
+pub fn extract_x_status_id(url: &str) -> Option<&str> {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let no_q = no_frag.split('?').next().unwrap_or(no_frag);
+    let lower = no_q.to_ascii_lowercase();
+    let idx = lower
+        .find("/status/")
+        .map(|i| i + "/status/".len())
+        .or_else(|| lower.find("/statuses/").map(|i| i + "/statuses/".len()))?;
+    let tail = &no_q[idx..];
+    let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (digits_len > 0).then_some(&tail[..digits_len])
+}
+
 pub fn build_format_selector(quality: &str) -> &'static str {
     match clamp_oss_quality(quality) {
         "480" => "bv*[height<=480][ext=mp4]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/b",
         "720" => "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
         _ => "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
     }
+}
+
+pub fn build_platform_format_selector(platform_id: &str, quality: &str) -> &'static str {
+    if platform_id == "youtube" {
+        return match clamp_oss_quality(quality) {
+            "480" => "bv*[height<=480]+ba/b[height<=480]/b",
+            "720" => "bv*[height<=720]+ba/b[height<=720]/b",
+            _ => "bv*[height<=1080]+ba/b[height<=1080]/b",
+        };
+    }
+    if platform_id == "vimeo" {
+        return match clamp_oss_quality(quality) {
+            "480" => "b[protocol=https][height<=480]/b[protocol=http][height<=480]/b[protocol=https]/bv*[height<=480]+ba/b[height<=480]/b",
+            "720" => "b[protocol=https][height<=720]/b[protocol=http][height<=720]/b[protocol=https]/bv*[height<=720]+ba/b[height<=720]/b",
+            _ => "b[protocol=https][height<=1080]/b[protocol=http][height<=1080]/b[protocol=https]/bv*[height<=1080]+ba/b[height<=1080]/b",
+        };
+    }
+    build_format_selector(quality)
 }
 
 pub fn parse_ytdlp_progress_line(line: &str) -> Option<(u64, u64, u64)> {
@@ -1677,19 +1997,42 @@ where
         }
     }
 
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("直链请求失败: {e}"))?;
+    let mut resp = match tokio::select! {
+        _ = cancel.cancelled() => {
+            if delete_on_cancel.load(Ordering::Relaxed) {
+                if let Some((ref p, ref sc, _, _)) = existing_owned {
+                    let _ = tokio::fs::remove_file(sc).await;
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+                return Err("已取消排队".into());
+            }
+            return Err("任务已暂停".into());
+        }
+        res = req.send() => res,
+    } {
+        Ok(r) => r,
+        Err(e) => return Err(format!("直链请求失败: {e}")),
+    };
     let mut status = resp.status();
 
     // 若服务端返回 416 Range Not Satisfiable，回退从 0 重新拉取完整文件
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
-        resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("直链重试请求失败: {e}"))?;
+        resp = match tokio::select! {
+            _ = cancel.cancelled() => {
+                if delete_on_cancel.load(Ordering::Relaxed) {
+                    if let Some((ref p, ref sc, _, _)) = existing_owned {
+                        let _ = tokio::fs::remove_file(sc).await;
+                        let _ = tokio::fs::remove_file(p).await;
+                    }
+                    return Err("已取消排队".into());
+                }
+                return Err("任务已暂停".into());
+            }
+            res = client.get(url).send() => res,
+        } {
+            Ok(r) => r,
+            Err(e) => return Err(format!("直链重试请求失败: {e}")),
+        };
         status = resp.status();
     }
 
@@ -1729,11 +2072,22 @@ where
         (true, tot, resp_etag, resp_last_mod)
     } else {
         if status != reqwest::StatusCode::OK {
-            resp = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| format!("直链全量重拉失败: {e}"))?;
+            resp = match tokio::select! {
+                _ = cancel.cancelled() => {
+                    if delete_on_cancel.load(Ordering::Relaxed) {
+                        if let Some((ref p, ref sc, _, _)) = existing_owned {
+                            let _ = tokio::fs::remove_file(sc).await;
+                            let _ = tokio::fs::remove_file(p).await;
+                        }
+                        return Err("已取消排队".into());
+                    }
+                    return Err("任务已暂停".into());
+                }
+                res = client.get(url).send() => res,
+            } {
+                Ok(r) => r,
+                Err(e) => return Err(format!("直链全量重拉失败: {e}")),
+            };
             status = resp.status();
             if status != reqwest::StatusCode::OK {
                 return Err(format!("直链全量重拉未返回 200 OK（收到 {status}）"));
@@ -2063,7 +2417,7 @@ where
             .spawn()
             .map_err(|e| format!("启动 FFmpeg HLS 混流器失败: {e}"))?;
         let child_pid = child.id();
-        let mut tree_guard = ChildTreeGuard::new(child_pid);
+        let mut tree_guard = ChildTreeGuard::from_suspended_pid(child_pid);
         let stdout = child
             .stdout
             .take()
@@ -2128,10 +2482,24 @@ where
             }
         }
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("等待 FFmpeg 混流完成失败: {e}"))?;
+        let status = tokio::select! {
+            _ = cancel.cancelled() => {
+                if let Some(pid) = child_pid {
+                    proc_guard::kill_process_tree(pid);
+                }
+                tree_guard.disarm();
+                stderr_task.abort();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = tokio::fs::remove_file(&staged_sidecar).await;
+                let _ = tokio::fs::remove_file(&staged_part).await;
+                if delete_on_cancel.load(Ordering::Relaxed) {
+                    return Err("已取消排队".into());
+                }
+                return Err("任务已暂停（HLS 实时混流不支持半截分片，继续时将重新完整拉流）".into());
+            }
+            res = child.wait() => res.map_err(|e| format!("等待 FFmpeg 混流完成失败: {e}"))?,
+        };
         tree_guard.disarm();
         let err_txt = stderr_task.await.unwrap_or_default();
         if status.success() {
@@ -2188,32 +2556,94 @@ pub async fn resolve_external_url(
         .ok_or_else(|| "无法识别的视频链接，请确认以 http:// 或 https:// 开头".to_string())?;
 
     if is_direct_http_media_url(&url) {
-        return resolve_direct_http_media(&url).await;
+        let started = Instant::now();
+        let res = resolve_direct_http_media(&url).await;
+        match &res {
+            Ok(items) => {
+                diag_log::append_diag_log(
+                    data_dir,
+                    DiagLogEntry {
+                        id: 0,
+                        timestamp_ms: 0,
+                        action: "resolve".into(),
+                        engine: "direct".into(),
+                        platform: "直链".into(),
+                        url: url.clone(),
+                        ok: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        proxy_used: "direct".into(),
+                        summary: format!("直链解析成功（{} 个媒体）", items.len()),
+                        detail: String::new(),
+                    },
+                );
+            }
+            Err(e) => {
+                diag_log::append_diag_log(
+                    data_dir,
+                    DiagLogEntry {
+                        id: 0,
+                        timestamp_ms: 0,
+                        action: "resolve".into(),
+                        engine: "direct".into(),
+                        platform: "直链".into(),
+                        url: url.clone(),
+                        ok: false,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        proxy_used: "direct".into(),
+                        summary: e.clone(),
+                        detail: String::new(),
+                    },
+                );
+            }
+        }
+        return res;
     }
 
     let platform = classify_platform(&url);
     if let Some(yt_dlp) = find_yt_dlp(data_dir, &settings.custom_yt_dlp_path) {
-        return resolve_with_yt_dlp(&yt_dlp, &url, &platform, settings, saved_proxy).await;
+        return resolve_with_yt_dlp(&yt_dlp, &url, &platform, data_dir, settings, saved_proxy)
+            .await;
     }
 
-    Err(if is_mobile_os() {
+    let err = if is_mobile_os() {
         format!(
             "移动端系统沙盒暂不允许直接运行 yt-dlp 解析 {}；请直连 .mp4/.mov 直链或使用桌面端",
             platform.name
         )
     } else {
         "未检测到 yt-dlp 解析核心。请确认本机已安装 yt-dlp，或在「设置 → 账号与站点」中手动指定 yt-dlp.exe 路径。".to_string()
-    })
+    };
+    diag_log::append_diag_log(
+        data_dir,
+        DiagLogEntry {
+            id: 0,
+            timestamp_ms: 0,
+            action: "resolve".into(),
+            engine: "yt-dlp".into(),
+            platform: platform.name.into(),
+            url,
+            ok: false,
+            elapsed_ms: 0,
+            proxy_used: proxy_label(effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy).as_deref()),
+            summary: err.clone(),
+            detail: "yt-dlp binary not found".into(),
+        },
+    );
+    Err(err)
 }
 
 async fn resolve_with_yt_dlp(
     yt_dlp: &Path,
     url: &str,
     platform: &PlatformMeta,
+    data_dir: &Path,
     settings: &AppSettings,
     saved_proxy: Option<&str>,
 ) -> Result<Vec<ResolvedExternalItem>, String> {
-
+    let started = Instant::now();
+    let (target_url, target_referer) = normalize_platform_target(url, platform.id);
+    let proxy_opt = effective_proxy_arg(platform, &settings.web_proxy_policy, saved_proxy);
+    let proxy_desc = proxy_label(proxy_opt.as_deref());
     let is_playlist = apply_cookies_args_sync_hint(&url.to_ascii_lowercase());
     let mut cmd = new_hidden_cmd(yt_dlp);
     cmd.env("PYTHONUTF8", "1")
@@ -2225,7 +2655,7 @@ async fn resolve_with_yt_dlp(
             "--socket-timeout",
             "15",
             "-f",
-            build_format_selector(&settings.web_video_quality),
+            build_platform_format_selector(platform.id, &settings.web_video_quality),
         ]);
 
     if is_playlist {
@@ -2234,19 +2664,17 @@ async fn resolve_with_yt_dlp(
         cmd.arg("--no-playlist");
     }
 
-    if let Some(node_exe) = find_node_exe() {
-        cmd.arg("--js-runtimes")
-            .arg(format!("node:{}", node_exe.display()));
-    }
-    if let Some(proxy_val) =
-        effective_proxy_arg(platform, &settings.web_proxy_policy, saved_proxy)
-    {
+    apply_ytdlp_node_runtime_args(&mut cmd, settings);
+    if let Some(ref proxy_val) = proxy_opt {
         cmd.arg("--proxy").arg(proxy_val);
     }
+    if let Some(referer) = target_referer {
+        cmd.args(["--referer", referer]);
+    }
     apply_cookies_args(&mut cmd, settings);
-    cmd.arg("--").arg(url);
+    cmd.arg("--").arg(&target_url);
 
-    let (_, stdout_bytes, stderr_bytes) = run_hidden_cmd_bounded(
+    let (_, stdout_bytes, stderr_bytes) = match run_hidden_cmd_bounded(
         cmd,
         Duration::from_secs(45),
         12 * 1024 * 1024,
@@ -2256,7 +2684,29 @@ async fn resolve_with_yt_dlp(
             platform.name
         ),
     )
-    .await?;
+    .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            diag_log::append_diag_log(
+                data_dir,
+                DiagLogEntry {
+                    id: 0,
+                    timestamp_ms: 0,
+                    action: "resolve".into(),
+                    engine: "yt-dlp".into(),
+                    platform: platform.name.into(),
+                    url: url.to_string(),
+                    ok: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    proxy_used: proxy_desc,
+                    summary: err.clone(),
+                    detail: format!("target={target_url}"),
+                },
+            );
+            return Err(err);
+        }
+    };
 
     let stdout_txt = String::from_utf8_lossy(&stdout_bytes);
     let stderr_txt = String::from_utf8_lossy(&stderr_bytes);
@@ -2277,13 +2727,236 @@ async fn resolve_with_yt_dlp(
     if resolved.is_empty() {
         if matches!(platform.id, "xiaohongshu" | "douyin") {
             if let Some(fallback_item) = resolve_domestic_html_fallback(url, platform).await {
+                diag_log::append_diag_log(
+                    data_dir,
+                    DiagLogEntry {
+                        id: 0,
+                        timestamp_ms: 0,
+                        action: "resolve".into(),
+                        engine: "html-fallback".into(),
+                        platform: platform.name.into(),
+                        url: url.to_string(),
+                        ok: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        proxy_used: proxy_desc,
+                        summary: format!("{} 网页直连兜底解析成功", platform.name),
+                        detail: format!("primary stderr:\n{stderr_txt}"),
+                    },
+                );
                 return Ok(vec![fallback_item]);
             }
         }
-        return Err(format_ytdlp_error(platform.name, &stderr_txt));
+        if platform.id == "x" {
+            if let Some(status_id) = extract_x_status_id(url) {
+                if let Ok(fx_items) = resolve_x_via_fxtwitter(
+                    status_id,
+                    url,
+                    platform,
+                    proxy_opt.as_deref(),
+                )
+                .await
+                {
+                    if !fx_items.is_empty() {
+                        diag_log::append_diag_log(
+                            data_dir,
+                            DiagLogEntry {
+                                id: 0,
+                                timestamp_ms: 0,
+                                action: "resolve".into(),
+                                engine: "fxtwitter".into(),
+                                platform: platform.name.into(),
+                                url: url.to_string(),
+                                ok: true,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                proxy_used: proxy_desc,
+                                summary: format!("fxtwitter 兜底解析成功（{} 个视频）", fx_items.len()),
+                                detail: format!("primary stderr:\n{stderr_txt}"),
+                            },
+                        );
+                        return Ok(fx_items);
+                    }
+                }
+            }
+        }
+        let err = format_ytdlp_error(platform.name, &stderr_txt);
+        diag_log::append_diag_log(
+            data_dir,
+            DiagLogEntry {
+                id: 0,
+                timestamp_ms: 0,
+                action: "resolve".into(),
+                engine: "yt-dlp".into(),
+                platform: platform.name.into(),
+                url: url.to_string(),
+                ok: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                proxy_used: proxy_desc,
+                summary: err.clone(),
+                detail: format!(
+                    "target={target_url} cookies={} quality={}\n{stderr_txt}",
+                    settings.web_cookies_browser, settings.web_video_quality
+                ),
+            },
+        );
+        return Err(err);
     }
 
+    let titles: Vec<&str> = resolved
+        .iter()
+        .take(3)
+        .map(|it| it.descriptor.title.as_str())
+        .collect();
+    diag_log::append_diag_log(
+        data_dir,
+        DiagLogEntry {
+            id: 0,
+            timestamp_ms: 0,
+            action: "resolve".into(),
+            engine: "yt-dlp".into(),
+            platform: platform.name.into(),
+            url: url.to_string(),
+            ok: true,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            proxy_used: proxy_desc,
+            summary: format!("解析成功（{} 个视频）", resolved.len()),
+            detail: format!("target={target_url} titles={}", titles.join(" | ")),
+        },
+    );
+
     Ok(resolved)
+}
+
+async fn resolve_x_via_fxtwitter(
+    status_id: &str,
+    original_url: &str,
+    platform: &PlatformMeta,
+    proxy_opt: Option<&str>,
+) -> Result<Vec<ResolvedExternalItem>, String> {
+    let curl_bin = if cfg!(target_os = "windows") {
+        find_in_path("curl.exe").unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\curl.exe"))
+    } else {
+        find_in_path("curl").unwrap_or_else(|| PathBuf::from("curl"))
+    };
+    let api_url = format!("https://api.fxtwitter.com/status/{status_id}");
+    let mut cmd = new_hidden_cmd(&curl_bin);
+    cmd.args(["-fsSL", "--max-time", "12", "-A", "TelePulse/2.0"]);
+    match proxy_opt.map(str::trim) {
+        Some("") => {
+            cmd.args(["--noproxy", "*"]);
+        }
+        Some(p) => {
+            let p_arg = p
+                .strip_prefix("socks5://")
+                .map(|r| format!("socks5h://{r}"))
+                .unwrap_or_else(|| p.to_string());
+            cmd.arg("-x").arg(p_arg);
+        }
+        None => {}
+    }
+    cmd.arg(&api_url);
+
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("启动 fxtwitter 请求失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("fxtwitter HTTP 状态失败: {:?}", out.status.code()));
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("fxtwitter JSON 失败: {e}"))?;
+    let tweet = root
+        .get("tweet")
+        .ok_or_else(|| "fxtwitter 返回缺少 tweet".to_string())?;
+    let videos = tweet
+        .pointer("/media/videos")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "该推文未包含视频".to_string())?;
+
+    let screen_name = tweet
+        .pointer("/author/screen_name")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("x_user");
+    let raw_text = tweet
+        .get("text")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("X Video");
+    let base_title = truncate_display_title(raw_text);
+    let source_label = format!("{} · @{screen_name}", platform.name);
+
+    let mut items = Vec::new();
+    let multi = videos.len() > 1;
+    for (idx, vid) in videos.iter().enumerate() {
+        let Some(mp4_url) = vid
+            .get("url")
+            .and_then(|x| x.as_str())
+            .filter(|s| s.starts_with("https://"))
+        else {
+            continue;
+        };
+        let media_id = format!("ext:x:{status_id}_{idx}");
+        let width = vid.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let height = vid.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let duration_secs = vid
+            .get("duration")
+            .and_then(|x| x.as_f64())
+            .map(|d| d.max(1.0).round() as u32)
+            .unwrap_or(0);
+        let thumbnail_url = vid
+            .get("thumbnail_url")
+            .and_then(|x| x.as_str())
+            .filter(|s| s.starts_with("http"))
+            .map(str::to_string);
+        let title = if multi {
+            format!("{base_title} (P{})", idx + 1)
+        } else {
+            base_title.clone()
+        };
+        let stem = format_title_stem_with_ellipsis(&title, MAX_TITLE_STEM_CHARS);
+        let msg_num = (stable_hash_u64(&media_id) & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        let desc = MediaDescriptor {
+            media_id: MediaId(media_id),
+            tdlib_file_id: 0,
+            chat_id: 0,
+            message_id: msg_num,
+            title,
+            source_label: source_label.clone(),
+            original_link: mp4_url.to_string(),
+            video: VideoStreamMeta {
+                file_name: format!("{stem}.mp4"),
+                mime_type: "video/mp4".into(),
+                file_size_bytes: 0,
+                duration_secs,
+                width,
+                height,
+                video_codec: "H.264".into(),
+                audio_codec: "AAC".into(),
+                supports_streaming: true,
+                dc_id: 0,
+            },
+            protection: ProtectionPolicy {
+                user_has_view_permission: true,
+                can_be_saved: true,
+                chat_has_protected_content: false,
+                is_self_destructing: false,
+            },
+            media_album_id: None,
+            loopback_stream_url: Some(mp4_url.to_string()),
+        };
+        items.push(ResolvedExternalItem {
+            descriptor: desc,
+            thumbnail_url,
+            referer: original_url.to_string(),
+            is_domestic: false,
+        });
+    }
+
+    if items.is_empty() {
+        return Err("fxtwitter 未返回有效的 MP4 视频流".into());
+    }
+    Ok(items)
 }
 
 /// 免 Cookie 场景下针对小红书/抖音短链与公开页的轻量级 HTML OG/直链提取兜底
@@ -2381,6 +3054,7 @@ pub async fn extract_playable_stream(
     settings: &AppSettings,
     saved_proxy: Option<&str>,
 ) -> Result<crate::local_media::RemoteProxyEntry, String> {
+    let started = Instant::now();
     let url = extract_primary_url(raw_input)
         .ok_or_else(|| "无法识别的视频链接，无法启动边下边播".to_string())?;
     if is_direct_http_media_url(&url) {
@@ -2403,6 +3077,10 @@ pub async fn extract_playable_stream(
         });
     }
     let platform = classify_platform(&url);
+    let (target_url, target_referer) = normalize_platform_target(&url, platform.id);
+    let proxy_used = effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy)
+        .filter(|s| !s.trim().is_empty());
+    let proxy_desc = proxy_label(proxy_used.as_deref());
     let yt_dlp = find_yt_dlp(data_dir, &settings.custom_yt_dlp_path).ok_or_else(|| {
         "未检测到 yt-dlp 解析核心，无法提取在线流地址".to_string()
     })?;
@@ -2420,19 +3098,17 @@ pub async fn extract_playable_stream(
             "b[protocol^=http][ext=mp4][acodec!=none][vcodec!=none]/b[protocol^=http][acodec!=none][vcodec!=none]/b[ext=mp4]/b",
         ]);
 
-    if let Some(node_exe) = find_node_exe() {
-        cmd.arg("--js-runtimes")
-            .arg(format!("node:{}", node_exe.display()));
-    }
-    let proxy_used = effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy)
-        .filter(|s| !s.trim().is_empty());
+    apply_ytdlp_node_runtime_args(&mut cmd, settings);
     if let Some(ref p) = proxy_used {
         cmd.arg("--proxy").arg(p);
     } else if platform.is_domestic {
         cmd.arg("--proxy").arg("");
     }
+    if let Some(referer) = target_referer {
+        cmd.args(["--referer", referer]);
+    }
     apply_cookies_args(&mut cmd, settings);
-    cmd.arg("--").arg(&url);
+    cmd.arg("--").arg(&target_url);
 
     let (status, stdout_bytes, stderr_bytes) = run_hidden_cmd_bounded(
         cmd,
@@ -2445,7 +3121,24 @@ pub async fn extract_playable_stream(
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
-        return Err(format_ytdlp_error(platform.name, &stderr));
+        let err = format_ytdlp_error(platform.name, &stderr);
+        diag_log::append_diag_log(
+            data_dir,
+            DiagLogEntry {
+                id: 0,
+                timestamp_ms: 0,
+                action: "stream_probe".into(),
+                engine: "yt-dlp".into(),
+                platform: platform.name.into(),
+                url: url.clone(),
+                ok: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                proxy_used: proxy_desc,
+                summary: err.clone(),
+                detail: stderr.to_string(),
+            },
+        );
+        return Err(err);
     }
 
     let stdout = String::from_utf8_lossy(&stdout_bytes);
@@ -2505,6 +3198,7 @@ pub async fn extract_playable_stream(
     let referer = chosen_headers
         .and_then(|h| h.get("Referer"))
         .and_then(|x| x.as_str())
+        .or(target_referer)
         .unwrap_or(&url)
         .to_string();
     let user_agent = chosen_headers
@@ -2598,6 +3292,18 @@ async fn probe_remote_content_length(
     total_from_len
 }
 
+fn truncate_display_title(raw_title: &str) -> String {
+    if raw_title.chars().count() > MAX_DISPLAY_TITLE_CHARS {
+        let cut: String = raw_title.chars().take(MAX_DISPLAY_TITLE_CHARS).collect();
+        format!(
+            "{}…",
+            cut.trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == '…')
+        )
+    } else {
+        raw_title.to_string()
+    }
+}
+
 fn json_to_resolved_item(
     v: &serde_json::Value,
     fallback_url: &str,
@@ -2625,15 +3331,7 @@ fn json_to_resolved_item(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("未命名视频");
-    let title = if raw_title.chars().count() > MAX_DISPLAY_TITLE_CHARS {
-        let cut: String = raw_title.chars().take(MAX_DISPLAY_TITLE_CHARS).collect();
-        format!(
-            "{}…",
-            cut.trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == '…')
-        )
-    } else {
-        raw_title.to_string()
-    };
+    let title = truncate_display_title(raw_title);
 
     let uploader = v
         .get("uploader")
@@ -3218,6 +3916,36 @@ async fn purge_single_part_sidecar(
     }
 }
 
+fn stage_dir_has_partials(stage_dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(stage_dir) else {
+        return false;
+    };
+    rd.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        name.ends_with(".part") || name.ends_with(".ytdl") || name.contains(".part-")
+    })
+}
+
+async fn purge_stage_partials_only(stage_dir: &Path) {
+    let Ok(mut rd) = tokio::fs::read_dir(stage_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".part") || name.ends_with(".ytdl") || name.contains(".part-") {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
+fn is_stale_partial_http_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("http error 403")
+        || lower.contains("403: forbidden")
+        || lower.contains("http error 416")
+        || lower.contains("range not satisfiable")
+}
+
 fn format_ytdlp_error(platform_name: &str, stderr: &str) -> String {
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("could not copy chrome cookie database")
@@ -3247,7 +3975,28 @@ fn format_ytdlp_error(platform_name: &str, stderr: &str) -> String {
         );
     }
     if lower.contains("unsupported url") {
+        if platform_name == "快手" {
+            return "yt-dlp 官方核心暂未内置快手提取器（快手网页端启用了滑块验证保护），当前暂不支持直接解析快手链接。".into();
+        }
         return format!("暂未从该 {platform_name} 链接中识别到视频资源，请确认粘贴的是具体视频页链接。");
+    }
+    if platform_name == "小红书"
+        && (lower.contains("no video formats found") || lower.contains("unable to extract"))
+    {
+        return "该小红书链接未检测到视频流（可能是纯图文笔记，或分享链接缺少有效的 xsec_token 参数；请从客户端重新复制「视频笔记」分享链接，必要时配置 Cookies）。".into();
+    }
+    if platform_name == "X" && lower.contains("no video could be found") {
+        return "该 X (Twitter) 推文中未包含视频资源（纯文字或纯图片推文）。".into();
+    }
+    if lower.contains("drm protected") || lower.contains("known to use drm") {
+        return format!(
+            "{platform_name} 该视频已启用 DRM 数字版权加密保护（仅提供加密流），无法直接解密下载。"
+        );
+    }
+    if lower.contains("http error 403") || lower.contains("403: forbidden") {
+        return format!(
+            "{platform_name} 媒体流访问被拒绝 (HTTP 403)。请升级 yt-dlp（含 yt-dlp-ejs 组件）或配置浏览器 Cookies / cookies.txt 后重试。"
+        );
     }
     let last_line = stderr
         .lines()
@@ -3873,5 +4622,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn youtube_format_selector_and_403_error_message() {
+        assert_eq!(
+            build_platform_format_selector("youtube", "2160"),
+            "bv*[height<=1080]+ba/b[height<=1080]/b"
+        );
+        assert_eq!(
+            build_platform_format_selector("youtube", "720"),
+            "bv*[height<=720]+ba/b[height<=720]/b"
+        );
+        assert_eq!(
+            build_platform_format_selector("bilibili", "1080"),
+            "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"
+        );
+        assert!(is_stale_partial_http_error(
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        let msg = format_ytdlp_error(
+            "YouTube",
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+        );
+        assert!(msg.contains("HTTP 403"));
+        assert!(msg.contains("yt-dlp-ejs"));
+
+        assert_eq!(
+            normalize_platform_target("https://vimeo.com/76979871#at=0", "vimeo"),
+            (
+                "https://player.vimeo.com/video/76979871".to_string(),
+                Some("https://vimeo.com/")
+            )
+        );
+        assert_eq!(
+            normalize_platform_target("https://vimeo.com/76979871/abcd1234", "vimeo"),
+            (
+                "https://player.vimeo.com/video/76979871?h=abcd1234".to_string(),
+                Some("https://vimeo.com/")
+            )
+        );
+        assert_eq!(
+            extract_x_status_id("https://x.com/RobertKennedyJr/status/1724884212803834154?s=20"),
+            Some("1724884212803834154")
+        );
+        assert_eq!(
+            classify_platform("https://video.twimg.com/amplify_video/1724/vid/avc1/1280x720/x.mp4").id,
+            "x"
+        );
+        assert!(format_ytdlp_error("快手", "ERROR: Unsupported URL").contains("滑块验证"));
+        assert!(format_ytdlp_error("小红书", "ERROR: No video formats found!").contains("xsec_token"));
+        assert!(format_ytdlp_error("X", "ERROR: No video could be found in this tweet").contains("未包含视频资源"));
+        assert!(build_platform_format_selector("vimeo", "1080").starts_with("b[protocol=https][height<=1080]"));
+        assert!(format_ytdlp_error("Vimeo", "ERROR: This format is DRM protected").contains("DRM"));
     }
 }

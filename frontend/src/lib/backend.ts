@@ -117,6 +117,7 @@ export interface PersistedTask {
   interrupted: boolean
   error: string | null
   local_path: string | null
+  requested_quality?: string | null
 }
 
 export interface PersistedUiState {
@@ -504,6 +505,8 @@ export const backend = {
   launchPlayer: (playerId: PlayerId, target: string) =>
     invoke<void>('launch_player_cmd', { playerId, target }),
   revealInExplorer: (path: string) => invoke<void>('reveal_in_explorer_cmd', { path }),
+  trashLocalFile: (path: string, outputPath?: string | null) =>
+    invoke<void>('trash_local_file_cmd', { path, outputPath: outputPath ?? null }),
   openLocalFile: (path: string) => invoke<void>('open_local_file_cmd', { path }),
   openExternalUrl: (url: string) => invoke<void>('open_external_url_cmd', { url }),
 

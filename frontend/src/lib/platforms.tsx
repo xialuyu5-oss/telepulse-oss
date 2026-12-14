@@ -41,7 +41,7 @@ export const PLATFORMS: PlatformDef[] = [
     region: 'domestic',
     brand: '#FE2C55',
     example: 'v.douyin.com/…',
-    blurb: '分享口令自动提取链接，下载无水印高清源文件',
+    blurb: '分享口令自动提取链接，下载无水印高清源文件（需配置浏览器 Cookies）',
   },
   {
     id: 'xiaohongshu',
@@ -50,16 +50,16 @@ export const PLATFORMS: PlatformDef[] = [
     region: 'domestic',
     brand: '#FF2442',
     example: 'xiaohongshu.com/explore/…',
-    blurb: '支持 xhslink.com 短链与笔记视频原画提取',
+    blurb: '支持携带 xsec_token 的视频笔记与 xhslink 短链，下载原画视频',
   },
   {
     id: 'kuaishou',
     name: '快手',
-    status: 'live',
+    status: 'soon',
     region: 'domestic',
     brand: '#FF4906',
     example: 'v.kuaishou.com/…',
-    blurb: '快手短视频、分享口令与创作者主页作品',
+    blurb: '快手网页端启用滑块验证且 yt-dlp 暂无内置提取器，后续版本适配',
   },
   {
     id: 'weibo',
@@ -177,7 +177,7 @@ export const PLATFORMS: PlatformDef[] = [
     region: 'overseas',
     brand: '#FF4500',
     example: 'reddit.com/r/…/comments/…',
-    blurb: '自动合并 v.redd.it 分离音视频轨道',
+    blurb: '自动合并 v.redd.it 分离音视频轨道（部分节点需配合 Cookies）',
   },
   {
     id: 'twitch',
@@ -195,7 +195,7 @@ export const PLATFORMS: PlatformDef[] = [
     region: 'overseas',
     brand: '#1AB7EA',
     example: 'vimeo.com/…',
-    blurb: '影视创作高清母带流与加密片源',
+    blurb: '自动切换播放器直链提取公开视频，免登录直接下载高清片源',
   },
   {
     id: 'facebook',
@@ -204,7 +204,7 @@ export const PLATFORMS: PlatformDef[] = [
     region: 'overseas',
     brand: '#1877F2',
     example: 'fb.watch/…',
-    blurb: '公开动态、Reels 与 Watch 高清视频',
+    blurb: '公开动态、Reels 与 Watch 视频（登录墙内容需配置 Cookies）',
   },
   {
     id: 'pinterest',
@@ -356,7 +356,11 @@ const KNOWN_BARE_PREFIXES = [
   'kuaishou.com/',
   'v.kuaishou.com/',
   'weibo.com/',
+  'm.weibo.cn/',
   'ixigua.com/',
+  'www.ixigua.com/',
+  'toutiao.com/',
+  'www.toutiao.com/',
   'acfun.cn/',
   'www.acfun.cn/',
   'zhihu.com/',
@@ -371,6 +375,8 @@ const KNOWN_BARE_PREFIXES = [
   '163cn.tv/',
   'x.com/',
   'twitter.com/',
+  'fxtwitter.com/',
+  'vxtwitter.com/',
   'tiktok.com/',
   'www.tiktok.com/',
   'vt.tiktok.com/',
@@ -378,10 +384,16 @@ const KNOWN_BARE_PREFIXES = [
   'www.instagram.com/',
   'reddit.com/',
   'www.reddit.com/',
+  'old.reddit.com/',
+  'redd.it/',
+  'v.redd.it/',
   'twitch.tv/',
   'clips.twitch.tv/',
   'vimeo.com/',
+  'player.vimeo.com/',
   'facebook.com/',
+  'www.facebook.com/',
+  'm.facebook.com/',
   'fb.watch/',
   'pinterest.com/',
   'pin.it/',
@@ -402,36 +414,47 @@ export function detectLink(raw: string): DetectedLink {
     return { url, platform: 'telegram', kind: 'saved', supported: true, label: '我的收藏夹 (Saved Messages)' }
   }
   if (url.toLowerCase().startsWith('tg://')) {
-    const rest = url.slice(5)
+    const rest = url.slice(5).split('#')[0]
     const [act, q = ''] = rest.split('?')
     const sp = new URLSearchParams(q)
+    const rawComment = sp.get('comment')
+    const validComment = rawComment && /^\d+$/.test(rawComment) && Number(rawComment) > 0 ? Number(rawComment) : undefined
+    const commentSuffix = validComment ? ` · 评论 ${validComment}` : ''
     if (act === 'resolve' && sp.get('domain') && sp.get('post')) {
       return {
         url,
         platform: 'telegram',
         kind: 'public',
         supported: true,
-        label: `公开频道 @${sp.get('domain')} · 消息 ${sp.get('post')}`,
+        label: `公开频道 @${sp.get('domain')} · 消息 ${sp.get('post')}${commentSuffix}`,
         handle: `@${sp.get('domain')}`,
-        msgId: Number(sp.get('post')),
+        msgId: validComment ?? Number(sp.get('post')),
       }
     }
     if (act === 'privatepost' && sp.get('channel') && sp.get('post')) {
+      const thread = sp.get('thread')
+      const threadSuffix = thread && /^\d+$/.test(thread) && Number(thread) > 0 ? ` · 话题 ${thread}` : ''
       return {
         url,
         platform: 'telegram',
         kind: 'private',
         supported: true,
-        label: `私密群组 c/${sp.get('channel')} · 消息 ${sp.get('post')}`,
+        label: `私密群组 c/${sp.get('channel')}${threadSuffix} · 消息 ${sp.get('post')}${commentSuffix}`,
         handle: `c/${sp.get('channel')}`,
-        msgId: Number(sp.get('post')),
+        msgId: validComment ?? Number(sp.get('post')),
       }
     }
   }
 
   const tg = url.match(TG_HTTP)
   if (tg) {
-    const path = tg[1].replace(/[?#].*$/, '')
+    const noHash = tg[1].split('#')[0]
+    const qIdx = noHash.indexOf('?')
+    const qsp = new URLSearchParams(qIdx >= 0 ? noHash.slice(qIdx + 1) : '')
+    const rawComment = qsp.get('comment')
+    const validComment = rawComment && /^\d+$/.test(rawComment) && Number(rawComment) > 0 ? Number(rawComment) : undefined
+    const commentSuffix = validComment ? ` · 评论 ${validComment}` : ''
+    const path = noHash.slice(0, qIdx >= 0 ? qIdx : noHash.length)
     let r: RegExpMatchArray | null
     if ((r = path.match(/^c\/(\d+)\/(\d+)\/(\d+)\/?$/))) {
       return {
@@ -439,9 +462,9 @@ export function detectLink(raw: string): DetectedLink {
         platform: 'telegram',
         kind: 'private',
         supported: true,
-        label: `私密话题群 c/${r[1]} · 话题 ${r[2]} · 消息 ${r[3]}`,
+        label: `私密话题群 c/${r[1]} · 话题 ${r[2]} · 消息 ${r[3]}${commentSuffix}`,
         handle: `c/${r[1]}`,
-        msgId: Number(r[3]),
+        msgId: validComment ?? Number(r[3]),
       }
     }
     if ((r = path.match(/^c\/(\d+)\/(\d+)\/?$/))) {
@@ -450,9 +473,9 @@ export function detectLink(raw: string): DetectedLink {
         platform: 'telegram',
         kind: 'private',
         supported: true,
-        label: `私密群组 c/${r[1]} · 消息 ${r[2]}`,
+        label: `私密群组 c/${r[1]} · 消息 ${r[2]}${commentSuffix}`,
         handle: `c/${r[1]}`,
-        msgId: Number(r[2]),
+        msgId: validComment ?? Number(r[2]),
       }
     }
     if ((r = path.match(/^(?:\+|joinchat\/)([\w-]+)/))) {
@@ -464,9 +487,9 @@ export function detectLink(raw: string): DetectedLink {
         platform: 'telegram',
         kind: 'public',
         supported: true,
-        label: `公开频道 @${r[1]} · 消息 ${r[2]}`,
+        label: `公开频道 @${r[1]} · 消息 ${r[2]}${commentSuffix}`,
         handle: `@${r[1]}`,
-        msgId: Number(r[2]),
+        msgId: validComment ?? Number(r[2]),
       }
     }
     if ((r = path.match(/^([a-zA-Z][\w]{3,31})\/(\d+)\/?$/))) {
@@ -475,9 +498,9 @@ export function detectLink(raw: string): DetectedLink {
         platform: 'telegram',
         kind: 'public',
         supported: true,
-        label: `公开频道 @${r[1]} · 消息 ${r[2]}`,
+        label: `公开频道 @${r[1]} · 消息 ${r[2]}${commentSuffix}`,
         handle: `@${r[1]}`,
-        msgId: Number(r[2]),
+        msgId: validComment ?? Number(r[2]),
       }
     }
     if ((r = path.match(/^([a-zA-Z][\w]{3,31})\/?$/))) {
@@ -505,7 +528,7 @@ export function detectLink(raw: string): DetectedLink {
     ['xiaoyuzhou', /xiaoyuzhoufm\.com\//i],
     ['netease', /(?:music\.163\.com|163cn\.tv)\//i],
     ['youtube', /(?:youtube\.com|youtu\.be)\//i],
-    ['x', /(?:^|\/\/|\.)(?:x|twitter|fxtwitter|vxtwitter)\.com\//i],
+    ['x', /(?:^|\/\/|\.)(?:x|twitter|fxtwitter|vxtwitter|twimg)\.com\//i],
     ['tiktok', /tiktok\.com\//i],
     ['instagram', /instagram\.com\//i],
     ['reddit', /(?:reddit\.com|redd\.it|v\.redd\.it)\//i],

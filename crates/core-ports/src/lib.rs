@@ -50,6 +50,8 @@ pub enum TelegramLink {
         tdlib_chat_id: i64,
         topic_id: Option<i64>,
         message_id: i64,
+        #[serde(default)]
+        comment_id: Option<i64>,
     },
     /// 本人「收藏夹 (Saved Messages)」云同步源（专为 TV 端免输链接与跨端接力设计）
     SavedMessages { limit: usize },
@@ -89,19 +91,23 @@ impl TelegramLink {
             .strip_prefix("https://")
             .or_else(|| trimmed.strip_prefix("http://"))
             .unwrap_or(trimmed);
+        let without_www = without_scheme
+            .strip_prefix("www.")
+            .unwrap_or(without_scheme);
 
-        let path_and_query = without_scheme
+        let path_and_query = without_www
             .strip_prefix("t.me/")
-            .or_else(|| without_scheme.strip_prefix("telegram.me/"))
-            .or_else(|| without_scheme.strip_prefix("telegram.dog/"))
+            .or_else(|| without_www.strip_prefix("telegram.me/"))
+            .or_else(|| without_www.strip_prefix("telegram.dog/"))
             .ok_or(LinkParseError::UnsupportedDomain)?;
 
-        let (path_part, query_part) = match path_and_query.split_once('?') {
+        let without_frag = path_and_query.split('#').next().unwrap_or(path_and_query);
+        let (path_part, query_part) = match without_frag.split_once('?') {
             Some((p, q)) => (p, Some(q)),
-            None => (path_and_query, None),
+            None => (without_frag, None),
         };
 
-        let comment_id = query_part.and_then(|q| Self::extract_query_i64(q, "comment"));
+        let comment_id = Self::extract_query_comment_i64(query_part)?;
 
         let segments: Vec<&str> = path_part
             .split('/')
@@ -112,7 +118,7 @@ impl TelegramLink {
             // https://t.me/s/<username>/<msg_id>
             ["s", username, msg_str] => {
                 Self::validate_username(username)?;
-                let message_id = Self::parse_positive_i64(msg_str)?;
+                let message_id = Self::parse_positive_msg_i64(msg_str)?;
                 Ok(Self::PublicPost {
                     username: (*username).to_string(),
                     message_id,
@@ -122,32 +128,34 @@ impl TelegramLink {
             // https://t.me/c/<internal_id>/<msg_id>
             ["c", chat_str, msg_str] => {
                 let internal_chat_id = Self::parse_positive_i64(chat_str)?;
-                let message_id = Self::parse_positive_i64(msg_str)?;
+                let message_id = Self::parse_positive_msg_i64(msg_str)?;
                 let tdlib_chat_id = Self::to_tdlib_supergroup_id(internal_chat_id)?;
                 Ok(Self::PrivatePost {
                     internal_chat_id,
                     tdlib_chat_id,
                     topic_id: None,
                     message_id,
+                    comment_id,
                 })
             }
             // https://t.me/c/<internal_id>/<topic_id>/<msg_id> (话题超级群)
             ["c", chat_str, topic_str, msg_str] => {
                 let internal_chat_id = Self::parse_positive_i64(chat_str)?;
-                let topic_id = Self::parse_positive_i64(topic_str)?;
-                let message_id = Self::parse_positive_i64(msg_str)?;
+                let topic_id = Self::parse_positive_msg_i64(topic_str)?;
+                let message_id = Self::parse_positive_msg_i64(msg_str)?;
                 let tdlib_chat_id = Self::to_tdlib_supergroup_id(internal_chat_id)?;
                 Ok(Self::PrivatePost {
                     internal_chat_id,
                     tdlib_chat_id,
                     topic_id: Some(topic_id),
                     message_id,
+                    comment_id,
                 })
             }
             // https://t.me/<username>/<msg_id>
             [username, msg_str] if *username != "c" && *username != "s" => {
                 Self::validate_username(username)?;
-                let message_id = Self::parse_positive_i64(msg_str)?;
+                let message_id = Self::parse_positive_msg_i64(msg_str)?;
                 Ok(Self::PublicPost {
                     username: (*username).to_string(),
                     message_id,
@@ -163,19 +171,34 @@ impl TelegramLink {
         matches!(self, Self::PrivatePost { .. } | Self::SavedMessages { .. })
     }
 
+    /// 判断原始链接查询串是否显式携带 `?single`（单媒体定位标记）
+    pub fn is_single_query(raw: &str) -> bool {
+        let without_frag = raw.trim().split('#').next().unwrap_or("");
+        let Some((_, query)) = without_frag.split_once('?') else {
+            return false;
+        };
+        query.split('&').any(|pair| {
+            let p = pair.trim();
+            p.eq_ignore_ascii_case("single")
+                || p.eq_ignore_ascii_case("single=1")
+                || p.eq_ignore_ascii_case("single=true")
+        })
+    }
+
     fn parse_tg_scheme(rest: &str) -> Result<Self, LinkParseError> {
-        let (action, query) = rest
+        let (action, raw_query) = rest
             .split_once('?')
             .ok_or_else(|| LinkParseError::MalformedPath(format!("tg://{rest}")))?;
+        let query = raw_query.split('#').next().unwrap_or(raw_query);
 
         match action {
             "resolve" => {
                 let domain = Self::extract_query_str(query, "domain")
                     .ok_or_else(|| LinkParseError::MalformedPath(rest.to_string()))?;
                 Self::validate_username(domain)?;
-                let post = Self::extract_query_i64(query, "post")
+                let post = Self::extract_query_msg_i64(query, "post")?
                     .ok_or_else(|| LinkParseError::MalformedPath(rest.to_string()))?;
-                let comment_id = Self::extract_query_i64(query, "comment");
+                let comment_id = Self::extract_query_comment_i64(Some(query))?;
                 Ok(Self::PublicPost {
                     username: domain.to_string(),
                     message_id: post,
@@ -185,15 +208,17 @@ impl TelegramLink {
             "privatepost" => {
                 let internal_chat_id = Self::extract_query_i64(query, "channel")
                     .ok_or_else(|| LinkParseError::MalformedPath(rest.to_string()))?;
-                let post = Self::extract_query_i64(query, "post")
+                let post = Self::extract_query_msg_i64(query, "post")?
                     .ok_or_else(|| LinkParseError::MalformedPath(rest.to_string()))?;
-                let topic_id = Self::extract_query_i64(query, "thread");
+                let topic_id = Self::extract_query_msg_i64(query, "thread")?;
+                let comment_id = Self::extract_query_comment_i64(Some(query))?;
                 let tdlib_chat_id = Self::to_tdlib_supergroup_id(internal_chat_id)?;
                 Ok(Self::PrivatePost {
                     internal_chat_id,
                     tdlib_chat_id,
                     topic_id,
                     message_id: post,
+                    comment_id,
                 })
             }
             _ => Err(LinkParseError::UnsupportedDomain),
@@ -223,6 +248,14 @@ impl TelegramLink {
         Ok(val)
     }
 
+    fn parse_positive_msg_i64(s: &str) -> Result<i64, LinkParseError> {
+        let val = Self::parse_positive_i64(s)?;
+        if i32::try_from(val).is_err() {
+            return Err(LinkParseError::InvalidNumericId(s.to_string()));
+        }
+        Ok(val)
+    }
+
     fn to_tdlib_supergroup_id(internal_id: i64) -> Result<i64, LinkParseError> {
         format!("-100{internal_id}")
             .parse::<i64>()
@@ -244,6 +277,26 @@ impl TelegramLink {
         Self::extract_query_str(query, key)
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|&n| n > 0)
+    }
+
+    fn extract_query_msg_i64(query: &str, key: &str) -> Result<Option<i64>, LinkParseError> {
+        let Some(raw) = Self::extract_query_str(query, key) else {
+            return Ok(None);
+        };
+        let val = raw
+            .parse::<i64>()
+            .map_err(|_| LinkParseError::InvalidNumericId(raw.to_string()))?;
+        if val <= 0 || i32::try_from(val).is_err() {
+            return Err(LinkParseError::InvalidNumericId(raw.to_string()));
+        }
+        Ok(Some(val))
+    }
+
+    fn extract_query_comment_i64(query: Option<&str>) -> Result<Option<i64>, LinkParseError> {
+        let Some(q) = query else {
+            return Ok(None);
+        };
+        Self::extract_query_msg_i64(q, "comment")
     }
 }
 
@@ -586,6 +639,7 @@ mod tests {
                 tdlib_chat_id: -100198273645,
                 topic_id: None,
                 message_id: 889,
+                comment_id: None,
             }
         );
         assert!(priv_link.requires_authenticated_session());
@@ -598,6 +652,7 @@ mod tests {
                 tdlib_chat_id: -100198273645,
                 topic_id: Some(12),
                 message_id: 889,
+                comment_id: None,
             }
         );
     }
@@ -613,6 +668,7 @@ mod tests {
                 tdlib_chat_id: -100198273645,
                 topic_id: Some(7),
                 message_id: 889,
+                comment_id: None,
             }
         );
 
@@ -621,11 +677,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_comment_and_single_links() {
+        let raw_pub = "https://t.me/demo_channel/919?single&comment=167\u{00A0}";
+        let pub_comment = TelegramLink::parse(raw_pub).unwrap();
+        assert_eq!(
+            pub_comment,
+            TelegramLink::PublicPost {
+                username: "demo_channel".into(),
+                message_id: 919,
+                comment_id: Some(167),
+            }
+        );
+        assert!(TelegramLink::is_single_query(raw_pub));
+
+        let raw_www = "https://www.t.me/demo_channel/919?comment=167#top";
+        let www_comment = TelegramLink::parse(raw_www).unwrap();
+        assert_eq!(www_comment, pub_comment);
+        assert!(!TelegramLink::is_single_query(raw_www));
+
+        let raw_priv = "https://t.me/c/198273645/919?single&comment=167";
+        let priv_comment = TelegramLink::parse(raw_priv).unwrap();
+        assert_eq!(
+            priv_comment,
+            TelegramLink::PrivatePost {
+                internal_chat_id: 198273645,
+                tdlib_chat_id: -100198273645,
+                topic_id: None,
+                message_id: 919,
+                comment_id: Some(167),
+            }
+        );
+        assert!(TelegramLink::is_single_query(raw_priv));
+
+        let deep_priv =
+            TelegramLink::parse("tg://privatepost?channel=198273645&post=889&thread=7&comment=167")
+                .unwrap();
+        assert_eq!(
+            deep_priv,
+            TelegramLink::PrivatePost {
+                internal_chat_id: 198273645,
+                tdlib_chat_id: -100198273645,
+                topic_id: Some(7),
+                message_id: 889,
+                comment_id: Some(167),
+            }
+        );
+    }
+
+    #[test]
     fn rejects_non_telegram_urls() {
         assert_eq!(
             TelegramLink::parse("https://www.netflix.com/watch/12345"),
             Err(LinkParseError::UnsupportedDomain)
         );
+        assert!(matches!(
+            TelegramLink::parse("https://t.me/telegram/3000000000"),
+            Err(LinkParseError::InvalidNumericId(_))
+        ));
+        assert!(matches!(
+            TelegramLink::parse("https://t.me/telegram/123?comment=3000000000"),
+            Err(LinkParseError::InvalidNumericId(_))
+        ));
     }
 
     #[test]
