@@ -79,6 +79,10 @@ Compared with the commercial edition, this build removes paid membership, redeem
 
 ## Recent updates
 
+- **Floating group sniffer & aspect-ratio PiP preview.** Redesigned the group video sniffer (`ChatBrowserModal`) and inline player (`StreamPlayer`) into non-blocking, freely draggable, resizable floating panels with focus layering, collapse/close controls, true video aspect-ratio viewport fitting, and an always-visible seek bar.
+- **Telegram `?comment=` links, MTProto auto-recovery & resolver diagnostics.** Added `?comment=` / `?single` thread resolution, automatic `SenderPoolRunner` recovery, offline local slab playback, strict resume manifest/chunk validation, and bounded async redacted diagnostic logs (`diag_log`).
+- **Batch Download All & complete media deletion UX.** Added one-click batch downloading for resolved video sets, right-click context menus, visible delete actions across cards/inspector/batch bar, and `Delete` shortcut cleanup that cancels linked background tasks.
+- **Performance, security & build hardening.** Added Vite vendor code-splitting, lazy-loaded views/modals, virtualized media grid (`VirtualMediaGrid`), suspended Win32 Job Object attachment (`proc_guard`), CSPRNG daily quota keys, and persisted URL alias tracking.
 - **Media library refresh & local deletion sync.** Added a manual Refresh action plus startup and throttled window-focus file checks (`check_local_files_meta_cmd`), removing deleted local imports and resetting deleted remote downloads back to unsaved state while restoring persisted `local:*` paths on startup.
 - **Batch local import & multi-dimensional sorting.** Added multi-file local video selection (`pick_local_videos_cmd`), a `Local` filter tab, direct local playback/reveal actions on media cards, and sorting by Date Modified, File Size, Resolution, Duration, and Recent with ascending/descending toggle.
 - **Native Windows Explorer file reveal.** Switched file selection to `ILCreateFromPathW` + `SHOpenFolderAndSelectItems` (with normalized `/select,"..."` fallback) so paths containing spaces, commas, Unicode characters, or `\\?\` prefixes highlight accurately.
