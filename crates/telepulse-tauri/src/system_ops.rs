@@ -299,15 +299,31 @@ pub fn launch_player(
             .and_then(|p| p.path)
     });
 
+    let effective_target = {
+        let t = target.trim();
+        if t.starts_with("http://") || t.starts_with("https://") {
+            t.to_string()
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                strip_win32_verbatim_prefix(t)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                t.to_string()
+            }
+        }
+    };
+
     if let Some(exe) = resolved {
         std::process::Command::new(exe)
-            .arg(target)
+            .arg(&effective_target)
             .spawn()
             .map_err(|e| format!("启动播放器失败: {e}"))?;
         return Ok(());
     }
 
-    open_with_os_default(target)
+    open_with_os_default(&effective_target)
 }
 
 #[cfg(target_os = "windows")]
@@ -321,12 +337,12 @@ fn encode_utf16_z(s: &str) -> Result<Vec<u16>, String> {
 pub fn open_with_os_default(target: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let trimmed = target.trim();
+        let trimmed = strip_win32_verbatim_prefix(target);
         if trimmed.is_empty() {
             return Err("打开目标为空".into());
         }
         let op_w: Vec<u16> = "open\0".encode_utf16().collect();
-        let target_w = encode_utf16_z(trimmed)?;
+        let target_w = encode_utf16_z(&trimmed)?;
         #[link(name = "shell32")]
         extern "system" {
             fn ShellExecuteW(
@@ -812,6 +828,413 @@ pub fn get_disk_free_bytes(_path_str: &str) -> u64 {
     0
 }
 
+pub const LOCAL_IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic", "heif"];
+
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| LOCAL_IMAGE_EXTS.contains(&ext.as_str()))
+}
+
+pub fn probe_image_dimensions_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8X" {
+            let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        } else if &bytes[12..16] == b"VP8L" && bytes[20] == 0x2F {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Some((w, h));
+        } else if &bytes[12..16] == b"VP8 "
+            && bytes[23] == 0x9D
+            && bytes[24] == 0x01
+            && bytes[25] == 0x2A
+        {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos + 3 < bytes.len() {
+            while pos < bytes.len() && bytes[pos] != 0xFF {
+                pos += 1;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let marker = bytes[pos];
+            pos += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            if pos + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) && pos + 7 <= bytes.len()
+            {
+                let h = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            pos += seg_len;
+        }
+    }
+    None
+}
+
+pub fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 65536];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    probe_image_dimensions_bytes(&buf)
+}
+
+#[allow(dead_code)]
+pub fn parse_boss_hotkey(spec: &str) -> Option<(u32, u32)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_NOREPEAT: u32 = 0x4000;
+
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut mods = MOD_NOREPEAT;
+    for &p in &parts[..parts.len() - 1] {
+        match p.to_ascii_lowercase().as_str() {
+            "alt" => mods |= MOD_ALT,
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "shift" => mods |= MOD_SHIFT,
+            _ => return None,
+        }
+    }
+    if (mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT)) == 0 {
+        return None;
+    }
+    let key_part = parts[parts.len() - 1];
+    let upper = key_part.to_ascii_uppercase();
+    let vk: u32 = if upper.len() == 1 {
+        let ch = upper.as_bytes()[0];
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            ch as u32
+        } else if ch == b'`' {
+            0xC0
+        } else {
+            return None;
+        }
+    } else if let Some(num) = upper.strip_prefix('F').and_then(|s| s.parse::<u32>().ok()) {
+        if (1..=12).contains(&num) {
+            0x70 + (num - 1)
+        } else {
+            return None;
+        }
+    } else {
+        match upper.as_str() {
+            "BACKQUOTE" | "OEM_3" | "TILDE" => 0xC0,
+            "SPACE" => 0x20,
+            "ESC" | "ESCAPE" => 0x1B,
+            _ => return None,
+        }
+    };
+    Some((mods, vk))
+}
+
+#[cfg(target_os = "windows")]
+pub struct BossHotkeyController {
+    thread_id: u32,
+    desired: std::sync::Arc<std::sync::Mutex<Option<(u32, u32)>>>,
+}
+
+#[cfg(target_os = "windows")]
+impl BossHotkeyController {
+    pub fn spawn<F>(initial_spec: &str, mut on_trigger: F) -> Self
+    where
+        F: FnMut() + Send + 'static,
+    {
+        use std::ffi::c_void;
+        use std::sync::{Arc, Mutex};
+
+        const WM_HOTKEY: u32 = 0x0312;
+        const WM_QUIT: u32 = 0x0012;
+        const WM_APP_REBIND: u32 = 0x8001;
+        const HOTKEY_ID: i32 = 1;
+
+        #[repr(C)]
+        struct Win32Point {
+            x: i32,
+            y: i32,
+        }
+        #[repr(C)]
+        struct Win32Msg {
+            hwnd: *mut c_void,
+            message: u32,
+            w_param: usize,
+            l_param: isize,
+            time: u32,
+            pt: Win32Point,
+        }
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn RegisterHotKey(hwnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+            fn UnregisterHotKey(hwnd: *mut c_void, id: i32) -> i32;
+            fn PeekMessageW(
+                lp_msg: *mut Win32Msg,
+                hwnd: *mut c_void,
+                w_msg_filter_min: u32,
+                w_msg_filter_max: u32,
+                w_remove_msg: u32,
+            ) -> i32;
+            fn GetMessageW(
+                lp_msg: *mut Win32Msg,
+                hwnd: *mut c_void,
+                w_msg_filter_min: u32,
+                w_msg_filter_max: u32,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+
+        let desired = Arc::new(Mutex::new(parse_boss_hotkey(initial_spec)));
+        let desired_thread = Arc::clone(&desired);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
+
+        std::thread::Builder::new()
+            .name("tp-boss-hotkey".into())
+            .spawn(move || unsafe {
+                let mut msg: Win32Msg = std::mem::zeroed();
+                let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 0);
+                let tid = GetCurrentThreadId();
+                let _ = tx.send(tid);
+
+                let mut registered = false;
+                let apply_bind = |reg: &mut bool| {
+                    if *reg {
+                        let _ = UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                        *reg = false;
+                    }
+                    if let Some((mods, vk)) = desired_thread.lock().ok().and_then(|g| *g) {
+                        if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, mods, vk) != 0 {
+                            *reg = true;
+                        }
+                    }
+                };
+
+                apply_bind(&mut registered);
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_HOTKEY && msg.w_param == HOTKEY_ID as usize {
+                        on_trigger();
+                    } else if msg.message == WM_APP_REBIND {
+                        apply_bind(&mut registered);
+                    } else if msg.message == WM_QUIT {
+                        break;
+                    }
+                }
+                if registered {
+                    let _ = UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                }
+            })
+            .ok();
+
+        let thread_id = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
+        Self { thread_id, desired }
+    }
+
+    pub fn update_hotkey(&self, spec: &str) {
+        let next = parse_boss_hotkey(spec);
+        if let Ok(mut g) = self.desired.lock() {
+            if *g == next {
+                return;
+            }
+            *g = next;
+        }
+        if self.thread_id != 0 {
+            #[link(name = "user32")]
+            extern "system" {
+                fn PostThreadMessageW(
+                    id_thread: u32,
+                    msg: u32,
+                    w_param: usize,
+                    l_param: isize,
+                ) -> i32;
+            }
+            const WM_APP_REBIND: u32 = 0x8001;
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_APP_REBIND, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct BossHotkeyController;
+
+#[cfg(not(target_os = "windows"))]
+impl BossHotkeyController {
+    pub fn spawn<F>(_initial_spec: &str, _on_trigger: F) -> Self
+    where
+        F: FnMut() + Send + 'static,
+    {
+        Self
+    }
+
+    pub fn update_hotkey(&self, _spec: &str) {}
+}
+
+#[cfg(target_os = "windows")]
+pub struct SingleInstanceGuard(*mut std::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for SingleInstanceGuard {}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn acquire_single_instance_or_wake<F>(event_name: &str, mut on_wake: F) -> Option<SingleInstanceGuard>
+where
+    F: FnMut() + Send + 'static,
+{
+    use std::ffi::c_void;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn OpenEventW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> *mut c_void;
+        fn SetEvent(h_event: *mut c_void) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let wide = encode_utf16_z(event_name).ok()?;
+    let handle = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    let last_err = unsafe { GetLastError() };
+    if last_err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+            let existing = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+            if !existing.is_null() {
+                let _ = SetEvent(existing);
+                let _ = CloseHandle(existing);
+            }
+        }
+        return None;
+    }
+
+    let wait_handle = handle as usize;
+    std::thread::Builder::new()
+        .name("tp-single-wake".into())
+        .spawn(move || {
+            let h = wait_handle as *mut c_void;
+            loop {
+                let rc = unsafe { WaitForSingleObject(h, INFINITE) };
+                if rc == WAIT_OBJECT_0 {
+                    on_wake();
+                } else {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    Some(SingleInstanceGuard(handle))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct SingleInstanceGuard;
+
+#[cfg(not(target_os = "windows"))]
+pub fn acquire_single_instance_or_wake<F>(_event_name: &str, _on_wake: F) -> Option<SingleInstanceGuard>
+where
+    F: FnMut() + Send + 'static,
+{
+    Some(SingleInstanceGuard)
+}
+
+#[allow(dead_code)]
 pub fn read_home_dc(data_dir: &Path) -> u8 {
     let Ok(raw) = core_ports::fs_persist::read_protected_secret_bytes(&data_dir.join("mtproto_session.json")) else {
         return 5;
@@ -948,5 +1371,52 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let res2 = check_local_files_meta(&[tmp_str]);
         assert!(!res2[0].exists);
+    }
+
+    #[test]
+    fn probe_image_dimensions_parses_png_gif_bmp_webp_and_jpeg() {
+        use super::{parse_boss_hotkey, probe_image_dimensions_bytes};
+
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1280u32.to_be_bytes());
+        png.extend_from_slice(&720u32.to_be_bytes());
+        assert_eq!(probe_image_dimensions_bytes(&png), Some((1280, 720)));
+
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&640u16.to_le_bytes());
+        gif.extend_from_slice(&480u16.to_le_bytes());
+        assert_eq!(probe_image_dimensions_bytes(&gif), Some((640, 480)));
+
+        let mut bmp = vec![0u8; 26];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[18..22].copy_from_slice(&800i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-600i32).to_le_bytes());
+        assert_eq!(probe_image_dimensions_bytes(&bmp), Some((800, 600)));
+
+        let mut webp = vec![0u8; 30];
+        webp[0..4].copy_from_slice(b"RIFF");
+        webp[8..16].copy_from_slice(b"WEBPVP8X");
+        let wm1 = 1919u32.to_le_bytes();
+        let hm1 = 1079u32.to_le_bytes();
+        webp[24..27].copy_from_slice(&wm1[0..3]);
+        webp[27..30].copy_from_slice(&hm1[0..3]);
+        assert_eq!(probe_image_dimensions_bytes(&webp), Some((1920, 1080)));
+
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xC0, 0x00, 0x0B,
+            0x08, 0x03, 0x00, 0x04, 0x00, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(probe_image_dimensions_bytes(&jpeg), Some((1024, 768)));
+
+        assert_eq!(parse_boss_hotkey("Alt+Q"), Some((0x4001, b'Q' as u32)));
+        assert_eq!(
+            parse_boss_hotkey("Ctrl+Shift+H"),
+            Some((0x4006, b'H' as u32))
+        );
+        assert_eq!(parse_boss_hotkey("Alt+Backquote"), Some((0x4001, 0xC0)));
+        assert_eq!(parse_boss_hotkey("none"), None);
     }
 }

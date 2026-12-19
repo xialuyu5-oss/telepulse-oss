@@ -6,14 +6,15 @@ use core_memory::{MemoryPressureLevel, MemoryTelemetry};
 use core_ports::{AuthState, ClientFormFactor, MediaDescriptor, MediaId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 /// UI 向核心引擎下发的控制指令（CQRS Command）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum EngineCommand {
     RequestQrLogin,
@@ -35,6 +36,48 @@ pub enum EngineCommand {
     TrimMemory {
         level: MemoryPressureLevel,
     },
+}
+
+impl fmt::Debug for EngineCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RequestQrLogin => f.write_str("RequestQrLogin"),
+            Self::SubmitPhone { .. } => f
+                .debug_struct("SubmitPhone")
+                .field("phone_number", &"[REDACTED]")
+                .finish(),
+            Self::SubmitCode { .. } => f
+                .debug_struct("SubmitCode")
+                .field("code", &"[REDACTED]")
+                .finish(),
+            Self::SubmitTwoFactorPassword { .. } => f
+                .debug_struct("SubmitTwoFactorPassword")
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Logout => f.write_str("Logout"),
+            Self::ResolveLink {
+                raw_input,
+                form_factor,
+            } => f
+                .debug_struct("ResolveLink")
+                .field("raw_input", raw_input)
+                .field("form_factor", form_factor)
+                .finish(),
+            Self::SyncSavedMessages { limit, form_factor } => f
+                .debug_struct("SyncSavedMessages")
+                .field("limit", limit)
+                .field("form_factor", form_factor)
+                .finish(),
+            Self::CancelMediaTask { media_id } => f
+                .debug_struct("CancelMediaTask")
+                .field("media_id", media_id)
+                .finish(),
+            Self::TrimMemory { level } => f
+                .debug_struct("TrimMemory")
+                .field("level", level)
+                .finish(),
+        }
+    }
 }
 
 /// 下载队列任务阶段状态
@@ -98,10 +141,24 @@ impl CommandBus {
     }
 }
 
-/// 按 `MediaId` 管理的协作式取消令牌表（切换视频或取消下载时毫秒级中止后台拉流）
+struct CancelEntry {
+    gen_id: u64,
+    auth_epoch: u64,
+    token: CancellationToken,
+    delete_flag: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct CancelRegistryState {
+    min_auth_epoch: u64,
+    cancel_epoch: u64,
+    entries: HashMap<MediaId, CancelEntry>,
+}
+
+/// 按 `MediaId` 管理的协作式取消令牌与删除标志表（统一加锁，切换账号或取消下载时原子化中止）
 #[derive(Clone, Default)]
 pub struct TaskCancellationRegistry {
-    tokens: Arc<Mutex<HashMap<MediaId, (u64, CancellationToken)>>>,
+    state: Arc<Mutex<CancelRegistryState>>,
     next_gen: Arc<AtomicU64>,
 }
 
@@ -112,36 +169,183 @@ impl TaskCancellationRegistry {
     }
 
     pub fn register_scoped(&self, media_id: MediaId) -> (u64, CancellationToken) {
-        let mut guard = self.tokens.lock().expect("cancel registry poisoned");
-        if let Some((_, prev)) = guard.remove(&media_id) {
-            prev.cancel();
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        if let Some(prev) = guard.entries.remove(&media_id) {
+            prev.token.cancel();
         }
         let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let token = CancellationToken::new();
-        guard.insert(media_id, (gen_id, token.clone()));
+        let entry = CancelEntry {
+            gen_id,
+            auth_epoch: guard.min_auth_epoch,
+            token: token.clone(),
+            delete_flag: Arc::new(AtomicBool::new(false)),
+        };
+        guard.entries.insert(media_id, entry);
         (gen_id, token)
     }
 
-    pub fn unregister_scoped(&self, media_id: &MediaId, gen_id: u64) {
-        let mut guard = self.tokens.lock().expect("cancel registry poisoned");
-        if matches!(guard.get(media_id), Some((g, _)) if *g == gen_id) {
-            guard.remove(media_id);
-        }
-    }
-
-    pub fn cancel(&self, media_id: &MediaId) -> bool {
-        let mut guard = self.tokens.lock().expect("cancel registry poisoned");
-        if let Some((_, tok)) = guard.remove(media_id) {
-            tok.cancel();
+    pub fn unregister_scoped(&self, media_id: &MediaId, gen_id: u64) -> bool {
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        if matches!(guard.entries.get(media_id), Some(e) if e.gen_id == gen_id) {
+            guard.entries.remove(media_id);
             true
         } else {
             false
         }
     }
 
+    /// 若 `gen_id` 仍为当前活跃任务，则在持锁期间同步执行清理回调，消除注销与重试注册之间的竞态窗口
+    pub fn unregister_scoped_and_run_if_active<F>(
+        &self,
+        media_id: &MediaId,
+        gen_id: u64,
+        on_active: F,
+    ) -> bool
+    where
+        F: FnOnce(),
+    {
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        if matches!(guard.entries.get(media_id), Some(e) if e.gen_id == gen_id) {
+            on_active();
+            guard.entries.remove(media_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_latest_or_absent(&self, media_id: &MediaId, gen_id: u64) -> bool {
+        let guard = self.state.lock().expect("cancel registry poisoned");
+        guard.entries.get(media_id).is_none_or(|e| e.gen_id <= gen_id)
+    }
+
+    pub fn cancel(&self, media_id: &MediaId) -> bool {
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        if let Some(entry) = guard.entries.remove(media_id) {
+            entry.token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_with_delete_mode(&self, media_id: &MediaId, delete_partial: bool) -> bool {
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        if let Some(entry) = guard.entries.remove(media_id) {
+            entry.delete_flag.store(delete_partial, Ordering::SeqCst);
+            entry.token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.state.lock().expect("cancel registry poisoned").cancel_epoch
+    }
+
+    pub fn register_scoped_for_epoch(
+        &self,
+        media_id: MediaId,
+        expected_epoch: u64,
+    ) -> Option<(u64, CancellationToken)> {
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        if guard.cancel_epoch != expected_epoch {
+            return None;
+        }
+        if let Some(prev) = guard.entries.remove(&media_id) {
+            prev.token.cancel();
+        }
+        let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let token = CancellationToken::new();
+        let entry = CancelEntry {
+            gen_id,
+            auth_epoch: guard.min_auth_epoch,
+            token: token.clone(),
+            delete_flag: Arc::new(AtomicBool::new(false)),
+        };
+        guard.entries.insert(media_id, entry);
+        Some((gen_id, token))
+    }
+
+    /// 原子校验 `auth_epoch` 后统一注册取消令牌与删除标志，避免过期请求误取消新账号任务
+    pub fn register_for_auth_epoch<F>(
+        &self,
+        media_id: MediaId,
+        expected_auth_epoch: u64,
+        current_auth_epoch_fn: F,
+    ) -> Option<(u64, CancellationToken, Arc<AtomicBool>)>
+    where
+        F: FnOnce() -> u64,
+    {
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        let now_epoch = current_auth_epoch_fn();
+        if now_epoch > guard.min_auth_epoch {
+            guard.min_auth_epoch = now_epoch;
+            guard.entries.retain(|_, e| {
+                if e.auth_epoch < now_epoch {
+                    e.token.cancel();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if now_epoch != expected_auth_epoch || expected_auth_epoch < guard.min_auth_epoch {
+            return None;
+        }
+        if let Some(prev) = guard.entries.remove(&media_id) {
+            prev.token.cancel();
+        }
+        let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let token = CancellationToken::new();
+        let delete_flag = Arc::new(AtomicBool::new(false));
+        guard.entries.insert(
+            media_id,
+            CancelEntry {
+                gen_id,
+                auth_epoch: expected_auth_epoch,
+                token: token.clone(),
+                delete_flag: Arc::clone(&delete_flag),
+            },
+        );
+        Some((gen_id, token, delete_flag))
+    }
+
+    /// 仅取消低于 `min_valid_auth_epoch` 的旧账号任务，绝不误伤已按新账号代次注册的下载
+    pub fn invalidate_below_auth_epoch(&self, min_valid_auth_epoch: u64) -> usize {
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        if min_valid_auth_epoch > guard.min_auth_epoch {
+            guard.min_auth_epoch = min_valid_auth_epoch;
+        }
+        guard.cancel_epoch = guard.cancel_epoch.saturating_add(1);
+        let threshold = guard.min_auth_epoch;
+        let before = guard.entries.len();
+        guard.entries.retain(|_, e| {
+            if e.auth_epoch < threshold {
+                e.token.cancel();
+                false
+            } else {
+                true
+            }
+        });
+        before.saturating_sub(guard.entries.len())
+    }
+
+    pub fn cancel_all(&self) -> usize {
+        let mut guard = self.state.lock().expect("cancel registry poisoned");
+        guard.cancel_epoch = guard.cancel_epoch.saturating_add(1);
+        let count = guard.entries.len();
+        for (_, entry) in guard.entries.drain() {
+            entry.token.cancel();
+        }
+        count
+    }
+
     #[cfg(test)]
     pub fn active_len(&self) -> usize {
-        self.tokens.lock().expect("cancel registry poisoned").len()
+        self.state.lock().expect("cancel registry poisoned").entries.len()
     }
 }
 
@@ -153,19 +357,26 @@ impl Drop for HubTaskGuard {
     }
 }
 
-/// 60Hz 节流合并事件总线：关键状态即时广播，高频进度脏数据合并后按帧周期批量投递
+struct DirtyProgressState {
+    epoch: u64,
+    items: HashMap<MediaId, (u64, TransferProgress)>,
+}
+
+/// 60Hz 节流合并事件总线：关键状态即时广播，高频进度脏数据按代次合并后批量投递
 #[derive(Clone)]
 pub struct CoalescingEventHub {
     tx: broadcast::Sender<EngineEvent>,
-    dirty_progress: Arc<Mutex<HashMap<MediaId, TransferProgress>>>,
+    dirty_progress: Arc<Mutex<DirtyProgressState>>,
     _task_guard: Arc<HubTaskGuard>,
 }
 
 impl CoalescingEventHub {
     pub fn new(channel_capacity: usize, flush_interval: Duration) -> Self {
         let (tx, _) = broadcast::channel(channel_capacity.max(32));
-        let dirty_progress: Arc<Mutex<HashMap<MediaId, TransferProgress>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let dirty_progress = Arc::new(Mutex::new(DirtyProgressState {
+            epoch: 1,
+            items: HashMap::new(),
+        }));
 
         let tx_clone = tx.clone();
         let dirty_clone = dirty_progress.clone();
@@ -174,14 +385,19 @@ impl CoalescingEventHub {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
-                let batch: Vec<TransferProgress> = {
-                    let mut guard = dirty_clone.lock().expect("dirty progress poisoned");
-                    if guard.is_empty() {
-                        continue;
-                    }
-                    guard.drain().map(|(_, v)| v).collect()
-                };
-                let _ = tx_clone.send(EngineEvent::ProgressBatch { updates: batch });
+                let mut guard = dirty_clone.lock().expect("dirty progress poisoned");
+                if guard.items.is_empty() {
+                    continue;
+                }
+                let batch_epoch = guard.epoch;
+                let batch: Vec<TransferProgress> = guard
+                    .items
+                    .drain()
+                    .filter_map(|(_, (ep, v))| if ep == batch_epoch { Some(v) } else { None })
+                    .collect();
+                if !batch.is_empty() {
+                    let _ = tx_clone.send(EngineEvent::ProgressBatch { updates: batch });
+                }
             }
         });
 
@@ -197,25 +413,82 @@ impl CoalescingEventHub {
         let _ = self.tx.send(event);
     }
 
+    pub fn current_progress_epoch(&self) -> u64 {
+        self.dirty_progress
+            .lock()
+            .expect("dirty progress poisoned")
+            .epoch
+    }
+
+    pub fn advance_epoch_and_clear_progress(&self) -> u64 {
+        let mut guard = self
+            .dirty_progress
+            .lock()
+            .expect("dirty progress poisoned");
+        guard.epoch = guard.epoch.saturating_add(1);
+        guard.items.clear();
+        guard.epoch
+    }
+
     /// 记录高频分片传输进度（O(1) 覆盖旧值，不阻塞拉流线程，等待下一帧统一刷新；保护同帧终态不被在途进度覆盖）
     pub fn record_progress(&self, progress: TransferProgress) {
         let mut guard = self
             .dirty_progress
             .lock()
             .expect("dirty progress poisoned");
+        let cur_epoch = guard.epoch;
         if matches!(progress.phase, DownloadPhase::Queued | DownloadPhase::Downloading) {
-            if let Some(existing) = guard.get(&progress.media_id) {
-                if matches!(existing.phase, DownloadPhase::Paused | DownloadPhase::Completed) {
+            if let Some((ep, existing)) = guard.items.get(&progress.media_id) {
+                if *ep == cur_epoch
+                    && matches!(existing.phase, DownloadPhase::Paused | DownloadPhase::Completed)
+                {
                     return;
                 }
             }
         }
-        guard.insert(progress.media_id.clone(), progress);
+        guard
+            .items
+            .insert(progress.media_id.clone(), (cur_epoch, progress));
+    }
+
+    pub fn record_progress_for_epoch(&self, expected_epoch: u64, progress: TransferProgress) {
+        let mut guard = self
+            .dirty_progress
+            .lock()
+            .expect("dirty progress poisoned");
+        if guard.epoch != expected_epoch {
+            return;
+        }
+        if matches!(progress.phase, DownloadPhase::Queued | DownloadPhase::Downloading) {
+            if let Some((ep, existing)) = guard.items.get(&progress.media_id) {
+                if *ep == expected_epoch
+                    && matches!(existing.phase, DownloadPhase::Paused | DownloadPhase::Completed)
+                {
+                    return;
+                }
+            }
+        }
+        guard
+            .items
+            .insert(progress.media_id.clone(), (expected_epoch, progress));
     }
 
     pub fn clear_pending_progress(&self, media_id: &MediaId) {
         if let Ok(mut guard) = self.dirty_progress.lock() {
-            guard.remove(media_id);
+            guard.items.remove(media_id);
+        }
+    }
+
+    pub fn clear_pending_progress_for_epoch(&self, media_id: &MediaId, expected_epoch: u64) {
+        if let Ok(mut guard) = self.dirty_progress.lock() {
+            if guard.epoch == expected_epoch
+                && guard
+                    .items
+                    .get(media_id)
+                    .is_some_and(|(ep, _)| *ep == expected_epoch)
+            {
+                guard.items.remove(media_id);
+            }
         }
     }
 

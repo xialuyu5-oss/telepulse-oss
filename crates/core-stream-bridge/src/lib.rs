@@ -202,9 +202,62 @@ async fn handle_stream_get(
     };
 
     let total = desc.video.file_size_bytes;
+    let is_image = desc.video.mime_type.starts_with("image/");
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok());
+
+    if is_image {
+        state.session_port.update_playback_cursor(&media_id, 0);
+        let img_bytes = match state
+            .session_port
+            .read_chunk(&media_id, 0, 32 * 1024 * 1024)
+            .await
+        {
+            Ok(b) if b.is_empty() => return empty_status(StatusCode::NOT_FOUND),
+            Ok(b) => b,
+            Err(PortError::ComplianceBlocked(_)) => return empty_status(StatusCode::FORBIDDEN),
+            Err(PortError::NotFound(_)) => return empty_status(StatusCode::NOT_FOUND),
+            Err(_) => return empty_status(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let actual_total = img_bytes.len() as u64;
+        if let Some(raw_range) = range_hdr {
+            let Some((start, requested_end)) = parse_http_range_for_total(raw_range, actual_total)
+            else {
+                return range_not_satisfiable(actual_total);
+            };
+            let capped_end = requested_end.min(start + MAX_SINGLE_RESPONSE_CHUNK - 1);
+            let slice = img_bytes.slice((start as usize)..=(capped_end as usize));
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    "Content-Range, Accept-Ranges, Content-Length",
+                )
+                .header(header::CONTENT_TYPE, desc.video.mime_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{capped_end}/{actual_total}"),
+                )
+                .header(header::CONTENT_LENGTH, slice.len().to_string())
+                .body(Body::from(slice))
+                .unwrap();
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Content-Range, Accept-Ranges, Content-Length",
+            )
+            .header(header::CONTENT_TYPE, desc.video.mime_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, actual_total.to_string())
+            .body(Body::from(img_bytes))
+            .unwrap();
+    }
 
     if let Some(raw_range) = range_hdr {
         let Some((start, requested_end)) = parse_http_range_for_total(raw_range, total) else {
@@ -218,6 +271,7 @@ async fn handle_stream_get(
         let bytes = match state.session_port.read_chunk(&media_id, start, len).await {
             Ok(b) => b,
             Err(PortError::ComplianceBlocked(_)) => return empty_status(StatusCode::FORBIDDEN),
+            Err(PortError::NotFound(_)) => return empty_status(StatusCode::NOT_FOUND),
             Err(_) => return empty_status(StatusCode::INTERNAL_SERVER_ERROR),
         };
 
@@ -255,16 +309,23 @@ async fn handle_stream_get(
                 .unwrap();
         }
 
-        let first_len = total.min(MAX_SINGLE_RESPONSE_CHUNK) as usize;
+        let first_len = if total == 0 {
+            MAX_SINGLE_RESPONSE_CHUNK as usize
+        } else {
+            total.min(MAX_SINGLE_RESPONSE_CHUNK) as usize
+        };
         state.session_port.update_playback_cursor(&media_id, 0);
         let first_chunk = match state.session_port.read_chunk(&media_id, 0, first_len).await {
             Ok(b) => b,
             Err(PortError::ComplianceBlocked(_)) => return empty_status(StatusCode::FORBIDDEN),
+            Err(PortError::NotFound(_)) => return empty_status(StatusCode::NOT_FOUND),
             Err(_) => return empty_status(StatusCode::INTERNAL_SERVER_ERROR),
         };
         let next_offset = first_chunk.len() as u64;
+        let single_shot = total == 0 || next_offset >= total || first_chunk.len() < first_len;
+        let content_len = if single_shot { next_offset } else { total };
 
-        let body = if next_offset >= total {
+        let body = if single_shot {
             Body::from(first_chunk)
         } else {
             struct FullStreamState {
@@ -313,7 +374,7 @@ async fn handle_stream_get(
             )
             .header(header::CONTENT_TYPE, desc.video.mime_type)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, total.to_string())
+            .header(header::CONTENT_LENGTH, content_len.to_string())
             .body(body)
             .unwrap()
     }
@@ -330,6 +391,11 @@ fn empty_status(code: StatusCode) -> Response {
 fn range_not_satisfiable(total: u64) -> Response {
     Response::builder()
         .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Content-Range, Accept-Ranges, Content-Length",
+        )
         .header(header::CONTENT_RANGE, format!("bytes */{total}"))
         .body(Body::empty())
         .unwrap()
@@ -462,7 +528,11 @@ mod tests {
         sock_zero.write_all(req_zero.as_bytes()).await.unwrap();
         let mut resp_zero = Vec::new();
         sock_zero.read_to_end(&mut resp_zero).await.unwrap();
-        assert!(String::from_utf8_lossy(&resp_zero).starts_with("HTTP/1.1 416"));
+        let resp_zero_str = String::from_utf8_lossy(&resp_zero);
+        assert!(resp_zero_str.starts_with("HTTP/1.1 416"));
+        assert!(resp_zero_str
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin: *"));
 
         let mut sock_full = TcpStream::connect(addr).await.unwrap();
         let req_full = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");

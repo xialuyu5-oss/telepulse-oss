@@ -10,13 +10,17 @@ import {
   Download,
   Ellipsis,
   ExternalLink,
+  Eye,
   Folder,
   FolderOpen,
   History,
+  Image as ImageIcon,
   Link2,
   MonitorPlay,
   MousePointerClick,
   Pause,
+  Pin,
+  PinOff,
   Play,
   RefreshCw,
   RotateCw,
@@ -27,12 +31,13 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
-import { Button, Chip, Dropdown, IconButton, MenuItem, MenuLabel, MenuSeparator, Progress, StatusDot, Tooltip } from '@/components/ui'
+import { Button, Chip, Dropdown, GlassDrawer, IconButton, MenuItem, MenuLabel, MenuSeparator, Progress, StatusDot, Tooltip } from '@/components/ui'
 import { backend } from '@/lib/backend'
 import { formatBytes, formatClock, formatEtaWords, formatSpeed } from '@/lib/format'
 import { useFlag } from '@/lib/hooks'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { dcLocationLabel, PlatformGlyph, platformById, platformDisplayName, sourceKindLabel } from '@/lib/platforms'
+import { maskPrivacyPath, maskPrivacySource, maskPrivacyTitle, maskPrivacyUrl } from '@/lib/privacy'
 import { cn, copyText } from '@/lib/utils'
 import { PLAYER_NAMES, filePath, useAppStore, useQueuePosition, useTaskFor } from '@/store'
 import type { DownloadQuality, DownloadTask, MediaItem, ResolvedBatch } from '@/types'
@@ -52,7 +57,7 @@ export function Inspector() {
           if (e.target === e.currentTarget) s.setMobileInspectorOpen(false)
         }}
       >
-        <aside className="pb-safe flex max-h-[84dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-line-strong bg-panel shadow-[0_-18px_50px_rgb(0_0_0/0.8)] animate-slide-up">
+        <aside className="pb-safe flex max-h-[84dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t tp-glass-drawer animate-slide-up">
           <InspectorBody key={media.id} media={media} onCloseMobile={() => s.setMobileInspectorOpen(false)} />
         </aside>
       </div>
@@ -60,19 +65,36 @@ export function Inspector() {
   }
 
   return (
-    <aside className="flex w-[292px] shrink-0 flex-col border-l border-line bg-panel xl:w-[316px] 2xl:w-[344px]">
+    <GlassDrawer
+      open={s.inspectorOpen}
+      onClose={() => s.setInspectorOpen(false)}
+      pinned={s.inspectorPinned}
+      width={s.inspectorPinned ? 332 : 380}
+    >
       {media ? (
         <InspectorBody key={media.id} media={media} />
       ) : (
-        <div className="flex flex-1 flex-col items-center justify-center px-10 text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-white/[0.03] text-fg-3">
-            <MousePointerClick size={20} />
+        <>
+          <div className="flex h-12 shrink-0 items-center gap-1 border-b border-line pr-2.5 pl-4">
+            <span className="flex-1 text-xs font-semibold text-fg-2">{t('inspector.title')}</span>
+            <IconButton
+              size="sm"
+              icon={s.inspectorPinned ? PinOff : Pin}
+              label={s.inspectorPinned ? '取消固定（切换悬浮抽屉）' : '固定为右侧栏'}
+              onClick={() => s.setInspectorPinned(!s.inspectorPinned)}
+            />
+            <IconButton size="sm" icon={X} label="关闭" onClick={() => s.setInspectorOpen(false)} />
           </div>
-          <div className="mt-4 text-body font-medium text-fg-2">{t('inspector.emptyTitle')}</div>
-          <p className="mt-1 text-micro text-fg-3">{t('inspector.emptyDesc')}</p>
-        </div>
+          <div className="flex flex-1 flex-col items-center justify-center px-10 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-tint-1 text-fg-3">
+              <MousePointerClick size={20} />
+            </div>
+            <div className="mt-4 text-body font-medium text-fg-2">{t('inspector.emptyTitle')}</div>
+            <p className="mt-1 text-micro text-fg-3">{t('inspector.emptyDesc')}</p>
+          </div>
+        </>
       )}
-    </aside>
+    </GlassDrawer>
   )
 }
 
@@ -104,9 +126,17 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
 
   return (
     <>
-      <div className="flex h-11 shrink-0 items-center gap-0.5 border-b border-line pr-2 pl-4">
-        <span className="flex-1 text-xs font-medium text-fg-3">{t('inspector.title')}</span>
-        {onCloseMobile && <IconButton icon={X} label={isZh ? '关闭详情' : 'Close Inspector'} onClick={onCloseMobile} />}
+      <div className="flex h-12 shrink-0 items-center gap-0.5 border-b border-line pr-2.5 pl-4">
+        <span className="flex-1 text-xs font-semibold text-fg-2">{t('inspector.title')}</span>
+        {onCloseMobile ? (
+          <IconButton icon={X} label={isZh ? '关闭详情' : 'Close Inspector'} onClick={onCloseMobile} />
+        ) : (
+          <IconButton
+            icon={s.inspectorPinned ? PinOff : Pin}
+            label={s.inspectorPinned ? '取消固定（切换悬浮抽屉）' : '固定为右侧栏'}
+            onClick={() => s.setInspectorPinned(!s.inspectorPinned)}
+          />
+        )}
         {media.url && (
           <IconButton
             icon={ExternalLink}
@@ -174,40 +204,61 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
             </>
           )}
         </Dropdown>
+        {!onCloseMobile && (
+          <IconButton icon={X} label={isZh ? '关闭抽屉' : 'Close Drawer'} onClick={() => s.setInspectorOpen(false)} />
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto">
         <div className="space-y-4 p-4 animate-fade-in">
-          <div className="group relative aspect-video overflow-hidden rounded-xl bg-black ring-1 ring-white/[0.08]">
+          <div className="group relative aspect-video overflow-hidden rounded-xl bg-black ring-1 ring-line">
             <img
               src={media.thumb}
               alt=""
               draggable={false}
-              className={cn('h-full w-full object-cover', media.selfDestruct && 'scale-110 blur-lg brightness-75')}
+              className={cn(
+                'h-full w-full object-cover transition-[filter,transform] duration-200',
+                (media.selfDestruct || s.privacyMode) && 'scale-110 blur-lg brightness-75',
+                s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none group-hover:brightness-100',
+              )}
             />
             <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,transparent_50%,rgb(0_0_0/0.7)_100%)]" />
             <button
               type="button"
-              aria-label={s.settings.default_play_mode === 'external' ? '外部播放器边下边播' : '程序内边下边播'}
-              onClick={() => s.playMedia(media)}
+              aria-label={
+                media.mediaKind === 'image'
+                  ? isZh
+                    ? '查看大图预览'
+                    : 'Preview Image'
+                  : s.settings.default_play_mode === 'external'
+                    ? '外部播放器边下边播'
+                    : '程序内边下边播'
+              }
+              onClick={() => s.playMedia(media, media.mediaKind === 'image' ? 'internal' : undefined)}
               className="absolute inset-0 flex items-center justify-center"
             >
               <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/70 text-white ring-1 ring-white/25 transition-[background-color,transform,box-shadow] duration-200 group-hover:scale-105 group-hover:bg-accent group-hover:ring-accent">
-                <Play size={20} className="ml-0.5" fill="currentColor" />
+                {media.mediaKind === 'image' ? <Eye size={20} /> : <Play size={20} className="ml-0.5" fill="currentColor" />}
               </span>
             </button>
             <span className="absolute bottom-2 left-2.5 text-micro font-medium text-white/85">
-              {resLabel(media)} · {media.fps} fps
+              {media.mediaKind === 'image' ? resLabel(media) : `${resLabel(media)} · ${media.fps} fps`}
             </span>
-            <span className="absolute right-2.5 bottom-2 font-mono text-micro text-white/85">{formatClock(media.duration)}</span>
+            <span className="absolute right-2.5 bottom-2 font-mono text-micro text-white/85">
+              {media.mediaKind === 'image' ? (isZh ? '图片' : 'IMG') : formatClock(media.duration)}
+            </span>
           </div>
 
           <div>
-            <h2 className="text-title font-semibold text-fg">{media.title}</h2>
+            <h2 className="text-title font-semibold text-fg">
+              {maskPrivacyTitle(media.title, s.privacyMode, media.mediaKind === 'image' ? 'image' : 'video')}
+            </h2>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-fg-3">
               <PlatformGlyph id={media.platform} size={14} />
-              <span className="text-fg-2">{media.source.name}</span>
-              {media.source.kind !== 'saved' && <span className="font-mono text-[11.5px]">{media.source.handle}</span>}
+              <span className="text-fg-2">{maskPrivacySource(media.source.name, s.privacyMode)}</span>
+              {media.source.kind !== 'saved' && (
+                <span className="font-mono text-[11.5px]">{s.privacyMode ? '•••' : media.source.handle}</span>
+              )}
               <Chip size="xs">{sourceKindLabel(media.source.kind, locale)}</Chip>
             </div>
           </div>
@@ -236,7 +287,13 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
           {groupBatch && <BatchGroupCard batch={groupBatch} />}
 
           <div className="flex flex-wrap gap-2">
-            <PlayerButton media={media} />
+            {media.mediaKind === 'image' ? (
+              <Button icon={ImageIcon} onClick={() => s.playMedia(media, 'internal')} className="flex-1">
+                {isZh ? '查看原图' : 'View Original Image'}
+              </Button>
+            ) : (
+              <PlayerButton media={media} />
+            )}
           </div>
 
           <StreamField media={media} />
@@ -244,14 +301,18 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
 
         <Section title={t('inspector.fileInfo')}>
           <Row label={t('inspector.fileName')} mono>
-            <span className="select-text">{media.fileName}</span>
+            <span className="select-text">{maskPrivacyTitle(media.fileName, s.privacyMode, media.mediaKind === 'image' ? 'image' : 'video')}</span>
           </Row>
           <Row label={t('inspector.size')}>{formatBytes(media.sizeBytes)}</Row>
           <Row label={t('inspector.resolution')}>
             {media.width} × {media.height} <span className="text-fg-3">({resLabel(media)})</span>
           </Row>
-          <Row label={t('inspector.fps')}>{media.fps} fps</Row>
-          <Row label={t('inspector.duration')}>{formatClock(media.duration)}</Row>
+          {media.mediaKind !== 'image' && (
+            <>
+              <Row label={t('inspector.fps')}>{media.fps} fps</Row>
+              <Row label={t('inspector.duration')}>{formatClock(media.duration)}</Row>
+            </>
+          )}
           <Row label={t('inspector.codec')}>{media.codec}</Row>
         </Section>
         <Section
@@ -263,9 +324,9 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
           }
         >
           <Row label={media.platform === 'telegram' ? (isZh ? '来源' : 'Source') : isZh ? '作者/频道' : 'Channel'}>
-            {media.source.name}
+            {maskPrivacySource(media.source.name, s.privacyMode)}
             {media.platform === 'telegram' && media.source.kind !== 'saved' && (
-              <span className="ml-1.5 font-mono text-[11.5px] text-fg-3">{media.source.handle}</span>
+              <span className="ml-1.5 font-mono text-[11.5px] text-fg-3">{s.privacyMode ? '•••' : media.source.handle}</span>
             )}
           </Row>
           {media.platform === 'telegram' ? (
@@ -410,7 +471,10 @@ function DownloadBlock({
   const isZh = locale.startsWith('zh')
   const qPos = useQueuePosition(task?.status === 'queued' ? task.id : undefined)
   const supportsQualityChoice =
-    media.platform !== 'telegram' && media.platform !== 'local' && media.platform !== 'direct'
+    media.mediaKind !== 'image' &&
+    media.platform !== 'telegram' &&
+    media.platform !== 'local' &&
+    media.platform !== 'direct'
   const [selectedQuality, setSelectedQuality] = useState<DownloadQuality>(() => {
     const def = s.settings.web_video_quality || '1080'
     return def === '720' || def === '480' ? def : '1080'
@@ -418,13 +482,13 @@ function DownloadBlock({
 
   if (media.platform === 'local' && media.localPath && !task) {
     return (
-      <div className="rounded-xl border border-line-strong bg-white/[0.02] p-3.5">
+      <div className="rounded-xl border border-line-strong bg-tint-1 p-3.5">
         <div className="flex items-center gap-2 text-body font-medium text-fg">
           <CircleCheck size={15} className="text-ok" />
-          已就绪本地视频
+          {media.mediaKind === 'image' ? (isZh ? '已就绪本地图片' : 'Local Image Ready') : isZh ? '已就绪本地视频' : 'Local Video Ready'}
         </div>
-        <p className="mt-1 truncate font-mono text-[11.5px] text-fg-3 select-text" title={media.localPath}>
-          {media.localPath}
+        <p className="mt-1 truncate font-mono text-[11.5px] text-fg-3 select-text" title={maskPrivacyPath(media.localPath, s.privacyMode)}>
+          {maskPrivacyPath(media.localPath, s.privacyMode)}
         </p>
         {s.isMobileOs && (
           <div className="mt-2.5 flex gap-1.5">
@@ -441,7 +505,7 @@ function DownloadBlock({
     return (
       <div className="space-y-2.5">
         {supportsQualityChoice && (
-          <div className="rounded-xl border border-line bg-white/[0.02] p-2.5">
+          <div className="rounded-xl border border-line bg-tint-1 p-2.5">
             <div className="mb-1.5 flex items-center justify-between text-[11px] text-fg-3">
               <span>{t('inspector.qualityLabel')}</span>
               <span className="text-[10.5px] text-fg-4" title={isZh ? '仅网页平台格式选择上限 1080p，Telegram 与直链保留原画' : '1080p format cap applies to web platforms only; Telegram & direct HTTP stay original'}>
@@ -460,7 +524,7 @@ function DownloadBlock({
                       'flex h-7 items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium transition-colors',
                       active
                         ? 'border-accent/60 bg-accent/15 text-accent-fg'
-                        : 'border-line bg-black/20 text-fg-3 hover:border-line-strong hover:text-fg-2',
+                        : 'border-line bg-surface text-fg-3 hover:border-line-strong hover:text-fg-2',
                     )}
                   >
                     <span className="truncate">{t(opt.labelKey)}</span>
@@ -483,8 +547,8 @@ function DownloadBlock({
         </Button>
         <div className="flex items-center gap-1.5 px-0.5 text-micro text-fg-3">
           <Folder size={12} className="shrink-0" />
-          <span className="min-w-0 flex-1 truncate font-mono" title={s.downloadDir}>
-            {s.downloadDir}
+          <span className="min-w-0 flex-1 truncate font-mono" title={maskPrivacyPath(s.downloadDir, s.privacyMode)}>
+            {maskPrivacyPath(s.downloadDir, s.privacyMode)}
           </span>
           <button type="button" className="shrink-0 font-medium text-accent-fg hover:underline" onClick={() => s.openSettings('downloads')}>
             {t('inspector.changeDir')}
@@ -539,7 +603,7 @@ function DownloadBlock({
       )
     case 'queued':
       return (
-        <div className={cn(frame, 'border-line-strong bg-white/[0.02]')}>
+        <div className={cn(frame, 'border-line-strong bg-tint-1')}>
           <div className="flex items-center justify-between">
             <span className="flex items-center gap-2 text-body font-medium text-fg">
               <Clock size={15} className="text-fg-3" />
@@ -561,7 +625,7 @@ function DownloadBlock({
       )
     case 'paused':
       return (
-        <div className={cn(frame, 'border-line-strong bg-white/[0.02]')}>
+        <div className={cn(frame, 'border-line-strong bg-tint-1')}>
           <div className="flex items-center justify-between">
             <span className="text-body font-medium text-fg">已暂停 · {(pct * 100).toFixed(1)}%</span>
             {task.interrupted && (
@@ -620,8 +684,8 @@ function DownloadBlock({
               {t('inspector.changeDir')}
             </button>
           </div>
-          <p className="mt-1.5 truncate font-mono text-[11.5px] text-fg-3 select-text" title={resolvedPath}>
-            {resolvedPath}
+          <p className="mt-1.5 truncate font-mono text-[11.5px] text-fg-3 select-text" title={maskPrivacyPath(resolvedPath, s.privacyMode)}>
+            {maskPrivacyPath(resolvedPath, s.privacyMode)}
           </p>
           <div className="mt-3 flex gap-1.5">
             <Button size="sm" icon={Play} onClick={() => s.openFile(media, resolvedPath)} className="flex-1">
@@ -746,6 +810,7 @@ function PlayerButton({ media }: { media: MediaItem }) {
 }
 
 function StreamField({ media }: { media: MediaItem }) {
+  const s = useAppStore()
   const { locale } = useI18n()
   const isZh = locale.startsWith('zh')
   const url = media.loopbackStreamUrl
@@ -776,10 +841,11 @@ function StreamField({ media }: { media: MediaItem }) {
                 : 'Separate A/V tracks — download to mux'}
         </span>
       </div>
-      <div className="flex h-9 items-center gap-1 rounded-lg border border-line-strong bg-black/30 pr-1 pl-2.5">
+      <div className="flex h-9 items-center gap-1 rounded-lg border border-line-strong bg-surface/90 pr-1 pl-2.5">
         <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg-2 select-text">
-          {url ??
-            (isTg
+          {url
+            ? maskPrivacyUrl(url, s.privacyMode)
+            : (isTg
               ? isZh
                 ? '点击右上角菜单「重新解析」以签发本机流会话'
                 : 'Use menu "Re-resolve" to issue a local stream session'

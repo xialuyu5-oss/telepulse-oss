@@ -32,7 +32,7 @@ export const PLATFORMS: PlatformDef[] = [
     region: 'domestic',
     brand: '#FB7299',
     example: 'bilibili.com/video/BV…',
-    blurb: 'BV/AV 视频、番剧、分 P 与合集，最高 4K/杜比',
+    blurb: 'BV/AV 视频、番剧、分 P 与合集，最高 1080P 高清',
   },
   {
     id: 'douyin',
@@ -141,7 +141,7 @@ export const PLATFORMS: PlatformDef[] = [
     region: 'overseas',
     brand: '#FF0033',
     example: 'youtube.com/watch?v=…',
-    blurb: 'Shorts、标准视频与播放列表，最高 4K/60fps',
+    blurb: 'Shorts、标准视频与播放列表，最高 1080P/60fps',
   },
   {
     id: 'x',
@@ -187,6 +187,24 @@ export const PLATFORMS: PlatformDef[] = [
     brand: '#9146FF',
     example: 'clips.twitch.tv/…',
     blurb: '直播回放 VOD 与高光剪辑 Clip',
+  },
+  {
+    id: 'kick',
+    name: 'Kick',
+    status: 'live',
+    region: 'overseas',
+    brand: '#53FC18',
+    example: 'kick.com/主播/videos/…',
+    blurb: '海外直播平台回放 VOD 与切片剪辑',
+  },
+  {
+    id: 'tumblr',
+    name: 'Tumblr',
+    status: 'live',
+    region: 'overseas',
+    brand: '#36465D',
+    example: 'tumblr.com/博客名/…',
+    blurb: 'Tumblr 帖子内嵌高清视频与动图媒体',
   },
   {
     id: 'vimeo',
@@ -276,7 +294,7 @@ export const PLATFORMS: PlatformDef[] = [
     region: 'domestic',
     brand: '#5EA2FF',
     example: '手机相册 / 本地硬盘文件',
-    blurb: '从本机相册或硬盘直接导入预览并多段无损剪辑导出',
+    blurb: '从本机相册或硬盘直接导入并高清即时预览',
   },
   {
     id: 'web',
@@ -346,16 +364,21 @@ const KNOWN_BARE_PREFIXES = [
   'youtu.be/',
   'bilibili.com/',
   'www.bilibili.com/',
+  'live.bilibili.com/',
   'b23.tv/',
+  'bili2233.cn/',
   'douyin.com/',
   'www.douyin.com/',
   'v.douyin.com/',
+  'iesdouyin.com/',
   'xiaohongshu.com/',
   'www.xiaohongshu.com/',
   'xhslink.com/',
   'kuaishou.com/',
   'v.kuaishou.com/',
   'weibo.com/',
+  'weibo.cn/',
+  'video.weibo.com/',
   'm.weibo.cn/',
   'ixigua.com/',
   'www.ixigua.com/',
@@ -380,8 +403,10 @@ const KNOWN_BARE_PREFIXES = [
   'tiktok.com/',
   'www.tiktok.com/',
   'vt.tiktok.com/',
+  'vm.tiktok.com/',
   'instagram.com/',
   'www.instagram.com/',
+  'instagr.am/',
   'reddit.com/',
   'www.reddit.com/',
   'old.reddit.com/',
@@ -389,6 +414,10 @@ const KNOWN_BARE_PREFIXES = [
   'v.redd.it/',
   'twitch.tv/',
   'clips.twitch.tv/',
+  'kick.com/',
+  'www.kick.com/',
+  'tumblr.com/',
+  'www.tumblr.com/',
   'vimeo.com/',
   'player.vimeo.com/',
   'facebook.com/',
@@ -530,9 +559,11 @@ export function detectLink(raw: string): DetectedLink {
     ['youtube', /(?:youtube\.com|youtu\.be)\//i],
     ['x', /(?:^|\/\/|\.)(?:x|twitter|fxtwitter|vxtwitter|twimg)\.com\//i],
     ['tiktok', /tiktok\.com\//i],
-    ['instagram', /instagram\.com\//i],
+    ['instagram', /(?:instagram\.com|instagr\.am)\//i],
     ['reddit', /(?:reddit\.com|redd\.it|v\.redd\.it)\//i],
     ['twitch', /twitch\.tv\//i],
+    ['kick', /kick\.com\//i],
+    ['tumblr', /tumblr\.com\//i],
     ['vimeo', /vimeo\.com\//i],
     ['facebook', /(?:facebook\.com|fb\.watch)\//i],
     ['pinterest', /(?:pinterest\.com|pin\.it)\//i],
@@ -556,8 +587,22 @@ export function detectLink(raw: string): DetectedLink {
     }
   }
 
+  if (
+    /\.(?:jpe?g|png|webp|gif|bmp|avif|heic|heif)(?:[?#].*)?$/i.test(url) ||
+    /pbs\.twimg\.com\/media\/.+format=(?:jpg|jpeg|png|webp)/i.test(url)
+  ) {
+    const isX = /twimg\.com\//i.test(url)
+    return {
+      url,
+      platform: isX ? 'x' : 'web',
+      kind: 'video',
+      supported: true,
+      label: isX ? 'X / Twitter 图片直链' : '图片直链 (JPG / PNG / WebP / GIF)',
+    }
+  }
+
   if (/^https?:\/\/[a-z0-9.-]+\.[a-z]{2,}\/.+/i.test(url)) {
-    return { url, platform: 'web', kind: 'video', supported: true, label: '通用网页视频 (1,800+ 站点引擎)' }
+    return { url, platform: 'web', kind: 'video', supported: true, label: '通用网页视频 / 图片 (1,800+ 站点)' }
   }
 
   return { url, platform: null, kind: 'unknown', supported: false, label: '无法识别的链接' }
@@ -792,6 +837,20 @@ export function PlatformGlyph({
           <rect width="24" height="24" rx="6.5" fill="#9146FF" />
           <path d="M6.8 6h11v8.2l-3.2 3.2h-2.5l-2 2v-2H6.8z" fill="#fff" />
           <path d="M11 9.2v3.3M14.5 9.2v3.3" stroke="#9146FF" strokeWidth="1.7" strokeLinecap="round" />
+        </svg>
+      )
+    case 'kick':
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" className={cls} aria-hidden>
+          <rect width="24" height="24" rx="6.5" fill="#0B0E0F" stroke="rgba(83,252,24,0.35)" />
+          <path d="M7 5.5h3.5v4.8l3.7-4.8h4.2l-4.5 5.6 4.8 7.4h-4.3l-3.3-5.2-.6.7v4.5H7z" fill="#53FC18" />
+        </svg>
+      )
+    case 'tumblr':
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" className={cls} aria-hidden>
+          <rect width="24" height="24" rx="6.5" fill="#36465D" />
+          <path d="M14.9 18.2c-.5.2-1.2.4-2 .4-2.1 0-3.1-1.1-3.1-3.2V11H8.1V8.9c1.9-.7 2.8-2.1 3-3.7h2.1v3.4h2.5V11h-2.5v3.7c0 1.1.5 1.5 1.4 1.5.4 0 .8-.1 1.2-.2z" fill="#fff" />
         </svg>
       )
     case 'vimeo':

@@ -11,7 +11,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use core_bus::{
-    CoalescingEventHub, DownloadPhase, DynamicPermitPool, EngineEvent, TransferProgress,
+    CoalescingEventHub, DownloadPhase, DynamicPermitPool, TransferProgress,
 };
 use core_ports::{
     ActionIntent, AuthState, ComplianceGuard, ComplianceMode, MediaDescriptor, MediaId, PortError,
@@ -40,6 +40,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAX_CACHED_LIVE_DOCS: usize = 512;
+const MAX_CACHED_PHOTOS: usize = 24;
+const MAX_PHOTO_CACHE_BYTES: usize = 48 * 1024 * 1024;
+
+enum ExtractedLiveMedia {
+    Document(Document),
+    Photo(Photo),
+}
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -90,6 +97,100 @@ pub struct SavedConnectionConfig {
     pub api_hash: String,
     pub proxy_url: Option<String>,
     pub download_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedTelegramAccount {
+    pub user_id: i64,
+    pub display_name: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    pub home_dc: u8,
+    pub session_file: String,
+    pub last_active_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SavedTelegramAccountsIndex {
+    #[serde(default)]
+    active_user_id: Option<i64>,
+    #[serde(default)]
+    legacy_migrated: bool,
+    #[serde(default)]
+    accounts: Vec<SavedTelegramAccount>,
+}
+
+const ACCOUNTS_INDEX_FILE: &str = "mtproto_accounts.json";
+const LEGACY_SESSION_FILE: &str = "mtproto_session.json";
+const STAGING_SESSION_FILE: &str = "mtproto_session_staging.json";
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn remove_non_symlink_file(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("检查待删除文件 {} 失败: {e}", path.display())),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            Err(format!("拒绝删除符号链接或非普通文件: {}", path.display()))
+        }
+        Ok(_) => std::fs::remove_file(path)
+            .map_err(|e| format!("删除文件 {} 失败: {e}", path.display())),
+    }
+}
+
+fn is_auth_revoked_rpc_error(e: &grammers_mtsender::InvocationError) -> bool {
+    matches!(
+        e,
+        grammers_mtsender::InvocationError::Rpc(rpc)
+            if rpc.is("AUTH_KEY_UNREGISTERED")
+                || rpc.is("AUTH_KEY_INVALID")
+                || rpc.is("AUTH_KEY_PERM_EMPTY")
+                || rpc.is("SESSION_REVOKED")
+                || rpc.is("SESSION_EXPIRED")
+                || rpc.is("USER_DEACTIVATED")
+                || rpc.is("USER_DEACTIVATED_BAN")
+    )
+}
+
+/// 原子一致性认证快照（避免并发切换时 state / home_dc / saved_accounts 来自不同代次）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSnapshot {
+    pub state: AuthState,
+    pub home_dc: u8,
+    pub saved_accounts: Vec<SavedTelegramAccount>,
+    #[serde(default)]
+    pub auth_epoch: u64,
+}
+
+pub fn account_session_leaf_name(user_id: i64) -> Result<String, String> {
+    if user_id <= 0 {
+        return Err("无效的 Telegram 用户 ID（必须为正整数）".into());
+    }
+    Ok(format!("mtproto_session_u{user_id}.json"))
+}
+
+pub fn is_valid_account_session_leaf(name: &str) -> bool {
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("mtproto_session_u") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(".json") else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl SavedConnectionConfig {
@@ -145,26 +246,53 @@ impl std::error::Error for FileSessionError {}
 /// 自动落盘持久化的纯 Rust MTProto Session 实现
 pub struct PersistentFileSession {
     data: Mutex<SessionData>,
-    file_path: PathBuf,
+    file_path: Mutex<PathBuf>,
     persist_seq: AtomicU64,
     persist_write_lock: Mutex<u64>,
+    retired: std::sync::atomic::AtomicBool,
+    external_retired: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    slot_io_lock: Mutex<Option<Arc<Mutex<()>>>>,
 }
 
 impl PersistentFileSession {
-    pub fn load_or_create(path: impl AsRef<Path>) -> Self {
-        let file_path = path.as_ref().to_path_buf();
-        let data = Self::try_read_disk(&file_path).unwrap_or_default();
+    pub fn new_empty(path: impl AsRef<Path>) -> Self {
         Self {
-            data: Mutex::new(data),
-            file_path,
+            data: Mutex::new(SessionData::default()),
+            file_path: Mutex::new(path.as_ref().to_path_buf()),
             persist_seq: AtomicU64::new(0),
             persist_write_lock: Mutex::new(0),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            external_retired: Mutex::new(None),
+            slot_io_lock: Mutex::new(None),
         }
     }
 
-    fn try_read_disk(path: &Path) -> Option<SessionData> {
-        let raw = core_ports::fs_persist::read_and_upgrade_protected_secret_bytes(path).ok()?;
-        let snap: SerializableSessionSnapshot = serde_json::from_slice(&raw).ok()?;
+    pub fn attach_external_retired(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        *lock_unpoisoned(&self.external_retired) = Some(flag);
+    }
+
+    pub fn attach_slot_io_lock(&self, lock: Arc<Mutex<()>>) {
+        *lock_unpoisoned(&self.slot_io_lock) = Some(lock);
+    }
+
+    fn is_retired_any(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+            || lock_unpoisoned(&self.external_retired)
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
+    pub fn try_load_existing(path: impl AsRef<Path>) -> Result<Self, String> {
+        let file_path = path.as_ref().to_path_buf();
+        let meta = std::fs::symlink_metadata(&file_path)
+            .map_err(|e| format!("无法访问会话文件: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("会话文件路径异常（拒绝符号链接或非普通文件）".into());
+        }
+        let raw = core_ports::fs_persist::read_and_upgrade_protected_secret_bytes(&file_path)
+            .map_err(|e| format!("解密或读取会话文件失败（已保留原文件）: {e}"))?;
+        let snap: SerializableSessionSnapshot = serde_json::from_slice(&raw)
+            .map_err(|e| format!("会话文件格式损坏（已保留原文件）: {e}"))?;
         let mut session_data = SessionData {
             home_dc: snap.home_dc,
             updates_state: snap.updates_state,
@@ -176,7 +304,35 @@ impl PersistentFileSession {
         for peer in snap.peer_infos {
             session_data.peer_infos.insert(peer.id(), peer);
         }
-        Some(session_data)
+        Ok(Self {
+            data: Mutex::new(session_data),
+            file_path: Mutex::new(file_path),
+            persist_seq: AtomicU64::new(0),
+            persist_write_lock: Mutex::new(0),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            external_retired: Mutex::new(None),
+            slot_io_lock: Mutex::new(None),
+        })
+    }
+
+    pub fn load_or_create(path: impl AsRef<Path>) -> Result<Self, String> {
+        let file_path = path.as_ref();
+        match std::fs::symlink_metadata(file_path) {
+            Ok(_) => Self::try_load_existing(file_path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new_empty(file_path)),
+            Err(e) => Err(format!("检查会话文件失败: {e}")),
+        }
+    }
+
+    pub fn has_dc_auth_keys(&self) -> bool {
+        lock_unpoisoned(&self.data)
+            .dc_options
+            .values()
+            .any(|dc| dc.auth_key.is_some())
+    }
+
+    pub fn current_path(&self) -> PathBuf {
+        lock_unpoisoned(&self.file_path).clone()
     }
 
     pub fn snapshot_for_persist(&self) -> Option<(u64, Vec<u8>)> {
@@ -199,30 +355,59 @@ impl PersistentFileSession {
     }
 
     pub fn flush_snapshot_bytes(&self, seq: u64, bytes: &[u8]) {
+        let io_lock = lock_unpoisoned(&self.slot_io_lock).clone();
+        let _io_guard = io_lock.as_ref().map(|l| lock_unpoisoned(l));
         let mut last_written = lock_unpoisoned(&self.persist_write_lock);
-        if seq <= *last_written {
+        if self.is_retired_any() || seq <= *last_written {
             return;
         }
-        if let Err(e) = core_ports::fs_persist::write_protected_secret_bytes(&self.file_path, bytes)
-        {
+        let target_path = lock_unpoisoned(&self.file_path).clone();
+        if let Err(e) = core_ports::fs_persist::write_protected_secret_bytes(&target_path, bytes) {
             tracing::warn!(
                 "flush_to_disk 写入加密会话 {} 失败: {e}",
-                self.file_path.display()
+                target_path.display()
             );
         } else {
             *last_written = seq;
         }
     }
 
+    pub fn rebind_path_and_flush(&self, new_path: PathBuf) -> Result<(), String> {
+        let io_lock = lock_unpoisoned(&self.slot_io_lock).clone();
+        let _io_guard = io_lock.as_ref().map(|l| lock_unpoisoned(l));
+        let mut last_written = lock_unpoisoned(&self.persist_write_lock);
+        if self.is_retired_any() {
+            return Err("会话已被注销，拒绝写入磁盘".into());
+        }
+        let (seq, bytes) = self
+            .snapshot_for_persist()
+            .ok_or_else(|| "序列化 MTProto 会话快照失败".to_string())?;
+        core_ports::fs_persist::write_protected_secret_bytes(&new_path, &bytes)?;
+        *lock_unpoisoned(&self.file_path) = new_path;
+        if seq > *last_written {
+            *last_written = seq;
+        }
+        Ok(())
+    }
+
     pub fn flush_to_disk(&self) {
+        if self.is_retired_any() {
+            return;
+        }
         if let Some((seq, bytes)) = self.snapshot_for_persist() {
             self.flush_snapshot_bytes(seq, &bytes);
         }
     }
 
-    pub fn clear_disk(&self) {
+    pub fn clear_disk(&self) -> Result<(), String> {
+        let io_lock = lock_unpoisoned(&self.slot_io_lock).clone();
+        let _io_guard = io_lock.as_ref().map(|l| lock_unpoisoned(l));
+        let mut last_written = lock_unpoisoned(&self.persist_write_lock);
+        self.retired.store(true, Ordering::SeqCst);
+        *last_written = u64::MAX;
         *lock_unpoisoned(&self.data) = SessionData::default();
-        let _ = std::fs::remove_file(&self.file_path);
+        let target_path = lock_unpoisoned(&self.file_path).clone();
+        remove_non_symlink_file(&target_path)
     }
 
     /// 导出当前已授权的完整会话快照（含全部 DC 的 2048-bit `auth_key`），供独立多线程 TCP 连接池克隆复用
@@ -313,6 +498,7 @@ struct ConnectedClient {
     client: Client,
     runner_abort: AbortHandle,
     generation: u64,
+    account_user_id: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Drop for ConnectedClient {
@@ -388,14 +574,25 @@ pub struct LiveMtProtoManager {
     data_dir: PathBuf,
     compliance_mode: ComplianceMode,
     conn: AsyncMutex<Option<ConnectedClient>>,
+    auth_op_lock: AsyncMutex<()>,
+    accounts_lock: Mutex<()>,
+    slot_retired_flags: Mutex<HashMap<i64, Arc<std::sync::atomic::AtomicBool>>>,
+    slot_io_lock: Arc<Mutex<()>>,
+    cache_epoch_lock: Mutex<()>,
+    account_epoch: AtomicU64,
     next_conn_gen: AtomicU64,
+    min_valid_conn_gen: AtomicU64,
     connect_req_seq: AtomicU64,
     committed_req_seq: AtomicU64,
-    pending_phone_token: AsyncMutex<Option<LoginToken>>,
-    pending_2fa_token: AsyncMutex<Option<PasswordToken>>,
+    pending_phone_token: AsyncMutex<Option<(u64, LoginToken)>>,
+    pending_2fa_token: AsyncMutex<Option<(u64, PasswordToken)>>,
     live_docs: Mutex<HashMap<MediaId, Document>>,
+    live_photos: Mutex<HashMap<MediaId, Photo>>,
     desc_meta: Mutex<HashMap<MediaId, (String, i64, u64)>>,
     live_doc_order: Mutex<VecDeque<MediaId>>,
+    photo_bytes_cache: Mutex<HashMap<MediaId, Bytes>>,
+    photo_cache_order: Mutex<VecDeque<MediaId>>,
+    photo_fetch_locks: Mutex<HashMap<MediaId, Arc<AsyncMutex<()>>>>,
     custom_paths: Mutex<HashMap<MediaId, (PathBuf, String)>>,
     known_partials: Mutex<HashMap<MediaId, (PathBuf, PathBuf)>>,
     completed_registry: Mutex<HashMap<PathBuf, (String, i64)>>,
@@ -426,14 +623,25 @@ impl LiveMtProtoManager {
             data_dir: dir,
             compliance_mode,
             conn: AsyncMutex::new(None),
+            auth_op_lock: AsyncMutex::new(()),
+            accounts_lock: Mutex::new(()),
+            slot_retired_flags: Mutex::new(HashMap::new()),
+            slot_io_lock: Arc::new(Mutex::new(())),
+            cache_epoch_lock: Mutex::new(()),
+            account_epoch: AtomicU64::new(1),
             next_conn_gen: AtomicU64::new(1),
+            min_valid_conn_gen: AtomicU64::new(1),
             connect_req_seq: AtomicU64::new(0),
             committed_req_seq: AtomicU64::new(0),
             pending_phone_token: AsyncMutex::new(None),
             pending_2fa_token: AsyncMutex::new(None),
             live_docs: Mutex::new(HashMap::new()),
+            live_photos: Mutex::new(HashMap::new()),
             desc_meta: Mutex::new(HashMap::new()),
             live_doc_order: Mutex::new(VecDeque::new()),
+            photo_bytes_cache: Mutex::new(HashMap::new()),
+            photo_cache_order: Mutex::new(VecDeque::new()),
+            photo_fetch_locks: Mutex::new(HashMap::new()),
             custom_paths: Mutex::new(HashMap::new()),
             known_partials: Mutex::new(HashMap::new()),
             completed_registry: Mutex::new(initial_completed),
@@ -473,7 +681,251 @@ impl LiveMtProtoManager {
     }
 
     fn session_path(&self) -> PathBuf {
-        self.data_dir.join("mtproto_session.json")
+        self.data_dir.join(LEGACY_SESSION_FILE)
+    }
+
+    fn staging_session_path(&self) -> PathBuf {
+        self.data_dir.join(STAGING_SESSION_FILE)
+    }
+
+    fn accounts_index_path(&self) -> PathBuf {
+        self.data_dir.join(ACCOUNTS_INDEX_FILE)
+    }
+
+    fn try_load_accounts_index_locked(&self) -> Result<SavedTelegramAccountsIndex, String> {
+        let p = self.accounts_index_path();
+        match std::fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SavedTelegramAccountsIndex::default());
+            }
+            Err(e) => return Err(format!("访问多账号索引失败: {e}")),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err("多账号索引路径异常（拒绝符号链接或非普通文件）".into());
+            }
+            Ok(_) => {}
+        }
+        let raw = core_ports::fs_persist::read_and_upgrade_protected_secret_bytes(&p)
+            .map_err(|e| format!("读取/解密多账号索引失败（已保留现有会话）: {e}"))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| format!("解析多账号索引失败（已保留现有会话）: {e}"))
+    }
+
+    fn save_accounts_index_locked(&self, idx: &SavedTelegramAccountsIndex) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(idx).map_err(|e| e.to_string())?;
+        core_ports::fs_persist::write_protected_secret_bytes(&self.accounts_index_path(), &bytes)
+    }
+
+    fn valid_account_session_path(&self, account: &SavedTelegramAccount) -> Option<PathBuf> {
+        if account.user_id <= 0 || !is_valid_account_session_leaf(&account.session_file) {
+            return None;
+        }
+        let expected = account_session_leaf_name(account.user_id).ok()?;
+        if account.session_file != expected {
+            return None;
+        }
+        let p = self.data_dir.join(expected);
+        is_regular_non_symlink_file(&p).then_some(p)
+    }
+
+    fn fresh_slot_retired_flag(&self, user_id: i64) -> Arc<std::sync::atomic::AtomicBool> {
+        let mut map = lock_unpoisoned(&self.slot_retired_flags);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        map.insert(user_id, flag.clone());
+        flag
+    }
+
+    fn retire_slot_flag(&self, user_id: i64) {
+        let mut map = lock_unpoisoned(&self.slot_retired_flags);
+        if let Some(prev) = map.remove(&user_id) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn remove_account_slot_file(&self, user_id: i64) -> Result<(), String> {
+        let _io_guard = lock_unpoisoned(&self.slot_io_lock);
+        self.retire_slot_flag(user_id);
+        let leaf = account_session_leaf_name(user_id)?;
+        remove_non_symlink_file(&self.data_dir.join(leaf))
+    }
+
+    pub fn account_epoch(&self) -> u64 {
+        self.account_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn list_saved_accounts(&self) -> Vec<SavedTelegramAccount> {
+        let _g = lock_unpoisoned(&self.accounts_lock);
+        let Ok(idx) = self.try_load_accounts_index_locked() else {
+            return Vec::new();
+        };
+        let mut out: Vec<SavedTelegramAccount> = idx
+            .accounts
+            .into_iter()
+            .filter(|a| self.valid_account_session_path(a).is_some())
+            .collect();
+        out.sort_by(|a, b| {
+            b.last_active_unix
+                .cmp(&a.last_active_unix)
+                .then_with(|| a.user_id.cmp(&b.user_id))
+        });
+        out
+    }
+
+    pub fn active_home_dc(&self) -> u8 {
+        if let Ok(guard) = self.conn.try_lock() {
+            if let Some(ref c) = *guard {
+                if let Ok(dc) = c.session.home_dc_id() {
+                    if (1..=5).contains(&dc) {
+                        return dc as u8;
+                    }
+                }
+            }
+        }
+        let (active_dc, allow_legacy) = {
+            let _g = lock_unpoisoned(&self.accounts_lock);
+            match self.try_load_accounts_index_locked() {
+                Ok(idx) => (
+                    idx.active_user_id.and_then(|uid| {
+                        idx.accounts
+                            .iter()
+                            .find(|a| a.user_id == uid)
+                            .map(|a| a.home_dc)
+                    }),
+                    !idx.legacy_migrated && idx.accounts.is_empty(),
+                ),
+                Err(_) => (None, false),
+            }
+        };
+        if let Some(dc) = active_dc {
+            return dc.clamp(1, 5);
+        }
+        if allow_legacy && is_regular_non_symlink_file(&self.session_path()) {
+            if let Ok(raw) = core_ports::fs_persist::read_protected_secret_bytes(&self.session_path()) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if let Some(n) = val.get("home_dc").and_then(|v| v.as_u64()) {
+                        return (n as u8).clamp(1, 5);
+                    }
+                }
+            }
+        }
+        5
+    }
+
+    fn resolve_startup_session_path(&self) -> Result<(PathBuf, Option<i64>, bool), String> {
+        let _g = lock_unpoisoned(&self.accounts_lock);
+        let idx = self.try_load_accounts_index_locked()?;
+        if let Some(active_uid) = idx.active_user_id {
+            if let Some(acct) = idx.accounts.iter().find(|a| a.user_id == active_uid) {
+                if let Some(p) = self.valid_account_session_path(acct) {
+                    return Ok((p, Some(active_uid), false));
+                }
+            }
+        }
+        if idx.legacy_migrated || !idx.accounts.is_empty() {
+            return Ok((self.staging_session_path(), None, true));
+        }
+        Ok((self.session_path(), None, false))
+    }
+
+    fn upsert_account_index(
+        &self,
+        user_id: i64,
+        display_name: String,
+        username: Option<String>,
+        home_dc: u8,
+        session_file: String,
+    ) -> Result<(), String> {
+        let _g = lock_unpoisoned(&self.accounts_lock);
+        let mut idx = self.try_load_accounts_index_locked()?;
+        let entry = SavedTelegramAccount {
+            user_id,
+            display_name,
+            username,
+            home_dc: home_dc.clamp(1, 5),
+            session_file,
+            last_active_unix: unix_secs_now(),
+        };
+        if let Some(existing) = idx.accounts.iter_mut().find(|a| a.user_id == user_id) {
+            *existing = entry;
+        } else {
+            idx.accounts.push(entry);
+        }
+        idx.legacy_migrated = true;
+        idx.active_user_id = Some(user_id);
+        self.save_accounts_index_locked(&idx)
+    }
+
+    fn remove_account_from_index(
+        &self,
+        user_id: i64,
+        clear_active_if_none: bool,
+    ) -> Result<bool, String> {
+        let _g = lock_unpoisoned(&self.accounts_lock);
+        let mut idx = self.try_load_accounts_index_locked()?;
+        idx.accounts.retain(|a| a.user_id != user_id);
+        if idx.active_user_id == Some(user_id) || (clear_active_if_none && idx.accounts.is_empty()) {
+            idx.active_user_id = None;
+        }
+        let is_empty = idx.accounts.is_empty();
+        self.save_accounts_index_locked(&idx)?;
+        Ok(is_empty)
+    }
+
+    fn set_active_account_index(&self, active_user_id: Option<i64>) -> Result<(), String> {
+        let _g = lock_unpoisoned(&self.accounts_lock);
+        let mut idx = self.try_load_accounts_index_locked()?;
+        idx.active_user_id = active_user_id;
+        self.save_accounts_index_locked(&idx)
+    }
+
+    fn clear_ephemeral_account_caches(&self) {
+        let _epoch_guard = lock_unpoisoned(&self.cache_epoch_lock);
+        self.account_epoch.fetch_add(1, Ordering::SeqCst);
+        lock_unpoisoned(&self.live_docs).clear();
+        lock_unpoisoned(&self.live_photos).clear();
+        lock_unpoisoned(&self.photo_bytes_cache).clear();
+        lock_unpoisoned(&self.photo_cache_order).clear();
+        lock_unpoisoned(&self.desc_meta).clear();
+        lock_unpoisoned(&self.live_doc_order).clear();
+    }
+
+    async fn clear_auth_tokens_and_caches(&self) {
+        *self.pending_phone_token.lock().await = None;
+        *self.pending_2fa_token.lock().await = None;
+        self.clear_ephemeral_account_caches();
+    }
+
+    async fn record_authorized_session(
+        &self,
+        session: &Arc<PersistentFileSession>,
+        acct_uid_slot: &Arc<std::sync::atomic::AtomicI64>,
+        user_id: i64,
+        display_name: String,
+        username: Option<String>,
+    ) -> Result<(), String> {
+        let home_dc = session.home_dc_id().unwrap_or(5).clamp(1, 5) as u8;
+        let leaf = account_session_leaf_name(user_id)?;
+        let target_path = self.data_dir.join(&leaf);
+        let prev_path = session.current_path();
+        let sess_clone = session.clone();
+        let target_clone = target_path.clone();
+        let slot_flag = self.fresh_slot_retired_flag(user_id);
+        session.attach_external_retired(slot_flag);
+        tokio::task::spawn_blocking(move || sess_clone.rebind_path_and_flush(target_clone))
+            .await
+            .map_err(|e| format!("持久化 Telegram 会话线程异常: {e}"))??;
+        self.upsert_account_index(user_id, display_name, username, home_dc, leaf)?;
+        acct_uid_slot.store(user_id, Ordering::SeqCst);
+        if prev_path != target_path
+            && prev_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == LEGACY_SESSION_FILE || n == STAGING_SESSION_FILE)
+        {
+            if let Err(e) = remove_non_symlink_file(&prev_path) {
+                tracing::warn!("清理旧临时会话文件失败: {e}");
+            }
+        }
+        Ok(())
     }
 
     pub fn load_saved_config(&self) -> Option<SavedConnectionConfig> {
@@ -489,7 +941,20 @@ impl LiveMtProtoManager {
     /// 使用已保存的凭证自动重连并恢复登录态（应用启动时自动调用）
     pub async fn try_restore_saved_session(&self) -> Option<AuthState> {
         let cfg = self.load_saved_config()?;
-        if !self.session_path().exists() {
+        let has_saved = {
+            let _g = lock_unpoisoned(&self.accounts_lock);
+            let Ok(idx) = self.try_load_accounts_index_locked() else {
+                return None;
+            };
+            idx.active_user_id
+                .and_then(|uid| idx.accounts.iter().find(|a| a.user_id == uid))
+                .and_then(|a| self.valid_account_session_path(a))
+                .is_some()
+                || (!idx.legacy_migrated
+                    && idx.accounts.is_empty()
+                    && is_regular_non_symlink_file(&self.session_path()))
+        };
+        if !has_saved {
             return None;
         }
         self.connect_with_config(cfg).await.ok()
@@ -508,6 +973,7 @@ impl LiveMtProtoManager {
         if cfg.download_dir.trim().is_empty() {
             cfg.download_dir = SavedConnectionConfig::default_download_dir();
         }
+        let _op_guard = self.auth_op_lock.lock().await;
         let req_seq = self
             .connect_req_seq
             .fetch_add(1, Ordering::SeqCst)
@@ -522,7 +988,18 @@ impl LiveMtProtoManager {
         if let Some((prev_sess, (seq, bytes))) = prev_snap {
             let _ = tokio::task::spawn_blocking(move || prev_sess.flush_snapshot_bytes(seq, &bytes)).await;
         }
-        let session = Arc::new(PersistentFileSession::load_or_create(self.session_path()));
+
+        let (target_session_path, loaded_active_uid, is_fresh_staging) =
+            self.resolve_startup_session_path()?;
+        let session = if is_fresh_staging {
+            Arc::new(PersistentFileSession::new_empty(target_session_path))
+        } else if loaded_active_uid.is_some() {
+            Arc::new(PersistentFileSession::try_load_existing(target_session_path)?)
+        } else {
+            Arc::new(PersistentFileSession::load_or_create(target_session_path)?)
+        };
+        let loaded_had_auth_keys = session.has_dc_auth_keys();
+        session.attach_slot_io_lock(self.slot_io_lock.clone());
         let (client, runner_abort) = spawn_mtproto_pool(session.clone(), &cfg);
 
         // 校验连通性与当前会话是否已登录（12 秒超时保护，防止无代理卡死）
@@ -540,55 +1017,322 @@ impl LiveMtProtoManager {
             format!("连接 Telegram 失败: {e}（请检查 SOCKS5 代理端口是否开启）")
         })?;
 
+        let mut authorized_me: Option<(i64, String, Option<String>)> = None;
         let state = if auth_check {
             match client.get_me().await {
                 Ok(me) => {
-                    if let Some((seq, bytes)) = session.snapshot_for_persist() {
-                        let s_clone = session.clone();
-                        let _ = tokio::task::spawn_blocking(move || s_clone.flush_snapshot_bytes(seq, &bytes)).await;
+                    let uid = me.id().bare_id_unchecked();
+                    let dname = me.full_name();
+                    let uname = me.username().map(|s| s.to_string());
+                    if let Some(expected_uid) = loaded_active_uid {
+                        if uid != expected_uid {
+                            runner_abort.abort();
+                            return Err("账号槽位 UID 校验不一致，已中止连接以保护本地会话".into());
+                        }
                     }
+                    authorized_me = Some((uid, dname.clone(), uname.clone()));
                     AuthState::Authorized {
-                        user_id: me.id().bare_id_unchecked(),
-                        display_name: me.full_name(),
-                        username: me.username().map(|s| s.to_string()),
+                        user_id: uid,
+                        display_name: dname,
+                        username: uname,
                     }
                 }
-                Err(_) => AuthState::LoggedOut,
+                Err(err) if is_auth_revoked_rpc_error(&err) => AuthState::LoggedOut,
+                Err(err) => {
+                    runner_abort.abort();
+                    return Err(format!(
+                        "读取账号信息失败（网络或代理异常，本地会话已保留）: {err}"
+                    ));
+                }
             }
         } else {
             AuthState::LoggedOut
         };
 
-        let stale_committed = {
+        let acct_uid_slot = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        if let Some((uid, dname, uname)) = authorized_me {
+            if let Err(e) = self
+                .record_authorized_session(&session, &acct_uid_slot, uid, dname, uname)
+                .await
+            {
+                runner_abort.abort();
+                return Err(e);
+            }
+        } else if let Some(revoked_uid) = loaded_active_uid {
+            let staging_path = self.staging_session_path();
+            let sess_clone = session.clone();
+            let rebind_res = tokio::task::spawn_blocking(move || {
+                sess_clone.rebind_path_and_flush(staging_path)
+            })
+            .await
+            .map_err(|e| {
+                runner_abort.abort();
+                format!("隔离失效账号槽位线程异常: {e}")
+            })?;
+            if let Err(e) = rebind_res {
+                runner_abort.abort();
+                return Err(format!("未能将失效账号槽位隔离至独立会话，已中止连接: {e}"));
+            }
+            if loaded_had_auth_keys {
+                let _ = self.remove_account_from_index(revoked_uid, false);
+                if let Err(e) = self.remove_account_slot_file(revoked_uid) {
+                    tracing::warn!("清理失效账号槽位文件失败: {e}");
+                }
+            }
+        }
+
+        if let Err(e) = self.save_config(&cfg) {
+            runner_abort.abort();
+            return Err(e);
+        }
+
+        let prev_uid = {
             let mut guard = self.conn.lock().await;
-            let committed = self.committed_req_seq.load(Ordering::SeqCst);
-            if req_seq < committed {
-                true
-            } else {
-                self.committed_req_seq.store(req_seq, Ordering::SeqCst);
-                let gen = self.next_conn_gen.fetch_add(1, Ordering::Relaxed);
-                *guard = Some(ConnectedClient {
-                    config: cfg.clone(),
-                    session,
-                    client,
-                    runner_abort: runner_abort.clone(),
-                    generation: gen,
-                });
-                false
+            let prev = guard
+                .as_ref()
+                .map(|c| c.account_user_id.load(Ordering::SeqCst))
+                .unwrap_or(0);
+            self.committed_req_seq.fetch_max(req_seq, Ordering::SeqCst);
+            let gen = self.next_conn_gen.fetch_add(1, Ordering::Relaxed);
+            if prev != acct_uid_slot.load(Ordering::SeqCst)
+                || !matches!(state, AuthState::Authorized { .. })
+            {
+                self.min_valid_conn_gen.store(gen, Ordering::SeqCst);
+            }
+            *guard = Some(ConnectedClient {
+                config: cfg.clone(),
+                session,
+                client,
+                runner_abort,
+                generation: gen,
+                account_user_id: acct_uid_slot.clone(),
+            });
+            prev
+        };
+        let new_uid = acct_uid_slot.load(Ordering::SeqCst);
+        if prev_uid != new_uid || !matches!(state, AuthState::Authorized { .. }) {
+            self.clear_auth_tokens_and_caches().await;
+        }
+        Ok(state)
+    }
+
+    pub async fn begin_add_account(&self) -> Result<AuthState, String> {
+        let cfg = self
+            .load_saved_config()
+            .ok_or_else(|| "请先填写 API ID / API Hash 并连接配置".to_string())?;
+        let _op_guard = self.auth_op_lock.lock().await;
+        let req_seq = self
+            .connect_req_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+
+        let prev_snap = {
+            let guard = self.conn.lock().await;
+            guard
+                .as_ref()
+                .and_then(|c| c.session.snapshot_for_persist().map(|s| (c.session.clone(), s)))
+        };
+        if let Some((prev_sess, (seq, bytes))) = prev_snap {
+            let _ = tokio::task::spawn_blocking(move || prev_sess.flush_snapshot_bytes(seq, &bytes))
+                .await;
+        }
+
+        let staging_path = self.staging_session_path();
+        if let Err(e) = remove_non_symlink_file(&staging_path) {
+            tracing::warn!("清理旧 staging 会话文件失败: {e}");
+        }
+        let session = Arc::new(PersistentFileSession::new_empty(staging_path));
+        session.attach_slot_io_lock(self.slot_io_lock.clone());
+        let (client, runner_abort) = spawn_mtproto_pool(session.clone(), &cfg);
+        let acct_uid_slot = Arc::new(std::sync::atomic::AtomicI64::new(0));
+
+        if let Err(e) = self.set_active_account_index(None) {
+            runner_abort.abort();
+            return Err(e);
+        }
+        {
+            let mut guard = self.conn.lock().await;
+            self.committed_req_seq.fetch_max(req_seq, Ordering::SeqCst);
+            let gen = self.next_conn_gen.fetch_add(1, Ordering::Relaxed);
+            self.min_valid_conn_gen.store(gen, Ordering::SeqCst);
+            *guard = Some(ConnectedClient {
+                config: cfg,
+                session,
+                client,
+                runner_abort,
+                generation: gen,
+                account_user_id: acct_uid_slot,
+            });
+        }
+        self.clear_auth_tokens_and_caches().await;
+        Ok(AuthState::LoggedOut)
+    }
+
+    pub async fn switch_account(&self, target_user_id: i64) -> Result<AuthState, String> {
+        let leaf = account_session_leaf_name(target_user_id)?;
+        let _op_guard = self.auth_op_lock.lock().await;
+        let target_path = self.data_dir.join(&leaf);
+        {
+            let _g = lock_unpoisoned(&self.accounts_lock);
+            let idx = self.try_load_accounts_index_locked()?;
+            let exists = idx
+                .accounts
+                .iter()
+                .any(|a| a.user_id == target_user_id && a.session_file == leaf);
+            if !exists || !is_regular_non_symlink_file(&target_path) {
+                return Err("未找到该 Telegram 账号的本地会话文件，请重新登录添加".into());
+            }
+        }
+
+        let already_same = {
+            let guard = self.conn.lock().await;
+            guard.as_ref().and_then(|c| {
+                (!c.runner_abort.is_finished()
+                    && c.account_user_id.load(Ordering::SeqCst) == target_user_id)
+                    .then(|| c.client.clone())
+            })
+        };
+        if let Some(cli) = already_same {
+            if let Ok(me) = cli.get_me().await {
+                let actual_uid = me.id().bare_id_unchecked();
+                if actual_uid == target_user_id {
+                    return Ok(AuthState::Authorized {
+                        user_id: actual_uid,
+                        display_name: me.full_name(),
+                        username: me.username().map(|s| s.to_string()),
+                    });
+                }
+            }
+        }
+
+        let cfg = self
+            .load_saved_config()
+            .ok_or_else(|| "缺少 API ID / API Hash 配置，请先完成连接配置".to_string())?;
+        let req_seq = self
+            .connect_req_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+
+        let prev_snap = {
+            let guard = self.conn.lock().await;
+            guard
+                .as_ref()
+                .and_then(|c| c.session.snapshot_for_persist().map(|s| (c.session.clone(), s)))
+        };
+        if let Some((prev_sess, (seq, bytes))) = prev_snap {
+            let _ = tokio::task::spawn_blocking(move || prev_sess.flush_snapshot_bytes(seq, &bytes))
+                .await;
+        }
+
+        let session = Arc::new(PersistentFileSession::try_load_existing(&target_path)?);
+        let loaded_had_auth_keys = session.has_dc_auth_keys();
+        session.attach_slot_io_lock(self.slot_io_lock.clone());
+        let (client, runner_abort) = spawn_mtproto_pool(session.clone(), &cfg);
+
+        let auth_check = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            client.is_authorized(),
+        )
+        .await
+        .map_err(|_| {
+            runner_abort.abort();
+            "切换账号超时，请检查本机 SOCKS5 代理连接".to_string()
+        })?
+        .map_err(|e| {
+            runner_abort.abort();
+            format!("切换 Telegram 账号失败: {e}")
+        })?;
+
+        if !auth_check {
+            runner_abort.abort();
+            if loaded_had_auth_keys {
+                let _ = self.remove_account_from_index(target_user_id, false);
+                if let Err(e) = self.remove_account_slot_file(target_user_id) {
+                    tracing::warn!("清理过期账号槽位文件失败: {e}");
+                }
+            }
+            return Err("该 Telegram 账号会话已在手机端注销或过期，请重新扫码登录".into());
+        }
+
+        let me = match client.get_me().await {
+            Ok(m) => m,
+            Err(err) if is_auth_revoked_rpc_error(&err) => {
+                runner_abort.abort();
+                if loaded_had_auth_keys {
+                    let _ = self.remove_account_from_index(target_user_id, false);
+                    if let Err(e) = self.remove_account_slot_file(target_user_id) {
+                        tracing::warn!("清理被撤销账号槽位文件失败: {e}");
+                    }
+                }
+                return Err("该 Telegram 账号会话已被官方撤销或失效，请重新登录".into());
+            }
+            Err(e) => {
+                runner_abort.abort();
+                return Err(format!("读取切换目标账号信息失败（本地会话已保留）: {e}"));
             }
         };
-
-        if stale_committed {
+        let actual_uid = me.id().bare_id_unchecked();
+        if actual_uid != target_user_id {
             runner_abort.abort();
-            return Err("已有更新的连接请求完成，当前过时连接候选已自动中止".into());
+            return Err("目标槽位 UID 与账号索引不一致，已中止切换以保护本地会话".into());
         }
-        self.save_config(&cfg)?;
+        let dname = me.full_name();
+        let uname = me.username().map(|s| s.to_string());
+        let acct_uid_slot = Arc::new(std::sync::atomic::AtomicI64::new(0));
 
-        self.event_hub
-            .emit_immediate(EngineEvent::AuthStateChanged {
-                state: state.clone(),
+        if let Err(e) = self
+            .record_authorized_session(&session, &acct_uid_slot, actual_uid, dname.clone(), uname.clone())
+            .await
+        {
+            runner_abort.abort();
+            return Err(e);
+        }
+
+        {
+            let mut guard = self.conn.lock().await;
+            self.committed_req_seq.fetch_max(req_seq, Ordering::SeqCst);
+            let gen = self.next_conn_gen.fetch_add(1, Ordering::Relaxed);
+            self.min_valid_conn_gen.store(gen, Ordering::SeqCst);
+            *guard = Some(ConnectedClient {
+                config: cfg,
+                session,
+                client,
+                runner_abort,
+                generation: gen,
+                account_user_id: acct_uid_slot,
             });
-        Ok(state)
+        }
+        self.clear_auth_tokens_and_caches().await;
+        Ok(AuthState::Authorized {
+            user_id: actual_uid,
+            display_name: dname,
+            username: uname,
+        })
+    }
+
+    pub async fn remove_saved_account(
+        &self,
+        target_user_id: i64,
+    ) -> Result<(Option<AuthState>, bool), String> {
+        if target_user_id <= 0 {
+            return Err("无效的 Telegram 用户 ID".into());
+        }
+        let _op_guard = self.auth_op_lock.lock().await;
+        let is_active = {
+            let guard = self.conn.lock().await;
+            guard
+                .as_ref()
+                .is_some_and(|c| c.account_user_id.load(Ordering::SeqCst) == target_user_id)
+        };
+        if is_active {
+            return Ok((Some(self.logout_locked(Some(target_user_id)).await), true));
+        }
+        let is_empty = self.remove_account_from_index(target_user_id, true)?;
+        self.remove_account_slot_file(target_user_id)?;
+        if is_empty {
+            remove_non_symlink_file(&self.session_path())?;
+        }
+        Ok((None, false))
     }
 
     pub async fn is_connected(&self) -> bool {
@@ -605,6 +1349,11 @@ impl LiveMtProtoManager {
             let Some(existing) = guard.as_ref() else {
                 return Err(missing_err.to_string());
             };
+            if let Some(fg) = failed_gen {
+                if fg < self.min_valid_conn_gen.load(Ordering::SeqCst) {
+                    return Err("账号会话已切换或退出，已拒绝跨账号连接复用".into());
+                }
+            }
             let dead = existing.runner_abort.is_finished();
             let stale_gen = failed_gen.is_some_and(|fg| fg == existing.generation);
             if !dead && !stale_gen {
@@ -627,6 +1376,7 @@ impl LiveMtProtoManager {
             let flush_snap = old.session.snapshot_for_persist();
             let session = old.session.clone();
             let cfg = old.config.clone();
+            let account_user_id = old.account_user_id.clone();
             drop(old);
 
             let (new_client, new_abort) = spawn_mtproto_pool(session.clone(), &cfg);
@@ -637,6 +1387,7 @@ impl LiveMtProtoManager {
                 client: new_client.clone(),
                 runner_abort: new_abort,
                 generation: new_gen,
+                account_user_id,
             });
             (new_client, session, cfg, new_gen, flush_snap)
         };
@@ -652,7 +1403,7 @@ impl LiveMtProtoManager {
 
     /// 请求或轮询官方二维码登录状态 (`auth.exportLoginToken`)
     pub async fn export_or_poll_qr_login(&self) -> Result<AuthState, String> {
-        let (client, session, cfg, _gen) = self
+        let (client, session, cfg, conn_gen) = self
             .acquire_live_connection(None, "请先填写 API ID / API Hash 并点击连接")
             .await?;
         let api_id = cfg.api_id;
@@ -693,14 +1444,14 @@ impl LiveMtProtoManager {
                         &tl::functions::auth::ImportLoginToken { token: mig.token },
                     )
                     .await;
-                self.handle_post_qr_import(client, session, import_res).await
+                self.handle_post_qr_import(client, session, conn_gen, import_res).await
             }
             Ok(tl::enums::auth::LoginToken::Success(succ)) => {
-                self.finalize_authorization_enum(&client, &session, succ.authorization)
+                self.finalize_authorization_enum(&client, &session, conn_gen, succ.authorization)
                     .await
             }
             Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
-                self.transition_to_2fa(&client).await
+                self.transition_to_2fa(&client, conn_gen).await
             }
             Err(err) => Err(format!("获取二维码失败: {err}")),
         }
@@ -710,25 +1461,44 @@ impl LiveMtProtoManager {
         &self,
         client: Client,
         session: Arc<PersistentFileSession>,
+        conn_gen: u64,
         res: Result<tl::enums::auth::LoginToken, grammers_mtsender::InvocationError>,
     ) -> Result<AuthState, String> {
         match res {
             Ok(tl::enums::auth::LoginToken::Success(succ)) => {
-                self.finalize_authorization_enum(&client, &session, succ.authorization)
+                self.finalize_authorization_enum(&client, &session, conn_gen, succ.authorization)
                     .await
             }
             Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
-                self.transition_to_2fa(&client).await
+                self.transition_to_2fa(&client, conn_gen).await
             }
             Ok(_) => Err("二维码状态仍在同步，请稍候重试".into()),
             Err(e) => Err(format!("跨数据中心导入扫码登录失败: {e}")),
         }
     }
 
+    async fn current_account_uid_slot(
+        &self,
+        session: &Arc<PersistentFileSession>,
+        expected_gen: u64,
+    ) -> Option<Arc<std::sync::atomic::AtomicI64>> {
+        let guard = self.conn.lock().await;
+        guard
+            .as_ref()
+            .filter(|c| c.generation == expected_gen && Arc::ptr_eq(&c.session, session))
+            .map(|c| c.account_user_id.clone())
+    }
+
+    async fn is_generation_current(&self, expected_gen: u64) -> bool {
+        let guard = self.conn.lock().await;
+        guard.as_ref().is_some_and(|c| c.generation == expected_gen)
+    }
+
     async fn finalize_authorization_enum(
         &self,
         client: &Client,
         session: &Arc<PersistentFileSession>,
+        conn_gen: u64,
         auth_enum: tl::enums::auth::Authorization,
     ) -> Result<AuthState, String> {
         match auth_enum {
@@ -737,27 +1507,30 @@ impl LiveMtProtoManager {
                     .get_me()
                     .await
                     .map_err(|e| format!("读取用户信息失败: {e}"))?;
+                let uid = me.id().bare_id_unchecked();
+                let dname = me.full_name();
+                let uname = me.username().map(|s| s.to_string());
                 if let Ok(Some(pref)) = me.to_ref().await {
                     let _ = session
                         .cache_peer(PeerInfo::User {
-                            id: me.id().bare_id_unchecked(),
+                            id: uid,
                             auth: Some(pref.auth),
                             bot: Some(me.is_bot()),
                             is_self: Some(true),
                         })
                         .await;
                 }
-                session.flush_to_disk();
-                let state = AuthState::Authorized {
-                    user_id: me.id().bare_id_unchecked(),
-                    display_name: me.full_name(),
-                    username: me.username().map(|s| s.to_string()),
+                let _op_guard = self.auth_op_lock.lock().await;
+                let Some(slot) = self.current_account_uid_slot(session, conn_gen).await else {
+                    return Err("登录会话已被切换或注销，请重试".into());
                 };
-                self.event_hub
-                    .emit_immediate(EngineEvent::AuthStateChanged {
-                        state: state.clone(),
-                    });
-                Ok(state)
+                self.record_authorized_session(session, &slot, uid, dname.clone(), uname.clone())
+                    .await?;
+                Ok(AuthState::Authorized {
+                    user_id: uid,
+                    display_name: dname,
+                    username: uname,
+                })
             }
             tl::enums::auth::Authorization::SignUpRequired(_) => {
                 Err("该账号尚未注册，请先在官方手机端注册 Telegram".into())
@@ -765,7 +1538,7 @@ impl LiveMtProtoManager {
         }
     }
 
-    async fn transition_to_2fa(&self, client: &Client) -> Result<AuthState, String> {
+    async fn transition_to_2fa(&self, client: &Client, conn_gen: u64) -> Result<AuthState, String> {
         let pw_raw: tl::types::account::Password = client
             .invoke(&tl::functions::account::GetPassword {})
             .await
@@ -773,19 +1546,17 @@ impl LiveMtProtoManager {
             .into();
         let hint = pw_raw.hint.clone().unwrap_or_default();
         let token = PasswordToken::new(pw_raw);
-        *self.pending_2fa_token.lock().await = Some(token);
-
-        let state = AuthState::WaitingTwoFactorPassword { hint };
-        self.event_hub
-            .emit_immediate(EngineEvent::AuthStateChanged {
-                state: state.clone(),
-            });
-        Ok(state)
+        let _op_guard = self.auth_op_lock.lock().await;
+        if !self.is_generation_current(conn_gen).await {
+            return Err("登录会话已被切换或注销，请重试".into());
+        }
+        *self.pending_2fa_token.lock().await = Some((conn_gen, token));
+        Ok(AuthState::WaitingTwoFactorPassword { hint })
     }
 
     /// 发送手机号登录验证码
     pub async fn send_phone_code(&self, phone: &str) -> Result<AuthState, String> {
-        let (client, _session, cfg, _gen) = self
+        let (client, _session, cfg, conn_gen) = self
             .acquire_live_connection(None, "请先配置 API ID / API Hash 并连接")
             .await?;
         let api_hash = cfg.api_hash;
@@ -799,53 +1570,59 @@ impl LiveMtProtoManager {
         .map_err(|_| "发送验证码超时，请检查代理设置".to_string())?
         .map_err(|e| format!("发送验证码失败: {e}"))?;
 
-        *self.pending_phone_token.lock().await = Some(token);
-        let state = AuthState::WaitingVerificationCode {
+        let _op_guard = self.auth_op_lock.lock().await;
+        if !self.is_generation_current(conn_gen).await {
+            return Err("登录会话已被切换或注销，请重试".into());
+        }
+        *self.pending_phone_token.lock().await = Some((conn_gen, token));
+        Ok(AuthState::WaitingVerificationCode {
             phone_masked: clean_phone.to_string(),
-        };
-        self.event_hub
-            .emit_immediate(EngineEvent::AuthStateChanged {
-                state: state.clone(),
-            });
-        Ok(state)
+        })
     }
 
     /// 提交手机号收到的 5 位验证码
     pub async fn verify_phone_code(&self, code: &str) -> Result<AuthState, String> {
-        let (client, session, _cfg, _gen) =
-            self.acquire_live_connection(None, "未建立连接").await?;
+        let (client, session, _cfg, conn_gen) = self
+            .acquire_live_connection(None, "未建立连接")
+            .await?;
 
         let token_guard = self.pending_phone_token.lock().await;
-        let login_token = token_guard
+        let (tok_gen, login_token) = token_guard
             .as_ref()
             .ok_or_else(|| "请先点击发送验证码".to_string())?;
+        if *tok_gen != conn_gen {
+            return Err("登录会话已切换，请重新发送验证码".into());
+        }
 
         match client.sign_in(login_token, code.trim()).await {
             Ok(user) => {
                 drop(token_guard);
-                *self.pending_phone_token.lock().await = None;
-                session.flush_to_disk();
-                let state = AuthState::Authorized {
-                    user_id: user.id().bare_id_unchecked(),
-                    display_name: user.full_name(),
-                    username: user.username().map(|s| s.to_string()),
+                let uid = user.id().bare_id_unchecked();
+                let dname = user.full_name();
+                let uname = user.username().map(|s| s.to_string());
+                let _op_guard = self.auth_op_lock.lock().await;
+                let Some(slot) = self.current_account_uid_slot(&session, conn_gen).await else {
+                    return Err("登录会话已被切换或注销，请重试".into());
                 };
-                self.event_hub
-                    .emit_immediate(EngineEvent::AuthStateChanged {
-                        state: state.clone(),
-                    });
-                Ok(state)
+                *self.pending_phone_token.lock().await = None;
+                self.record_authorized_session(&session, &slot, uid, dname.clone(), uname.clone())
+                    .await?;
+                Ok(AuthState::Authorized {
+                    user_id: uid,
+                    display_name: dname,
+                    username: uname,
+                })
             }
             Err(SignInError::PasswordRequired(pw_tok)) => {
                 let hint = pw_tok.hint().unwrap_or("").to_string();
                 drop(token_guard);
-                *self.pending_2fa_token.lock().await = Some(pw_tok);
-                let state = AuthState::WaitingTwoFactorPassword { hint };
-                self.event_hub
-                    .emit_immediate(EngineEvent::AuthStateChanged {
-                        state: state.clone(),
-                    });
-                Ok(state)
+                let _op_guard = self.auth_op_lock.lock().await;
+                if !self.is_generation_current(conn_gen).await {
+                    return Err("登录会话已被切换或注销，请重试".into());
+                }
+                *self.pending_phone_token.lock().await = None;
+                *self.pending_2fa_token.lock().await = Some((conn_gen, pw_tok));
+                Ok(AuthState::WaitingTwoFactorPassword { hint })
             }
             Err(SignInError::InvalidCode) => Err("验证码错误或已失效，请核对后重试".into()),
             Err(other) => Err(format!("验证码登录失败: {other}")),
@@ -854,51 +1631,114 @@ impl LiveMtProtoManager {
 
     /// 提交两步验证密码 (SRP 2FA)
     pub async fn verify_2fa_password(&self, password: &str) -> Result<AuthState, String> {
-        let (client, session, _cfg, _gen) =
-            self.acquire_live_connection(None, "未建立连接").await?;
+        let (client, session, _cfg, conn_gen) = self
+            .acquire_live_connection(None, "未建立连接")
+            .await?;
 
-        let pw_tok = self
-            .pending_2fa_token
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| "当前没有待验证的 2FA 会话".to_string())?;
+        let pw_tok = {
+            let mut guard = self.pending_2fa_token.lock().await;
+            let (tok_gen, tok) = guard
+                .take()
+                .ok_or_else(|| "当前没有待验证的 2FA 会话".to_string())?;
+            if tok_gen != conn_gen {
+                return Err("登录会话已切换，请重新登录".into());
+            }
+            tok
+        };
 
         match client.check_password(pw_tok, password.as_bytes()).await {
             Ok(user) => {
-                session.flush_to_disk();
-                let state = AuthState::Authorized {
-                    user_id: user.id().bare_id_unchecked(),
-                    display_name: user.full_name(),
-                    username: user.username().map(|s| s.to_string()),
+                let uid = user.id().bare_id_unchecked();
+                let dname = user.full_name();
+                let uname = user.username().map(|s| s.to_string());
+                let _op_guard = self.auth_op_lock.lock().await;
+                let Some(slot) = self.current_account_uid_slot(&session, conn_gen).await else {
+                    return Err("登录会话已被切换或注销，请重试".into());
                 };
-                self.event_hub
-                    .emit_immediate(EngineEvent::AuthStateChanged {
-                        state: state.clone(),
-                    });
-                Ok(state)
+                self.record_authorized_session(&session, &slot, uid, dname.clone(), uname.clone())
+                    .await?;
+                Ok(AuthState::Authorized {
+                    user_id: uid,
+                    display_name: dname,
+                    username: uname,
+                })
             }
             Err(SignInError::InvalidPassword(returned_tok)) => {
-                // 归还令牌，允许用户重新输入密码而不必重新扫码/重发验证码
-                *self.pending_2fa_token.lock().await = Some(returned_tok);
+                let _op_guard = self.auth_op_lock.lock().await;
+                if self.is_generation_current(conn_gen).await {
+                    *self.pending_2fa_token.lock().await = Some((conn_gen, returned_tok));
+                }
                 Err("两步验证密码不正确，请重新输入".into())
             }
             Err(other) => Err(format!("两步验证失败: {other}")),
         }
     }
 
-    pub async fn logout(&self) -> AuthState {
-        let mut guard = self.conn.lock().await;
-        if let Some(conn) = guard.take() {
-            let _ = conn.client.sign_out().await;
-            conn.session.clear_disk();
+    async fn logout_locked(&self, expect_uid: Option<i64>) -> AuthState {
+        let req_seq = self
+            .connect_req_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let taken = {
+            let mut guard = self.conn.lock().await;
+            self.committed_req_seq.fetch_max(req_seq, Ordering::SeqCst);
+            let taken_inner = if let Some(expected) = expect_uid {
+                if !guard
+                    .as_ref()
+                    .is_some_and(|c| c.account_user_id.load(Ordering::SeqCst) == expected)
+                {
+                    None
+                } else {
+                    guard.take()
+                }
+            } else {
+                guard.take()
+            };
+            if taken_inner.is_some() {
+                let floor = self.next_conn_gen.load(Ordering::Relaxed);
+                self.min_valid_conn_gen.fetch_max(floor, Ordering::SeqCst);
+            }
+            taken_inner
+        };
+        if let Some(conn) = taken {
+            let uid = conn.account_user_id.load(Ordering::SeqCst);
+            if let Err(e) = conn.client.sign_out().await {
+                tracing::warn!("Telegram 服务端 sign_out 失败（仍将继续清理本地会话）: {e}");
+            }
+            if let Err(e) = conn.session.clear_disk() {
+                tracing::warn!("清理活跃会话磁盘文件失败: {e}");
+            }
+            if uid > 0 {
+                match self.remove_account_from_index(uid, true) {
+                    Ok(true) => {
+                        if let Err(e) = remove_non_symlink_file(&self.session_path()) {
+                            tracing::warn!("清理遗留 legacy 会话文件失败: {e}");
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("更新多账号索引失败: {e}"),
+                }
+                if let Err(e) = self.remove_account_slot_file(uid) {
+                    tracing::warn!("删除账号槽位文件失败: {e}");
+                }
+            } else if let Err(e) = self.set_active_account_index(None) {
+                tracing::warn!("清空活跃账号索引失败: {e}");
+            }
+        } else if expect_uid.is_none() {
+            if let Err(e) = self.set_active_account_index(None) {
+                tracing::warn!("清空活跃账号索引失败: {e}");
+            }
         }
-        let state = AuthState::LoggedOut;
-        self.event_hub
-            .emit_immediate(EngineEvent::AuthStateChanged {
-                state: state.clone(),
-            });
-        state
+        if let Err(e) = remove_non_symlink_file(&self.staging_session_path()) {
+            tracing::warn!("清理 staging 会话文件失败: {e}");
+        }
+        self.clear_auth_tokens_and_caches().await;
+        AuthState::LoggedOut
+    }
+
+    pub async fn logout(&self) -> AuthState {
+        let _op_guard = self.auth_op_lock.lock().await;
+        self.logout_locked(None).await
     }
 
     /// 解析真实 Telegram 公开链接、私密群链接 (`t.me/c/...`) 或 `Saved Messages`
@@ -907,14 +1747,23 @@ impl LiveMtProtoManager {
         link: &TelegramLink,
         raw_url: &str,
     ) -> Result<Vec<MediaDescriptor>, PortError> {
+        let start_epoch = self.account_epoch();
         let (client, session, _cfg, conn_gen) = self
             .acquire_live_connection(None, "请先打开账号窗口配置 API ID 并登录 Telegram")
             .await
             .map_err(PortError::AuthRequired)?;
 
-        match self.resolve_link_once(&client, &session, link, raw_url).await {
-            Ok(items) => Ok(items),
+        match self.resolve_link_once(&client, &session, link, raw_url, start_epoch).await {
+            Ok(items) => {
+                if self.account_epoch() != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已取消过期解析结果".into()));
+                }
+                Ok(items)
+            }
             Err(err) if is_dropped_runner_error(&err.to_string()) => {
+                if self.account_epoch() != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已中止旧会话重试".into()));
+                }
                 let (retry_client, retry_session, _cfg, _new_gen) = self
                     .acquire_live_connection(
                         Some(conn_gen),
@@ -922,8 +1771,16 @@ impl LiveMtProtoManager {
                     )
                     .await
                     .map_err(PortError::AuthRequired)?;
-                self.resolve_link_once(&retry_client, &retry_session, link, raw_url)
-                    .await
+                if self.account_epoch() != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已中止旧会话重试".into()));
+                }
+                let items = self
+                    .resolve_link_once(&retry_client, &retry_session, link, raw_url, start_epoch)
+                    .await?;
+                if self.account_epoch() != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已取消过期解析结果".into()));
+                }
+                Ok(items)
             }
             Err(err) => Err(err),
         }
@@ -935,6 +1792,7 @@ impl LiveMtProtoManager {
         session: &Arc<PersistentFileSession>,
         link: &TelegramLink,
         raw_url: &str,
+        expected_epoch: u64,
     ) -> Result<Vec<MediaDescriptor>, PortError> {
         let is_single = TelegramLink::is_single_query(raw_url);
         let mut results = Vec::new();
@@ -958,7 +1816,7 @@ impl LiveMtProtoManager {
                 {
                     scanned += 1;
                     if let Some(desc) =
-                        self.extract_video_from_message(&msg, "我的收藏夹 (Saved Messages)", false, "tg://saved")
+                        self.extract_video_from_message(&msg, "我的收藏夹 (Saved Messages)", false, "tg://saved", expected_epoch)
                     {
                         results.push(desc);
                         if results.len() >= *limit {
@@ -1006,6 +1864,7 @@ impl LiveMtProtoManager {
                             disc_noforwards,
                             raw_url,
                             &err_ctx,
+                            expected_epoch,
                         )
                         .await
                     {
@@ -1036,6 +1895,7 @@ impl LiveMtProtoManager {
                                         fresh_noforwards,
                                         raw_url,
                                         &err_ctx,
+                                        expected_epoch,
                                     )
                                     .await?
                                 } else {
@@ -1061,6 +1921,7 @@ impl LiveMtProtoManager {
                             chat_noforwards,
                             raw_url,
                             &format!("拉取消息 #{message_id} 失败"),
+                            expected_epoch,
                         )
                         .await?;
                 }
@@ -1106,6 +1967,7 @@ impl LiveMtProtoManager {
                             disc_noforwards,
                             raw_url,
                             &err_ctx,
+                            expected_epoch,
                         )
                         .await
                     {
@@ -1136,6 +1998,7 @@ impl LiveMtProtoManager {
                                         fresh_noforwards,
                                         raw_url,
                                         &err_ctx,
+                                        expected_epoch,
                                     )
                                     .await?
                                 } else {
@@ -1161,6 +2024,7 @@ impl LiveMtProtoManager {
                             chat_noforwards,
                             raw_url,
                             "拉取私密群消息失败",
+                            expected_epoch,
                         )
                         .await?;
                 }
@@ -1474,6 +2338,7 @@ impl LiveMtProtoManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_videos_for_target(
         &self,
         client: &Client,
@@ -1485,6 +2350,7 @@ impl LiveMtProtoManager {
         chat_noforwards: bool,
         raw_url: &str,
         err_context: &str,
+        expected_epoch: u64,
     ) -> Result<Vec<MediaDescriptor>, PortError> {
         let primary_msgs = client
             .get_messages_by_id(target_ref, &[target_msg_id])
@@ -1503,6 +2369,7 @@ impl LiveMtProtoManager {
                     source_label,
                     chat_noforwards,
                     raw_url,
+                    expected_epoch,
                 )
                 .into_iter()
                 .collect());
@@ -1547,6 +2414,7 @@ impl LiveMtProtoManager {
                         source_label,
                         chat_noforwards,
                         raw_url,
+                        expected_epoch,
                     )
                 });
             return Ok(single_desc.into_iter().collect());
@@ -1554,7 +2422,7 @@ impl LiveMtProtoManager {
 
         let video_candidates: Vec<&Message> = group_msgs
             .iter()
-            .filter(|m| is_video_message(m))
+            .filter(|m| is_supported_media_message(m))
             .collect();
         let multi = video_candidates.len() > 1;
         let mut out = Vec::with_capacity(video_candidates.len());
@@ -1574,11 +2442,63 @@ impl LiveMtProtoManager {
                 source_label,
                 chat_noforwards,
                 raw_url,
+                expected_epoch,
             ) {
                 out.push(desc);
             }
         }
         Ok(out)
+    }
+
+    fn touch_and_evict_media_lru(&self, media_id: &MediaId) {
+        let busy_ids: HashSet<MediaId> = lock_unpoisoned(&self.in_flight_paths)
+            .values()
+            .map(|(mid, _)| mid.clone())
+            .collect();
+        let mut order = lock_unpoisoned(&self.live_doc_order);
+        order.retain(|id| id != media_id);
+        order.push_back(media_id.clone());
+        let max_tries = order.len();
+        let mut tries = 0usize;
+        while order.len() > MAX_CACHED_LIVE_DOCS && tries < max_tries {
+            tries += 1;
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            if busy_ids.contains(&oldest) {
+                order.push_back(oldest);
+                continue;
+            }
+            lock_unpoisoned(&self.live_docs).remove(&oldest);
+            lock_unpoisoned(&self.live_photos).remove(&oldest);
+            lock_unpoisoned(&self.desc_meta).remove(&oldest);
+            lock_unpoisoned(&self.photo_bytes_cache).remove(&oldest);
+            lock_unpoisoned(&self.photo_cache_order).retain(|id| id != &oldest);
+        }
+    }
+
+    fn commit_extracted_live_media(
+        &self,
+        expected_epoch: u64,
+        media_id: &MediaId,
+        payload: ExtractedLiveMedia,
+        meta: (String, i64, u64),
+    ) -> bool {
+        let _epoch_guard = lock_unpoisoned(&self.cache_epoch_lock);
+        if self.account_epoch() != expected_epoch {
+            return false;
+        }
+        match payload {
+            ExtractedLiveMedia::Document(doc) => {
+                lock_unpoisoned(&self.live_docs).insert(media_id.clone(), doc);
+            }
+            ExtractedLiveMedia::Photo(photo) => {
+                lock_unpoisoned(&self.live_photos).insert(media_id.clone(), photo);
+            }
+        }
+        lock_unpoisoned(&self.desc_meta).insert(media_id.clone(), meta);
+        self.touch_and_evict_media_lru(media_id);
+        true
     }
 
     fn extract_video_from_message(
@@ -1587,8 +2507,16 @@ impl LiveMtProtoManager {
         source_label: &str,
         chat_noforwards: bool,
         raw_url: &str,
+        expected_epoch: u64,
     ) -> Option<MediaDescriptor> {
-        self.extract_video_from_message_with_caption(msg, None, source_label, chat_noforwards, raw_url)
+        self.extract_video_from_message_with_caption(
+            msg,
+            None,
+            source_label,
+            chat_noforwards,
+            raw_url,
+            expected_epoch,
+        )
     }
 
     fn extract_video_from_message_with_caption(
@@ -1598,100 +2526,173 @@ impl LiveMtProtoManager {
         source_label: &str,
         chat_noforwards: bool,
         raw_url: &str,
+        expected_epoch: u64,
     ) -> Option<MediaDescriptor> {
-        let Some(Media::Document(doc)) = msg.media() else {
-            return None;
-        };
-        let mime = doc.mime_type().unwrap_or("").to_string();
-        let fname = doc.name().unwrap_or("").to_string();
-        if !is_video_document(&doc) {
+        let (desc, payload, meta) = self.build_media_descriptor_without_cache(
+            msg,
+            fallback_caption,
+            source_label,
+            chat_noforwards,
+            raw_url,
+        )?;
+        if !self.commit_extracted_live_media(expected_epoch, &desc.media_id, payload, meta) {
             return None;
         }
+        Some(desc)
+    }
 
-        let msg_noforwards = matches!(&msg.raw, tl::enums::Message::Message(m) if m.noforwards);
-        let is_self_destructing = doc.raw.ttl_seconds.is_some();
-        let can_be_saved = !chat_noforwards && !msg_noforwards && !is_self_destructing;
-
-        let (w, h) = doc.resolution().unwrap_or((1920, 1080));
-        let dur = doc.duration().unwrap_or(0.0) as u32;
-        let size = doc.size().unwrap_or(0) as u64;
-        let dc_id = doc.dc_id().unwrap_or(5) as u8;
-
-        let media_id = MediaId(format!(
-            "tg:live_{}_{}_{}",
-            msg.peer_id().bare_id_unchecked(),
-            msg.id(),
-            doc.id()
-        ));
-
-        let caption = if !msg.text().trim().is_empty() {
-            msg.text()
-        } else {
-            fallback_caption.unwrap_or("")
-        };
-        let (title, safe_name) =
-            build_video_title_and_filename(caption, &fname, &mime, msg.id() as i64);
-
-        let busy_ids: HashSet<MediaId> = lock_unpoisoned(&self.in_flight_paths)
-            .values()
-            .map(|(mid, _)| mid.clone())
-            .collect();
-        lock_unpoisoned(&self.live_docs).insert(media_id.clone(), doc);
-        lock_unpoisoned(&self.desc_meta)
-            .insert(media_id.clone(), (safe_name.clone(), msg.id() as i64, size));
-        {
-            let mut order = lock_unpoisoned(&self.live_doc_order);
-            order.retain(|id| id != &media_id);
-            order.push_back(media_id.clone());
-            let max_tries = order.len();
-            let mut tries = 0usize;
-            while order.len() > MAX_CACHED_LIVE_DOCS && tries < max_tries {
-                tries += 1;
-                let Some(oldest) = order.pop_front() else {
-                    break;
-                };
-                if busy_ids.contains(&oldest) {
-                    order.push_back(oldest);
-                    continue;
+    fn build_media_descriptor_without_cache(
+        &self,
+        msg: &Message,
+        fallback_caption: Option<&str>,
+        source_label: &str,
+        chat_noforwards: bool,
+        raw_url: &str,
+    ) -> Option<(MediaDescriptor, ExtractedLiveMedia, (String, i64, u64))> {
+        match msg.media() {
+            Some(Media::Document(doc)) => {
+                let mime = doc.mime_type().unwrap_or("").to_string();
+                let fname = doc.name().unwrap_or("").to_string();
+                let is_vid = is_video_document(&doc);
+                let is_img = !is_vid && is_image_document(&doc);
+                if !is_vid && !is_img {
+                    return None;
                 }
-                lock_unpoisoned(&self.live_docs).remove(&oldest);
-                lock_unpoisoned(&self.desc_meta).remove(&oldest);
-            }
-        }
 
-        Some(MediaDescriptor {
-            media_id,
-            tdlib_file_id: msg.id(),
-            chat_id: msg.peer_id().bare_id_unchecked(),
-            message_id: msg.id() as i64,
-            title,
-            source_label: source_label.to_string(),
-            original_link: raw_url.to_string(),
-            video: VideoStreamMeta {
-                file_name: safe_name,
-                mime_type: if mime.is_empty() {
-                    "video/mp4".into()
+                let msg_noforwards = matches!(&msg.raw, tl::enums::Message::Message(m) if m.noforwards);
+                let is_self_destructing = doc.raw.ttl_seconds.is_some();
+                let can_be_saved = !chat_noforwards && !msg_noforwards && !is_self_destructing;
+
+                let (w, h) = doc
+                    .resolution()
+                    .unwrap_or(if is_img { (0, 0) } else { (1920, 1080) });
+                let dur = if is_img { 0 } else { doc.duration().unwrap_or(0.0) as u32 };
+                let size = doc.size().unwrap_or(0) as u64;
+                let dc_id = doc.dc_id().unwrap_or(5) as u8;
+
+                let media_id = MediaId(format!(
+                    "tg:live_{}_{}_{}",
+                    msg.peer_id().bare_id_unchecked(),
+                    msg.id(),
+                    doc.id()
+                ));
+
+                let caption = if !msg.text().trim().is_empty() {
+                    msg.text()
                 } else {
-                    mime.to_string()
-                },
-                file_size_bytes: size,
-                duration_secs: dur,
-                width: w.max(0) as u32,
-                height: h.max(0) as u32,
-                video_codec: "Telegram Stream".into(),
-                audio_codec: "AAC/Opus".into(),
-                supports_streaming: true,
-                dc_id,
-            },
-            protection: ProtectionPolicy {
-                user_has_view_permission: true,
-                can_be_saved,
-                chat_has_protected_content: chat_noforwards || msg_noforwards,
-                is_self_destructing,
-            },
-            media_album_id: msg.grouped_id(),
-            loopback_stream_url: None,
-        })
+                    fallback_caption.unwrap_or("")
+                };
+                let effective_mime = if is_img {
+                    infer_image_mime(&mime, &fname)
+                } else if mime.is_empty() {
+                    "video/mp4"
+                } else {
+                    mime.as_str()
+                };
+                let (title, safe_name) =
+                    build_video_title_and_filename(caption, &fname, effective_mime, msg.id() as i64);
+
+                let meta = (safe_name.clone(), msg.id() as i64, size);
+                let desc = MediaDescriptor {
+                    media_id,
+                    tdlib_file_id: msg.id(),
+                    chat_id: msg.peer_id().bare_id_unchecked(),
+                    message_id: msg.id() as i64,
+                    title,
+                    source_label: source_label.to_string(),
+                    original_link: raw_url.to_string(),
+                    video: VideoStreamMeta {
+                        file_name: safe_name,
+                        mime_type: effective_mime.to_string(),
+                        file_size_bytes: size,
+                        duration_secs: dur,
+                        width: w.max(0) as u32,
+                        height: h.max(0) as u32,
+                        video_codec: if is_img {
+                            image_codec_label(effective_mime).into()
+                        } else {
+                            "Telegram Stream".into()
+                        },
+                        audio_codec: if is_img {
+                            String::new()
+                        } else {
+                            "AAC/Opus".into()
+                        },
+                        supports_streaming: !is_img,
+                        dc_id,
+                    },
+                    protection: ProtectionPolicy {
+                        user_has_view_permission: true,
+                        can_be_saved,
+                        chat_has_protected_content: chat_noforwards || msg_noforwards,
+                        is_self_destructing,
+                    },
+                    media_album_id: msg.grouped_id(),
+                    loopback_stream_url: None,
+                };
+                Some((desc, ExtractedLiveMedia::Document(doc), meta))
+            }
+            Some(Media::Photo(photo)) => {
+                let msg_noforwards = matches!(&msg.raw, tl::enums::Message::Message(m) if m.noforwards);
+                let is_self_destructing = matches!(
+                    &msg.raw,
+                    tl::enums::Message::Message(m)
+                        if matches!(
+                            &m.media,
+                            Some(tl::enums::MessageMedia::Photo(pm)) if pm.ttl_seconds.is_some()
+                        )
+                );
+                let can_be_saved = !chat_noforwards && !msg_noforwards && !is_self_destructing;
+                let (w, h, est_size) = extract_photo_dimensions_and_size(&photo);
+                let dc_id = Downloadable::dc_id(&photo).unwrap_or(5) as u8;
+                let media_id = MediaId(format!(
+                    "tg:live_{}_{}_p{}",
+                    msg.peer_id().bare_id_unchecked(),
+                    msg.id(),
+                    photo.id()
+                ));
+                let caption = if !msg.text().trim().is_empty() {
+                    msg.text()
+                } else {
+                    fallback_caption.unwrap_or("")
+                };
+                let (title, safe_name) =
+                    build_video_title_and_filename(caption, "", "image/jpeg", msg.id() as i64);
+
+                let meta = (safe_name.clone(), msg.id() as i64, est_size);
+                let desc = MediaDescriptor {
+                    media_id,
+                    tdlib_file_id: msg.id(),
+                    chat_id: msg.peer_id().bare_id_unchecked(),
+                    message_id: msg.id() as i64,
+                    title,
+                    source_label: source_label.to_string(),
+                    original_link: raw_url.to_string(),
+                    video: VideoStreamMeta {
+                        file_name: safe_name,
+                        mime_type: "image/jpeg".into(),
+                        file_size_bytes: est_size,
+                        duration_secs: 0,
+                        width: w,
+                        height: h,
+                        video_codec: "JPEG".into(),
+                        audio_codec: String::new(),
+                        supports_streaming: false,
+                        dc_id,
+                    },
+                    protection: ProtectionPolicy {
+                        user_has_view_permission: true,
+                        can_be_saved,
+                        chat_has_protected_content: chat_noforwards || msg_noforwards,
+                        is_self_destructing,
+                    },
+                    media_album_id: msg.grouped_id(),
+                    loopback_stream_url: None,
+                };
+                Some((desc, ExtractedLiveMedia::Photo(photo), meta))
+            }
+            _ => None,
+        }
     }
 
     /// 列出当前已登录账号加入的频道/群组（首条固定为个人收藏夹，借鉴 tdl/tangyoha 群组扫描体验）
@@ -1781,7 +2782,7 @@ impl LiveMtProtoManager {
         Ok(out)
     }
 
-    /// 扫描指定群组/频道或收藏夹中的近期视频列表（支持按最小体积与关键词过滤）
+    #[allow(dead_code)]
     pub async fn scan_chat_videos(
         &self,
         chat_id: i64,
@@ -1789,36 +2790,78 @@ impl LiveMtProtoManager {
         min_size_bytes: u64,
         keyword: &str,
     ) -> Result<Vec<MediaDescriptor>, PortError> {
+        self.scan_chat_media(chat_id, limit, min_size_bytes, keyword, None)
+            .await
+    }
+
+    /// 扫描指定群组/频道或收藏夹中的近期媒体列表（支持按全部/视频/图片、最小体积与关键词过滤）
+    pub async fn scan_chat_media(
+        &self,
+        chat_id: i64,
+        limit: usize,
+        min_size_bytes: u64,
+        keyword: &str,
+        media_kind: Option<&str>,
+    ) -> Result<Vec<MediaDescriptor>, PortError> {
+        let start_epoch = self.account_epoch();
         let (client, session, _cfg, conn_gen) = self
-            .acquire_live_connection(None, "浏览群组视频需先扫码登录 Telegram")
+            .acquire_live_connection(None, "浏览群组媒体需先扫码登录 Telegram")
             .await
             .map_err(PortError::AuthRequired)?;
 
         match self
-            .scan_chat_videos_once(&client, &session, chat_id, limit, min_size_bytes, keyword)
+            .scan_chat_media_once(
+                &client,
+                &session,
+                chat_id,
+                limit,
+                min_size_bytes,
+                keyword,
+                media_kind,
+                start_epoch,
+            )
             .await
         {
-            Ok(items) => Ok(items),
+            Ok(items) => {
+                if self.account_epoch() != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已取消过期群组扫描结果".into()));
+                }
+                Ok(items)
+            }
             Err(err) if is_dropped_runner_error(&err.to_string()) => {
+                if self.account_epoch() != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已中止旧会话重试".into()));
+                }
                 let (retry_client, retry_session, _cfg, _new_gen) = self
-                    .acquire_live_connection(Some(conn_gen), "浏览群组视频需先扫码登录 Telegram")
+                    .acquire_live_connection(Some(conn_gen), "浏览群组媒体需先扫码登录 Telegram")
                     .await
                     .map_err(PortError::AuthRequired)?;
-                self.scan_chat_videos_once(
-                    &retry_client,
-                    &retry_session,
-                    chat_id,
-                    limit,
-                    min_size_bytes,
-                    keyword,
-                )
-                .await
+                if self.account_epoch() != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已中止旧会话重试".into()));
+                }
+                let items = self
+                    .scan_chat_media_once(
+                        &retry_client,
+                        &retry_session,
+                        chat_id,
+                        limit,
+                        min_size_bytes,
+                        keyword,
+                        media_kind,
+                        start_epoch,
+                    )
+                    .await?;
+                if self.account_epoch() != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已取消过期群组扫描结果".into()));
+                }
+                Ok(items)
             }
             Err(err) => Err(err),
         }
     }
 
-    async fn scan_chat_videos_once(
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_chat_media_once(
         &self,
         client: &Client,
         session: &Arc<PersistentFileSession>,
@@ -1826,8 +2869,9 @@ impl LiveMtProtoManager {
         limit: usize,
         min_size_bytes: u64,
         keyword: &str,
+        media_kind: Option<&str>,
+        expected_epoch: u64,
     ) -> Result<Vec<MediaDescriptor>, PortError> {
-
         let cap = limit.clamp(1, 200);
         let max_scan = (cap * 6).clamp(80, 600);
         let kw = keyword.trim().to_lowercase();
@@ -1848,20 +2892,25 @@ impl LiveMtProtoManager {
             while let Some(msg) = iter
                 .next()
                 .await
-                .map_err(|e| PortError::Engine(format!("扫描收藏夹视频失败: {e}")))?
+                .map_err(|e| PortError::Engine(format!("扫描收藏夹媒体失败: {e}")))?
             {
                 scanned += 1;
-                if let Some(desc) = self.extract_video_from_message(
+                if let Some((desc, payload, meta)) = self.build_media_descriptor_without_cache(
                     &msg,
+                    None,
                     "我的收藏夹 (Saved Messages)",
                     false,
                     "tg://saved",
                 ) {
-                    if desc.video.file_size_bytes >= min_size_bytes
+                    if matches_media_kind(&desc, media_kind)
+                        && (media_kind == Some("image") || desc.video.file_size_bytes >= min_size_bytes)
                         && (kw.is_empty()
                             || desc.title.to_lowercase().contains(&kw)
                             || desc.video.file_name.to_lowercase().contains(&kw))
                     {
+                        if !self.commit_extracted_live_media(expected_epoch, &desc.media_id, payload, meta) {
+                            return Err(PortError::Engine("账号已切换或退出，已取消过期群组扫描结果".into()));
+                        }
                         results.push(desc);
                         if results.len() >= cap {
                             break;
@@ -1899,7 +2948,7 @@ impl LiveMtProtoManager {
         while let Some(msg) = iter
             .next()
             .await
-            .map_err(|e| PortError::Engine(format!("扫描群组历史视频失败: {e}")))?
+            .map_err(|e| PortError::Engine(format!("扫描群组历史媒体失败: {e}")))?
         {
             scanned += 1;
             let msg_link = if let Some(ref uname) = username {
@@ -1907,14 +2956,22 @@ impl LiveMtProtoManager {
             } else {
                 format!("https://t.me/c/{chat_id}/{}", msg.id())
             };
-            if let Some(desc) =
-                self.extract_video_from_message(&msg, &source_label, chat_noforwards, &msg_link)
-            {
-                if desc.video.file_size_bytes >= min_size_bytes
+            if let Some((desc, payload, meta)) = self.build_media_descriptor_without_cache(
+                &msg,
+                None,
+                &source_label,
+                chat_noforwards,
+                &msg_link,
+            ) {
+                if matches_media_kind(&desc, media_kind)
+                    && (media_kind == Some("image") || desc.video.file_size_bytes >= min_size_bytes)
                     && (kw.is_empty()
                         || desc.title.to_lowercase().contains(&kw)
                         || desc.video.file_name.to_lowercase().contains(&kw))
                 {
+                    if !self.commit_extracted_live_media(expected_epoch, &desc.media_id, payload, meta) {
+                        return Err(PortError::Engine("账号已切换或退出，已取消过期群组扫描结果".into()));
+                    }
                     results.push(desc);
                     if results.len() >= cap {
                         break;
@@ -1930,6 +2987,136 @@ impl LiveMtProtoManager {
 
     pub fn has_live_document(&self, media_id: &MediaId) -> bool {
         lock_unpoisoned(&self.live_docs).contains_key(media_id)
+            || lock_unpoisoned(&self.live_photos).contains_key(media_id)
+    }
+
+    pub fn is_live_photo(&self, media_id: &MediaId) -> bool {
+        lock_unpoisoned(&self.live_photos).contains_key(media_id)
+    }
+
+    fn cache_photo_bytes(&self, media_id: &MediaId, bytes: Bytes) {
+        if bytes.is_empty() || bytes.len() > MAX_PHOTO_CACHE_BYTES {
+            return;
+        }
+        let mut cache = lock_unpoisoned(&self.photo_bytes_cache);
+        let mut order = lock_unpoisoned(&self.photo_cache_order);
+        order.retain(|id| id != media_id);
+        order.push_back(media_id.clone());
+        cache.insert(media_id.clone(), bytes);
+
+        let mut total_bytes: usize = cache.values().map(|b| b.len()).sum();
+        while cache.len() > MAX_CACHED_PHOTOS || total_bytes > MAX_PHOTO_CACHE_BYTES {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            if &oldest == media_id && cache.len() == 1 {
+                order.push_back(oldest);
+                break;
+            }
+            if let Some(removed) = cache.remove(&oldest) {
+                total_bytes = total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn cache_photo_bytes_if_epoch(&self, expected_epoch: u64, media_id: &MediaId, bytes: Bytes) {
+        let _epoch_guard = lock_unpoisoned(&self.cache_epoch_lock);
+        if self.account_epoch() != expected_epoch {
+            return;
+        }
+        self.cache_photo_bytes(media_id, bytes);
+    }
+
+    pub async fn fetch_photo_full_bytes(&self, media_id: &MediaId) -> Result<Bytes, PortError> {
+        let start_epoch = {
+            let _epoch_guard = lock_unpoisoned(&self.cache_epoch_lock);
+            let ep = self.account_epoch();
+            let hit = lock_unpoisoned(&self.photo_bytes_cache)
+                .get(media_id)
+                .cloned();
+            if let Some(bytes) = hit {
+                let mut order = lock_unpoisoned(&self.photo_cache_order);
+                order.retain(|id| id != media_id);
+                order.push_back(media_id.clone());
+                return Ok(bytes);
+            }
+            ep
+        };
+
+        struct PhotoLockPruneGuard<'a> {
+            map: &'a Mutex<HashMap<MediaId, Arc<AsyncMutex<()>>>>,
+            media_id: MediaId,
+            arc: Arc<AsyncMutex<()>>,
+        }
+        impl Drop for PhotoLockPruneGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.map.lock() {
+                    let is_same = g
+                        .get(&self.media_id)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.arc));
+                    if is_same && Arc::strong_count(&self.arc) == 2 && self.arc.try_lock().is_ok() {
+                        g.remove(&self.media_id);
+                    }
+                }
+            }
+        }
+        let lock_prune = PhotoLockPruneGuard {
+            map: &self.photo_fetch_locks,
+            media_id: media_id.clone(),
+            arc: {
+                let mut locks = lock_unpoisoned(&self.photo_fetch_locks);
+                locks
+                    .entry(media_id.clone())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                    .clone()
+            },
+        };
+        let _flight_guard = lock_prune.arc.lock().await;
+
+        let photo = {
+            let _epoch_guard = lock_unpoisoned(&self.cache_epoch_lock);
+            if self.account_epoch() != start_epoch {
+                return Err(PortError::Engine("账号已切换，已取消过期图片读取".into()));
+            }
+            let hit = lock_unpoisoned(&self.photo_bytes_cache)
+                .get(media_id)
+                .cloned();
+            if let Some(bytes) = hit {
+                let mut order = lock_unpoisoned(&self.photo_cache_order);
+                order.retain(|id| id != media_id);
+                order.push_back(media_id.clone());
+                return Ok(bytes);
+            }
+            lock_unpoisoned(&self.live_photos)
+                .get(media_id)
+                .cloned()
+                .ok_or_else(|| {
+                    PortError::NotFound(format!("媒体 {} 缓存已释放，请重新解析链接后再试", media_id.0))
+                })?
+        };
+        let (client, _session, _cfg, conn_gen) = self
+            .acquire_live_connection(None, "MTProto 未连接")
+            .await
+            .map_err(PortError::AuthRequired)?;
+        let full = match download_whole_downloadable(&client, &photo, 32 * 1024 * 1024).await {
+            Ok(v) => v,
+            Err(e) if is_dropped_runner_error(&e) => {
+                let (retry_client, _, _, _) = self
+                    .acquire_live_connection(Some(conn_gen), "MTProto 未连接")
+                    .await
+                    .map_err(PortError::AuthRequired)?;
+                download_whole_downloadable(&retry_client, &photo, 32 * 1024 * 1024)
+                    .await
+                    .map_err(|re| PortError::Engine(format!("MTProto 图片读取失败: {re}")))?
+            }
+            Err(e) => return Err(PortError::Engine(format!("MTProto 图片读取失败: {e}"))),
+        };
+        if full.is_empty() {
+            return Err(PortError::Engine("MTProto 返回空图片数据".into()));
+        }
+        let bytes = Bytes::from(full);
+        self.cache_photo_bytes_if_epoch(start_epoch, media_id, bytes.clone());
+        Ok(bytes)
     }
 
     pub fn get_media_total_size(&self, media_id: &MediaId) -> Option<u64> {
@@ -1938,16 +3125,20 @@ impl LiveMtProtoManager {
             .map(|(_, _, sz)| *sz)
     }
 
-    /// 优先拉取 Telegram MTProto 视频高清封面 (`video_cover`) 与缩略图 (`Document.thumbs`)，
-    /// 支持无需完整下载视频即秒级显示缩略图；无外网缩略图尺寸时自动回退内嵌 `Cached`/`Stripped` JPEG。
+    /// 优先拉取 Telegram MTProto 视频/图片缩略图与高清原图回退。
     pub async fn fetch_document_thumbnail(
         &self,
         media_id: &MediaId,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        let doc = lock_unpoisoned(&self.live_docs).get(media_id).cloned();
-        let Some(doc) = doc else {
-            return Ok(None);
+        let doc_opt = lock_unpoisoned(&self.live_docs).get(media_id).cloned();
+        let photo_opt = if doc_opt.is_none() {
+            lock_unpoisoned(&self.live_photos).get(media_id).cloned()
+        } else {
+            None
         };
+        if doc_opt.is_none() && photo_opt.is_none() {
+            return Ok(None);
+        }
 
         let client = self
             .acquire_live_connection(None, "")
@@ -1955,6 +3146,29 @@ impl LiveMtProtoManager {
             .ok()
             .map(|(cli, _, _, _)| cli);
 
+        if let Some(photo) = photo_opt {
+            let thumbs = photo.thumbs();
+            if let (Some(cli), Some(remote)) = (client.as_ref(), pick_best_remote_thumb(&thumbs)) {
+                if let Some(bytes) =
+                    download_photo_size(cli, remote, Downloadable::dc_id(&photo)).await
+                {
+                    return Ok(Some(bytes));
+                }
+            }
+            if let Some(bytes) = extract_inline_thumb(&thumbs) {
+                return Ok(Some(bytes));
+            }
+            if let Some(cli) = client.as_ref() {
+                if let Ok(bytes) = download_whole_downloadable(cli, &photo, 8 * 1024 * 1024).await {
+                    if is_valid_image_bytes(&bytes) {
+                        return Ok(Some(bytes));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        let doc = doc_opt.expect("checked above");
         let mut inline_fallback: Option<Vec<u8>> = None;
 
         // 优先级 1：Telegram 视频自定义高清封面 (`MessageMediaDocument.video_cover`)
@@ -1972,7 +3186,7 @@ impl LiveMtProtoManager {
             inline_fallback = extract_inline_thumb(&cover_thumbs);
         }
 
-        // 优先级 2：视频文档自身携带的 `Document.thumbs`（优先拉取远端清晰缩略图）
+        // 优先级 2：文档自身携带的 `Document.thumbs`（优先拉取远端清晰缩略图）
         let doc_thumbs = doc.thumbs();
         if let (Some(cli), Some(remote)) = (client.as_ref(), pick_best_remote_thumb(&doc_thumbs))
         {
@@ -1985,6 +3199,18 @@ impl LiveMtProtoManager {
 
         if let Some(bytes) = extract_inline_thumb(&doc_thumbs) {
             return Ok(Some(bytes));
+        }
+
+        if is_image_document(&doc) {
+            if let Some(cli) = client.as_ref() {
+                if doc.size().unwrap_or(0) <= 6 * 1024 * 1024 {
+                    if let Ok(bytes) = download_whole_downloadable(cli, &doc, 6 * 1024 * 1024).await {
+                        if is_valid_image_bytes(&bytes) {
+                            return Ok(Some(bytes));
+                        }
+                    }
+                }
+            }
         }
 
         Ok(inline_fallback)
@@ -2038,6 +3264,17 @@ impl LiveMtProtoManager {
                     return Ok(local_bytes);
                 }
             }
+        }
+
+        let has_photo = lock_unpoisoned(&self.live_photos).contains_key(media_id);
+        if doc_opt.is_none() && has_photo {
+            let full = self.fetch_photo_full_bytes(media_id).await?;
+            let start = (slab_index as usize).saturating_mul(512 * 1024);
+            if start >= full.len() {
+                return Ok(Bytes::new());
+            }
+            let end = (start + 512 * 1024).min(full.len());
+            return Ok(full.slice(start..end));
         }
 
         let doc = doc_opt.ok_or_else(|| {
@@ -2116,18 +3353,17 @@ impl LiveMtProtoManager {
             .unwrap_or_else(|| desc.video.file_name.clone());
         let effective_file_name = sanitize_download_leaf_name(&raw_effective_file_name)?;
 
-        let doc = lock_unpoisoned(&self.live_docs)
-            .get(&desc.media_id)
-            .cloned()
-            .ok_or_else(|| PortError::NotFound("请先解析真实 Telegram 视频链接后再下载".into()))?;
+        let doc_opt = lock_unpoisoned(&self.live_docs).get(&desc.media_id).cloned();
+        let photo_opt = if doc_opt.is_none() {
+            lock_unpoisoned(&self.live_photos).get(&desc.media_id).cloned()
+        } else {
+            None
+        };
+        if doc_opt.is_none() && photo_opt.is_none() {
+            return Err(PortError::NotFound("请先解析真实 Telegram 媒体链接后再下载".into()));
+        }
 
-        std::fs::create_dir_all(&out_dir)
-            .map_err(|e| PortError::Engine(format!("无法创建下载目录: {e}")))?;
-        let total = desc.video.file_size_bytes.max(1);
-        let doc_id = doc.id();
-        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
-
-        // 同一 media_id 串行化运行所有权 + 消除多余局部变量强引用确保空闲锁可靠回收（修复 P1-09 & 新 P2）
+        // 同一 media_id 串行化运行所有权 + 消除多余局部变量强引用确保空闲锁可靠回收（修复 P1-09 & 新 P2 & P1-4 图片）
         struct MediaLockPruneGuard<'a> {
             map: &'a Mutex<HashMap<MediaId, Arc<AsyncMutex<()>>>>,
             media_id: MediaId,
@@ -2159,10 +3395,37 @@ impl LiveMtProtoManager {
         let _per_media_guard = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => {
-                return Err(PortError::Engine("任务已取消或暂停".into()));
+                return Err(PortError::Engine(if delete_partial_on_cancel.load(Ordering::Relaxed) {
+                    "已取消排队".into()
+                } else {
+                    "任务已暂停".into()
+                }));
             }
             g = media_lock_prune.arc.lock() => g,
         };
+
+        if let Some(photo) = photo_opt {
+            return self
+                .download_photo_to_disk(
+                    desc,
+                    photo,
+                    &out_dir,
+                    &effective_file_name,
+                    &mut client,
+                    &mut active_gen,
+                    cancel_token,
+                    delete_partial_on_cancel,
+                )
+                .await;
+        }
+        let doc = doc_opt
+            .ok_or_else(|| PortError::NotFound("请先解析真实 Telegram 媒体链接后再下载".into()))?;
+
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| PortError::Engine(format!("无法创建下载目录: {e}")))?;
+        let total = desc.video.file_size_bytes.max(1);
+        let doc_id = doc.id();
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
 
         let legacy_name = lock_unpoisoned(&self.desc_meta)
             .get(&desc.media_id)
@@ -3485,6 +4748,297 @@ fn is_video_doc_meta(mime: &str, fname: &str) -> bool {
         || lower_name.ends_with(".wmv")
 }
 
+fn is_image_doc_meta(mime: &str, fname: &str) -> bool {
+    let lower_mime = mime.trim().to_ascii_lowercase();
+    let lower_name = fname.trim().to_ascii_lowercase();
+    lower_mime.starts_with("image/")
+        || lower_name.ends_with(".jpg")
+        || lower_name.ends_with(".jpeg")
+        || lower_name.ends_with(".png")
+        || lower_name.ends_with(".webp")
+        || lower_name.ends_with(".bmp")
+        || lower_name.ends_with(".avif")
+        || lower_name.ends_with(".heic")
+        || lower_name.ends_with(".heif")
+}
+
+fn is_sticker_document(doc: &Document) -> bool {
+    matches!(
+        doc.raw.document.as_ref(),
+        Some(tl::enums::Document::Document(d))
+            if d.attributes
+                .iter()
+                .any(|attr| matches!(attr, tl::enums::DocumentAttribute::Sticker(_)))
+    )
+}
+
+fn is_image_document(doc: &Document) -> bool {
+    let mime = doc.mime_type().unwrap_or("");
+    let fname = doc.name().unwrap_or("");
+    if mime.eq_ignore_ascii_case("image/webp") && is_sticker_document(doc) {
+        return false;
+    }
+    if is_image_doc_meta(mime, fname) {
+        return true;
+    }
+    matches!(
+        doc.raw.document.as_ref(),
+        Some(tl::enums::Document::Document(d))
+            if d.attributes
+                .iter()
+                .any(|attr| matches!(attr, tl::enums::DocumentAttribute::ImageSize(_)))
+                && !d.attributes.iter().any(|attr| matches!(
+                    attr,
+                    tl::enums::DocumentAttribute::Video(_) | tl::enums::DocumentAttribute::Sticker(_)
+                ))
+    )
+}
+
+fn infer_image_mime(mime: &str, fname: &str) -> &'static str {
+    let lower_mime = mime.trim().to_ascii_lowercase();
+    match lower_mime.as_str() {
+        "image/png" => return "image/png",
+        "image/webp" => return "image/webp",
+        "image/gif" => return "image/gif",
+        "image/bmp" => return "image/bmp",
+        "image/avif" => return "image/avif",
+        "image/heic" | "image/heif" => return "image/heic",
+        "image/jpeg" | "image/jpg" => return "image/jpeg",
+        _ => {}
+    }
+    let lower_name = fname.trim().to_ascii_lowercase();
+    if lower_name.ends_with(".png") {
+        "image/png"
+    } else if lower_name.ends_with(".webp") {
+        "image/webp"
+    } else if lower_name.ends_with(".gif") {
+        "image/gif"
+    } else if lower_name.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower_name.ends_with(".avif") {
+        "image/avif"
+    } else if lower_name.ends_with(".heic") || lower_name.ends_with(".heif") {
+        "image/heic"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn image_codec_label(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/png" => "PNG",
+        "image/webp" => "WEBP",
+        "image/gif" => "GIF",
+        "image/bmp" => "BMP",
+        "image/avif" => "AVIF",
+        "image/heic" | "image/heif" => "HEIC",
+        _ => "JPEG",
+    }
+}
+
+fn matches_media_kind(desc: &MediaDescriptor, media_kind: Option<&str>) -> bool {
+    let is_img = desc.video.mime_type.to_ascii_lowercase().starts_with("image/");
+    match media_kind.map(str::trim) {
+        Some("video") => !is_img,
+        Some("image") => is_img,
+        _ => true,
+    }
+}
+
+fn extract_photo_dimensions_and_size(photo: &Photo) -> (u32, u32, u64) {
+    let mut best_w = 0u32;
+    let mut best_h = 0u32;
+    let mut best_size = 0u64;
+    for ps in photo.thumbs() {
+        match ps {
+            PhotoSize::Size(s) => {
+                let sz = s.size.max(0) as u64;
+                if sz >= best_size {
+                    best_size = sz;
+                    best_w = s.width.max(0) as u32;
+                    best_h = s.height.max(0) as u32;
+                }
+            }
+            PhotoSize::Progressive(p) => {
+                let sz = p.sizes.iter().copied().max().unwrap_or(0).max(0) as u64;
+                if sz >= best_size {
+                    best_size = sz;
+                    best_w = p.width.max(0) as u32;
+                    best_h = p.height.max(0) as u32;
+                }
+            }
+            PhotoSize::Cached(c) if best_w == 0 => {
+                best_w = c.width.max(0) as u32;
+                best_h = c.height.max(0) as u32;
+                best_size = c.bytes.len() as u64;
+            }
+            _ => {}
+        }
+    }
+    (best_w, best_h, best_size)
+}
+
+fn is_supported_media_message(msg: &Message) -> bool {
+    match msg.media() {
+        Some(Media::Document(doc)) => is_video_document(&doc) || is_image_document(&doc),
+        Some(Media::Photo(_)) => true,
+        _ => false,
+    }
+}
+
+async fn download_whole_downloadable<D: Downloadable>(
+    client: &Client,
+    target: &D,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut iter = client.iter_download(target).chunk_size(512 * 1024);
+    let mut out = Vec::new();
+    while let Some(chunk) = iter
+        .next()
+        .await
+        .map_err(|e| format!("拉取媒体字节失败: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("图片体积超出直接拉取限制".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+impl LiveMtProtoManager {
+    #[allow(clippy::too_many_arguments)]
+    async fn download_photo_to_disk(
+        &self,
+        desc: &MediaDescriptor,
+        photo: Photo,
+        out_dir: &Path,
+        effective_file_name: &str,
+        client: &mut Client,
+        active_gen: &mut u64,
+        cancel_token: CancellationToken,
+        delete_partial_on_cancel: Arc<AtomicBool>,
+    ) -> Result<PathBuf, PortError> {
+        std::fs::create_dir_all(out_dir)
+            .map_err(|e| PortError::Engine(format!("无法创建下载目录: {e}")))?;
+
+        let cancel_err = || {
+            PortError::Engine(if delete_partial_on_cancel.load(Ordering::Relaxed) {
+                "已取消排队".into()
+            } else {
+                "任务已暂停".into()
+            })
+        };
+
+        let _dl_permit = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(cancel_err()),
+            p = self.permit_pool.acquire() => p,
+        };
+        self.event_hub.record_progress(TransferProgress {
+            media_id: desc.media_id.clone(),
+            downloaded_bytes: 0,
+            total_bytes: desc.video.file_size_bytes,
+            speed_bps: 0,
+            phase: DownloadPhase::Downloading,
+            active_workers: 1,
+        });
+
+        let photo_id = photo.id();
+        let fut = download_whole_downloadable(client, &photo, 64 * 1024 * 1024);
+        let bytes = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(cancel_err()),
+            res = fut => match res {
+                Ok(b) => b,
+                Err(e) if is_dropped_runner_error(&e) => {
+                    let retry_conn = tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => return Err(cancel_err()),
+                        c = self.acquire_live_connection(Some(*active_gen), "请先连接并登录 Telegram") => {
+                            c.map_err(PortError::AuthRequired)?
+                        }
+                    };
+                    *client = retry_conn.0;
+                    *active_gen = retry_conn.3;
+                    let retry_fut = download_whole_downloadable(client, &photo, 64 * 1024 * 1024);
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => return Err(cancel_err()),
+                        r = retry_fut => r.map_err(PortError::Engine)?,
+                    }
+                }
+                Err(e) => return Err(PortError::Engine(e)),
+            },
+        };
+        if bytes.is_empty() {
+            return Err(PortError::Engine("MTProto 返回空图片数据".into()));
+        }
+
+        let target_path = out_dir.join(effective_file_name);
+        let stage_tmp = core_ports::fs_persist::next_unique_tmp_path(
+            &target_path,
+            &format!("tp_tgphoto_{}", desc.message_id.unsigned_abs()),
+        );
+        {
+            let write_res: Result<(), String> = async {
+                let mut file = tokio::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&stage_tmp)
+                    .await
+                    .map_err(|e| format!("无法创建图片临时文件: {e}"))?;
+                file.write_all(&bytes)
+                    .await
+                    .map_err(|e| format!("写入图片临时文件失败: {e}"))?;
+                file.flush()
+                    .await
+                    .map_err(|e| format!("图片刷盘失败: {e}"))?;
+                file.sync_all()
+                    .await
+                    .map_err(|e| format!("图片落盘同步失败: {e}"))?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = write_res {
+                let _ = tokio::fs::remove_file(&stage_tmp).await;
+                return Err(PortError::Engine(err));
+            }
+        }
+        let final_path =
+            match core_ports::fs_persist::atomic_publish_disambiguated(&stage_tmp, &target_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&stage_tmp).await;
+                    return Err(PortError::Engine(format!("保存图片失败: {e}")));
+                }
+            };
+        {
+            let _persist_guard = lock_unpoisoned(&self.completed_registry_persist_lock);
+            let snapshot = {
+                let mut reg = lock_unpoisoned(&self.completed_registry);
+                reg.insert(final_path.clone(), (desc.media_id.0.clone(), photo_id));
+                reg.clone()
+            };
+            save_completed_registry_to_disk(
+                &self.data_dir.join("mtproto_completed_index.json"),
+                &snapshot,
+            );
+        }
+
+        let total = bytes.len() as u64;
+        self.event_hub.record_progress(TransferProgress {
+            media_id: desc.media_id.clone(),
+            downloaded_bytes: total,
+            total_bytes: total,
+            speed_bps: 0,
+            phase: DownloadPhase::Completed,
+            active_workers: 0,
+        });
+        Ok(final_path)
+    }
+}
+
 fn is_video_document(doc: &Document) -> bool {
     let mime = doc.mime_type().unwrap_or("");
     let fname = doc.name().unwrap_or("");
@@ -3500,6 +5054,7 @@ fn is_video_document(doc: &Document) -> bool {
     )
 }
 
+#[allow(dead_code)]
 fn is_video_message(msg: &Message) -> bool {
     let Some(Media::Document(doc)) = msg.media() else {
         return false;
@@ -3547,6 +5102,14 @@ pub fn split_known_video_ext<'a>(file_name: &'a str, default_ext: &str) -> (&'a 
                     | "ogg"
                     | "opus"
                     | "gif"
+                    | "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "webp"
+                    | "bmp"
+                    | "avif"
+                    | "heic"
+                    | "heif"
             ) {
                 return (&file_name[..idx], format!(".{lower}"));
             }
@@ -3631,14 +5194,30 @@ pub fn build_video_title_and_filename(
         "video/x-matroska" => ".mkv",
         "video/quicktime" => ".mov",
         "video/webm" => ".webm",
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/png" => ".png",
+        "image/webp" => ".webp",
+        "image/gif" => ".gif",
+        "image/bmp" => ".bmp",
+        "image/avif" => ".avif",
+        "image/heic" | "image/heif" => ".heic",
         _ => ".mp4",
     };
+    let is_image_default = default_ext != ".mp4"
+        && default_ext != ".mkv"
+        && default_ext != ".mov"
+        && default_ext != ".webm";
     let (raw_stem, ext) = split_known_video_ext(raw_doc_name.trim(), default_ext);
     let caption_line = caption_text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
+    let fallback_tag = if is_image_default {
+        format!("tg_photo_{msg_id}")
+    } else {
+        format!("tg_video_{msg_id}")
+    };
 
     let title = if !caption_line.is_empty() {
         if caption_line.chars().count() > MAX_DISPLAY_TITLE_CHARS {
@@ -3650,7 +5229,7 @@ pub fn build_video_title_and_filename(
     } else if !raw_stem.trim().is_empty() {
         format_title_stem_with_ellipsis(raw_stem, MAX_DISPLAY_TITLE_CHARS)
     } else {
-        format!("tg_video_{msg_id}")
+        fallback_tag.clone()
     };
 
     let stem_source = if !caption_line.is_empty() {
@@ -3658,7 +5237,7 @@ pub fn build_video_title_and_filename(
     } else if !raw_stem.trim().is_empty() {
         raw_stem.to_string()
     } else {
-        format!("tg_video_{msg_id}")
+        fallback_tag
     };
     let safe_stem = format_title_stem_with_ellipsis(&stem_source, MAX_TITLE_STEM_CHARS);
     (title, format!("{safe_stem}{ext}"))
@@ -3708,6 +5287,12 @@ fn is_valid_image_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8])
         || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47])
         || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 12
+            && &bytes[4..8] == b"ftyp"
+            && matches!(&bytes[8..12], b"avif" | b"avis" | b"mif1" | b"heic"))
 }
 
 fn pick_best_remote_thumb(thumbs: &[PhotoSize]) -> Option<&PhotoSize> {
@@ -4159,6 +5744,13 @@ mod thumbnail_tests {
         assert_eq!(t5, "tg_video_105");
         assert_eq!(f5, "tg_video_105.mp4");
 
+        let (ti, fi) = build_video_title_and_filename("好看的壁纸", "", "image/jpeg", 106);
+        assert_eq!(ti, "好看的壁纸");
+        assert_eq!(fi, "好看的壁纸.jpg");
+        let (ti2, fi2) = build_video_title_and_filename("", "", "image/png", 107);
+        assert_eq!(ti2, "tg_photo_107");
+        assert_eq!(fi2, "tg_photo_107.png");
+
         // 5. 两个长标题前 36 字完全一致时，磁盘与并发冲突均可自动 _msg{id} 避让重名
         let tmp = std::env::temp_dir().join(format!(
             "telepulse_title_dedup_{}_{}",
@@ -4439,7 +6031,7 @@ mod thumbnail_tests {
         let hub = CoalescingEventHub::new(16, std::time::Duration::from_millis(20));
         let mgr = LiveMtProtoManager::new(&tmp, hub);
 
-        let sess = Arc::new(PersistentFileSession::load_or_create(mgr.session_path()));
+        let sess = Arc::new(PersistentFileSession::load_or_create(mgr.session_path()).unwrap());
         let real_auth = PeerAuth::from_hash(4127865713888575585);
         sess.cache_peer(PeerInfo::Channel {
             id: 3926848551,
@@ -4526,6 +6118,7 @@ mod thumbnail_tests {
             client: cli1,
             runner_abort: abort1.clone(),
             generation: gen1,
+            account_user_id: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         });
 
         abort1.abort();
@@ -4684,5 +6277,70 @@ mod thumbnail_tests {
         assert!(!legacy_part.exists() && !legacy_resume.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn caches_photo_bytes_with_eviction_and_unique_temp_paths() {
+        let dir = std::env::temp_dir().join(format!("tp_oss_photo_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = CoalescingEventHub::new(16, std::time::Duration::from_millis(50));
+        let mgr = LiveMtProtoManager::new(&dir, hub);
+
+        for i in 0..30 {
+            let mid = MediaId(format!("tg:live_1_{i}_p{i}"));
+            mgr.cache_photo_bytes(&mid, Bytes::from(vec![b'a'; 128]));
+        }
+        assert!(lock_unpoisoned(&mgr.photo_bytes_cache).len() <= MAX_CACHED_PHOTOS);
+        assert!(is_image_doc_meta("image/heif", "shot.heif"));
+        assert_eq!(split_known_video_ext("apple.HEIF", ".mp4"), ("apple", ".heif".to_string()));
+
+        let p1 = core_ports::fs_persist::next_unique_tmp_path(&dir.join("a.jpg"), "tp_tgphoto_1");
+        let p2 = core_ports::fs_persist::next_unique_tmp_path(&dir.join("a.jpg"), "tp_tgphoto_1");
+        assert_ne!(p1, p2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_account_session_vault_isolates_slots_and_preserves_other_accounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "tp-oss-multi-acct-{}-{}",
+            std::process::id(),
+            unix_secs_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let hub = CoalescingEventHub::new(8, std::time::Duration::from_millis(20));
+        let mgr = LiveMtProtoManager::new(&dir, hub);
+
+        let legacy = mgr.session_path();
+        let sess1 = Arc::new(PersistentFileSession::load_or_create(&legacy).unwrap());
+        sess1.set_home_dc_id(5).await.unwrap();
+        let uid1_slot = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        mgr.record_authorized_session(&sess1, &uid1_slot, 111, "Alice".into(), Some("alice_tg".into()))
+            .await
+            .unwrap();
+        assert!(!legacy.exists(), "legacy session must be retired after migration");
+        assert!(dir.join("mtproto_session_u111.json").is_file());
+
+        let staging = mgr.staging_session_path();
+        let sess2 = Arc::new(PersistentFileSession::new_empty(&staging));
+        sess2.set_home_dc_id(2).await.unwrap();
+        let uid2_slot = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        mgr.record_authorized_session(&sess2, &uid2_slot, 222, "Bob".into(), None)
+            .await
+            .unwrap();
+        assert!(!staging.exists());
+        assert_eq!(mgr.list_saved_accounts().len(), 2);
+        assert_eq!(mgr.active_home_dc(), 2);
+
+        let (maybe_next, logged_out) = mgr.remove_saved_account(111).await.unwrap();
+        assert!(maybe_next.is_none());
+        assert!(!logged_out);
+        assert!(!dir.join("mtproto_session_u111.json").exists());
+        assert!(dir.join("mtproto_session_u222.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

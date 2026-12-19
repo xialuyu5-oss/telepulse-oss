@@ -17,6 +17,15 @@ import {
   type TransferProgressEvent,
 } from '@/lib/backend'
 import { detectLinks, platformById } from '@/lib/platforms'
+import { maskPrivacyFileName, maskPrivacyPath, maskPrivacyTitle, maskPrivacyUrl, scrubPrivacyDiagnostic } from '@/lib/privacy'
+import {
+  applyDocumentTheme,
+  getSystemTheme,
+  normalizeThemeMode,
+  resolveTheme,
+  type ResolvedTheme,
+  type ThemeMode,
+} from '@/lib/theme'
 import type {
   Account,
   AppEdition,
@@ -33,6 +42,7 @@ import type {
   ProxyConfig,
   ResolvedBatch,
   ResumeBitmapInfo,
+  SavedTelegramAccount,
   TaskStatus,
 } from '@/types'
 
@@ -56,6 +66,7 @@ export interface Banner {
 export interface Toast {
   id: number
   kind: 'system' | 'inline'
+  slot?: string
   title: string
   body?: string
   thumb?: string
@@ -81,7 +92,7 @@ export const PLAYER_NAMES: Record<PlayerId, string> = {
 const MAX_TITLE_STEM_CHARS = 36
 
 function splitKnownVideoExt(name: string): [string, string] {
-  const m = name.trim().match(/^(.*)\.(mp4|mkv|mov|webm|avi|flv|m4v|ts|mpg|mpeg|3gp|m3u8|m4a|mp3|gif)$/i)
+  const m = name.trim().match(/^(.*)\.(mp4|mkv|mov|webm|avi|flv|m4v|ts|mpg|mpeg|3gp|m3u8|m4a|mp3|jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i)
   if (m && m[1]) return [m[1], `.${m[2].toLowerCase()}`]
   return [name.trim(), '.mp4']
 }
@@ -163,12 +174,19 @@ const DEFAULT_SETTINGS: RustAppSettings = {
   web_video_quality: '1080',
   web_proxy_policy: 'auto',
   web_cookies_browser: 'none',
+  web_cookies_profile: '',
   web_cookies_file: '',
+  web_platform_cookies: {},
   custom_yt_dlp_path: '',
   organize_by_source: false,
   default_play_mode: 'internal',
   tg_flood_auto_retry: true,
   language: 'zh-CN',
+  privacy_mode: false,
+  privacy_hover_peek: false,
+  boss_hotkey: 'Alt+Q',
+  boss_auto_privacy: true,
+  theme: 'dark',
 }
 
 const DEFAULT_QUOTA: DailyQuotaSnapshot = {
@@ -212,6 +230,7 @@ interface Store {
   onboarding: OnboardingStep | null
   authState: RustAuthState
   account: Account | null
+  savedAccounts: SavedTelegramAccount[]
   homeDc: number
   latencyMs: number | null
   savedConfig: SavedConnectionConfig | null
@@ -230,6 +249,14 @@ interface Store {
   concurrency: number
   workersPerTask: number
   notify: boolean
+  privacyMode: boolean
+  privacyHoverPeek: boolean
+  themeMode: ThemeMode
+  resolvedTheme: ResolvedTheme
+  sidebarCollapsed: boolean
+  inspectorOpen: boolean
+  inspectorPinned: boolean
+  queueDrawerOpen: boolean
   banner: Banner | null
   dialog: ErrorInfo | null
   toasts: Toast[]
@@ -299,6 +326,9 @@ interface Store {
   closeOnboarding: () => void
   applyAuthResult: (res: AuthEventPayload, latMs?: number) => void
   connectConfig: (apiId: number, apiHash: string, proxy: ProxyConfig, dir: string) => Promise<AuthEventPayload>
+  beginAddTelegramAccount: () => Promise<void>
+  switchTelegramAccount: (userId: number) => Promise<void>
+  removeSavedTelegramAccount: (userId: number) => Promise<void>
   finishOnboarding: () => void
   logout: () => void
   openSettings: (section?: SettingsSection) => void
@@ -310,6 +340,17 @@ interface Store {
   dismissBanner: () => void
   pushToast: (t: Omit<Toast, 'id'>) => void
   dismissToast: (id: number) => void
+  muteCompletionNotifications: () => void
+  togglePrivacyMode: (force?: boolean) => void
+  triggerBossHide: () => void
+  setTheme: (mode: ThemeMode) => void
+  cycleTheme: () => void
+  setSidebarCollapsed: (v: boolean) => void
+  toggleSidebarCollapsed: () => void
+  setInspectorOpen: (v: boolean) => void
+  setInspectorPinned: (v: boolean) => void
+  openInspector: (mediaId?: string) => void
+  setQueueDrawerOpen: (v: boolean) => void
   openDialog: (d: ErrorInfo) => void
   closeDialog: () => void
   reveal: (path: string) => void
@@ -465,6 +506,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [view, setView] = useState<View>('workbench')
   const [onboarding, setOnboarding] = useState<OnboardingStep | null>(null)
   const [authState, setAuthState] = useState<RustAuthState>({ state: 'logged_out' })
+  const [savedAccounts, setSavedAccounts] = useState<SavedTelegramAccount[]>([])
   const [homeDc, setHomeDc] = useState(5)
   const [latencyMs, setLatencyMs] = useState<number | null>(null)
   const [savedConfig, setSavedConfig] = useState<SavedConnectionConfig | null>(null)
@@ -508,6 +550,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general')
   const [quota, setQuota] = useState<DailyQuotaSnapshot>(DEFAULT_QUOTA)
   const [quotaOpen, setQuotaOpen] = useState(false)
+  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() => getSystemTheme())
+  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('telepulse.ui2.sidebarCollapsed') === '1'
+    } catch {
+      return false
+    }
+  })
+  const [inspectorPinned, setInspectorPinnedState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('telepulse.ui2.inspectorPinned') === '1'
+    } catch {
+      return false
+    }
+  })
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('telepulse.ui2.inspectorPinned') === '1'
+    } catch {
+      return false
+    }
+  })
+  const [queueDrawerOpen, setQueueDrawerOpen] = useState(false)
+
+  const themeMode = normalizeThemeMode(settings.theme)
+  const resolvedTheme = resolveTheme(themeMode, systemTheme)
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return
@@ -582,10 +650,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const showBanner = (b: Omit<Banner, 'id'>) => setBanner({ ...b, id: nid() })
   const dismissBanner = () => setBanner(null)
-  const pushToast = (t: Omit<Toast, 'id'>) => setToasts((ts) => [...ts.slice(-3), { ...t, id: nid() }])
+  const pushToast = (t: Omit<Toast, 'id'>) => {
+    setToasts((ts) => {
+      if (t.kind === 'system') {
+        const rest = ts.filter((x) => x.kind !== 'system')
+        return [...rest, { ...t, id: nid() }]
+      }
+      const filtered = t.slot ? ts.filter((x) => x.slot !== t.slot) : ts
+      const sys = filtered.filter((x) => x.kind === 'system')
+      const inlines = filtered.filter((x) => x.kind === 'inline').slice(-1)
+      return [...sys, ...inlines, { ...t, id: nid() }]
+    })
+  }
   const dismissToast = (id: number) => setToasts((ts) => ts.filter((t) => t.id !== id))
+  const muteCompletionNotifications = () => {
+    updateSettings({ notify_on_done: false })
+    setToasts((ts) => ts.filter((x) => x.slot !== 'download-done'))
+  }
 
   /* ——— 持久化 ui_state（后端会话代次 + 客户端已观测归属序号 + 成功后推进序号 + 失败显式告警） ——— */
+  const savedConfigSaveChainRef = useRef<Promise<void>>(Promise.resolve())
+  const connectSeqRef = useRef(0)
+  const configSeqRef = useRef(0)
+  const lastAuthEpochRef = useRef(0)
+  const hasNumberedAuthEpochRef = useRef(false)
+  const tgSessionEpochRef = useRef(0)
+  const activeTgUserIdRef = useRef<number | null>(null)
+  const applyAuthResultRef = useRef<(res: AuthEventPayload, latMs?: number) => boolean>(() => false)
   const canPersistRef = useRef(false)
   const uiSessionEpochRef = useRef(0)
   const ownedMediaSeqRef = useRef(0)
@@ -687,8 +778,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
         setPlatformOs(boot.platform_os || 'windows')
         setIsMobileOs(!!boot.is_mobile)
-        setAuthState(boot.auth_state)
-        setHomeDc(boot.home_dc)
+        applyAuthResultRef.current({
+          state: boot.auth_state,
+          home_dc: boot.home_dc,
+          saved_accounts: boot.saved_accounts ?? [],
+          auth_epoch: boot.auth_epoch,
+        })
         setSavedConfig(boot.saved_config)
         setBridgeAddr(boot.bridge_addr)
         setMemory(boot.memory)
@@ -746,7 +841,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               interrupted: t.interrupted,
               error: t.error ?? undefined,
               localPath: t.local_path ?? undefined,
-              requestedQuality: (t.requested_quality as DownloadQuality | null | undefined) ?? undefined,
+              requestedQuality: clampOssWebQuality(t.requested_quality),
               history: [],
             }
           })
@@ -794,8 +889,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     void Promise.allSettled([
       bind<AuthEventPayload>('telepulse://auth-changed', (p) => {
         if (!active) return
-        setAuthState(p.state)
-        setHomeDc(p.home_dc)
+        applyAuthResultRef.current(p)
       }),
 
       bind<TransferProgressEvent[]>('telepulse://progress-batch', (updates) => {
@@ -887,19 +981,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const m = live.current.mediaById[ev.media_id]
         if (raw && m) {
           const thumb = ev.thumb_url || m.thumb
-          showBanner({
-            tone: 'success',
-            title: `下载完成 · ${m.title}`,
-            detail: ev.path,
-            action: { label: '打开文件夹', run: () => void backend.revealInExplorer(ev.path) },
-          })
+          const priv = live.current.settings.privacy_mode
           if (live.current.settings.notify_on_done) {
             const savedName = ev.path.split(/[\\/]/).pop() || m.fileName
             pushToast({
               kind: 'system',
-              title: '下载完成',
-              body: savedName,
-              thumb,
+              slot: 'download-done',
+              title: m.mediaKind === 'image' ? '图片下载完成' : '下载完成',
+              body: maskPrivacyFileName(savedName, priv),
+              thumb: priv ? undefined : thumb,
               actions: [
                 { label: '打开', run: () => void backend.openLocalFile(ev.path) },
                 { label: '打开文件夹', run: () => void backend.revealInExplorer(ev.path) },
@@ -936,6 +1026,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
       bind<DailyQuotaSnapshot>('telepulse://quota-updated', (q) => {
         if (active && q) setQuota(q)
+      }),
+
+      bind<boolean>('telepulse://boss-hide', (hidden) => {
+        if (!active || !hidden) return
+        document.querySelectorAll('video, audio').forEach((el) => {
+          const mediaEl = el as HTMLMediaElement
+          try {
+            mediaEl.pause()
+            mediaEl.muted = true
+          } catch {
+            // ignore
+          }
+        })
+        window.dispatchEvent(new CustomEvent('telepulse:boss-hide'))
+        if (live.current.settings.boss_auto_privacy && !live.current.settings.privacy_mode) {
+          updateSettings({ privacy_mode: true })
+        }
       }),
     ])
 
@@ -1116,11 +1223,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       void backend
         .launchPlayer(live.current.settings.player, target)
         .then(() => {
+          const priv = live.current.settings.privacy_mode
           pushToast({
             kind: 'inline',
             tone: 'info',
             title: `已调用 ${pName} ${m.localPath ? '播放本地文件' : '边下边播'}`,
-            body: target,
+            body: m.localPath ? maskPrivacyPath(target, priv) : maskPrivacyUrl(target, priv),
           })
         })
         .catch((e) => {
@@ -1128,7 +1236,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         })
       return
     }
-    pushToast({ kind: 'inline', tone: 'info', title: `正在为 ${pName} 准备边下边播流地址…`, body: m.title })
+    pushToast({
+      kind: 'inline',
+      tone: 'info',
+      title: `正在为 ${pName} 准备边下边播流地址…`,
+      body: maskPrivacyTitle(m.title, live.current.settings.privacy_mode, m.mediaKind === 'image' ? 'image' : 'video'),
+    })
     void backend
       .prepareStreamPlayback({
         mediaId: m.id,
@@ -1143,7 +1256,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             kind: 'inline',
             tone: 'info',
             title: `已调用 ${pName} 边下边播`,
-            body: res.stream_url,
+            body: maskPrivacyUrl(res.stream_url, live.current.settings.privacy_mode),
           })
         }),
       )
@@ -1155,6 +1268,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const playMedia = (m: MediaItem, forceMode?: 'internal' | 'external', startPip = false) => {
+    if (m.mediaKind === 'image') {
+      if (forceMode === 'external') {
+        const raw = live.current.rawMap[m.id]
+        if (m.localPath) {
+          openFile(m, m.localPath)
+        } else {
+          const target = raw?.original_link || (m.url ? `https://${m.url}` : '')
+          if (target) openExternal(target)
+        }
+        return
+      }
+      setStreamSession({ mediaId: m.id, pip: startPip })
+      return
+    }
     const mode = forceMode ?? live.current.settings.default_play_mode ?? 'internal'
     if (mode === 'external') {
       playStream(m)
@@ -1335,11 +1462,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return r && r.chat_id === raw.chat_id && r.media_album_id === raw.media_album_id
       })
     } else {
-      const xMatch = mediaId.match(/^ext:x:(\d+)_\d+$/)
+      const xMatch = mediaId.match(/^ext:x:(?:img_)?(\d+)_\d+$/)
       if (xMatch) {
-        const prefix = `ext:x:${xMatch[1]}_`
-        keyId = `xtweet:${xMatch[1]}`
-        matched = mediaIds.filter((id) => id.startsWith(prefix))
+        const statusId = xMatch[1]
+        keyId = `xtweet:${statusId}`
+        matched = mediaIds.filter(
+          (id) => id.startsWith(`ext:x:${statusId}_`) || id.startsWith(`ext:x:img_${statusId}_`),
+        )
       } else {
         const link = (raw.original_link || '').trim()
         if (link && link !== 'tg://saved' && !link.startsWith('local-file://')) {
@@ -1458,14 +1587,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     })
 
     void (async () => {
+      const startTgEpoch = tgSessionEpochRef.current
       const allResolved: RustMediaDescriptor[] = []
       const perLinkBatches: ResolvedBatch[] = []
       let lastErr: string | null = null
       for (const l of targets) {
+        if (l.platform === 'telegram' && tgSessionEpochRef.current !== startTgEpoch) {
+          continue
+        }
         try {
           const items = await backend.resolveLink(l.url)
+          if (l.platform === 'telegram' && tgSessionEpochRef.current !== startTgEpoch) {
+            continue
+          }
           const linkIds: string[] = []
           for (const it of items) {
+            if (!isNonTelegramMediaId(it.media_id) && tgSessionEpochRef.current !== startTgEpoch) {
+              continue
+            }
             if (!linkIds.includes(it.media_id)) linkIds.push(it.media_id)
             if (!allResolved.some((x) => x.media_id === it.media_id)) allResolved.push(it)
           }
@@ -1532,13 +1671,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSelectedId(allResolved[0].media_id)
       setSourceFilter(null)
       if (resolvedIds.length >= 2) {
+        const priv = live.current.settings.privacy_mode
+        const firstIsImg = allResolved[0].video.mime_type.startsWith('image/')
         showBanner({
           tone: 'success',
           sticky: true,
           title: added.length
             ? `解析完成 · 共 ${resolvedIds.length} 个视频（新增 ${added.length} 个）`
             : `已定位同链接 ${resolvedIds.length} 个视频`,
-          detail: allResolved[0].title || allResolved[0].video.file_name,
+          detail: maskPrivacyTitle(
+            allResolved[0].title || allResolved[0].video.file_name,
+            priv,
+            firstIsImg ? 'image' : 'video',
+          ),
           action: {
             label: `全部下载 (${resolvedIds.length})`,
             run: () => {
@@ -1547,10 +1692,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           },
         })
       } else if (added.length) {
+        const priv = live.current.settings.privacy_mode
+        const firstIsImg = allResolved[0].video.mime_type.startsWith('image/')
         showBanner({
           tone: 'success',
           title: `解析完成 · 新增 ${added.length} 个视频`,
-          detail: allResolved[0].title || allResolved[0].video.file_name,
+          detail: maskPrivacyTitle(
+            allResolved[0].title || allResolved[0].video.file_name,
+            priv,
+            firstIsImg ? 'image' : 'video',
+          ),
         })
       } else {
         showBanner({ tone: 'info', title: '该视频已在列表中', detail: '已为你定位到对应条目。' })
@@ -1790,11 +1941,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return
     }
     if (syncing) return
+    const startTgEpoch = tgSessionEpochRef.current
     setSyncing(true)
     showBanner({ tone: 'loading', title: '正在同步收藏夹 (Saved Messages)…', detail: '读取你转发给自己的视频消息' })
     void backend
       .syncSavedMessages()
       .then((list) => {
+        if (tgSessionEpochRef.current !== startTgEpoch) return
         if (!list.length) {
           showBanner({ tone: 'info', title: '收藏夹中暂无视频消息', detail: '向自己的 Saved Messages 转发一条视频后即可在此同步' })
           return
@@ -1812,7 +1965,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           showBanner({ tone: 'success', title: '收藏夹已是最新', detail: `共 ${list.length} 个视频` })
         }
       })
-      .catch((err) => showErrorDialogFromMessage(String(err)))
+      .catch((err) => {
+        if (tgSessionEpochRef.current !== startTgEpoch) return
+        showErrorDialogFromMessage(String(err))
+      })
       .finally(() => setSyncing(false))
   }
 
@@ -1910,7 +2066,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSelectedId((s) => (s === id ? null : s))
     pruneMediaState(new Set([id]))
     void backend.removeMediaCache([id]).catch(() => {})
-    pushToast({ kind: 'inline', tone: 'info', title: '已从列表移除', body: title })
+    const mRemoved = live.current.mediaById[id]
+    pushToast({
+      kind: 'inline',
+      tone: 'info',
+      title: '已从列表移除',
+      body: mRemoved
+        ? maskPrivacyTitle(mRemoved.title, live.current.settings.privacy_mode, mRemoved.mediaKind === 'image' ? 'image' : 'video')
+        : title ? maskPrivacyTitle(title, live.current.settings.privacy_mode) : undefined,
+    })
   }
 
   const removeManyMedia = (ids: string[]) => {
@@ -1943,7 +2107,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         kind: 'inline',
         tone: 'ok',
         title: live.current.isMobileLayout ? '已从列表移除并删除本地副本' : '已移除记录并将本地文件移入回收站',
-        body: m?.title || target,
+        body: m
+          ? maskPrivacyTitle(m.title, live.current.settings.privacy_mode, m.mediaKind === 'image' ? 'image' : 'video')
+          : maskPrivacyPath(target, live.current.settings.privacy_mode),
       })
     } catch (e) {
       pushToast({
@@ -1973,7 +2139,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         fileName: baseName,
         sourceLabel: raw.source_label,
         title: raw.title,
-        qualityOverride: qualityOverride ?? null,
+        qualityOverride: clampOssWebQuality(qualityOverride) ?? null,
       })
       .catch((e) => {
         const msg = String(e)
@@ -2051,7 +2217,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       kind: 'inline',
       tone: 'ok',
       title: '已加入多线程下载队列',
-      body: m.title,
+      body: maskPrivacyTitle(m.title, live.current.settings.privacy_mode, m.mediaKind === 'image' ? 'image' : 'video'),
       actions: [{ label: '查看', run: () => navigate('downloads') }],
     })
   }
@@ -2234,6 +2400,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const resume = (id: string) => {
     const task = live.current.tasks.find((x) => x.id === id)
     if (!task) return
+    if (task.status !== 'paused' && task.status !== 'failed') return
+    if (!live.current.rawMap[task.mediaId]) return
     setTasks((ts) =>
       ts.map((t) =>
         t.id === id && (t.status === 'paused' || t.status === 'failed')
@@ -2248,7 +2416,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           : t,
       ),
     )
-    startTaskInBackend(task.mediaId, undefined, task.requestedQuality)
+    startTaskInBackend(task.mediaId, undefined, clampOssWebQuality(task.requestedQuality))
   }
 
   const cancel = (id: string) => {
@@ -2262,7 +2430,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         raw?.source_label,
         raw?.title ?? m?.title,
       )
-      pushToast({ kind: 'inline', tone: 'info', title: '已取消下载并清理临时分片', body: m?.title })
+      pushToast({
+        kind: 'inline',
+        tone: 'info',
+        title: '已取消下载并清理临时分片',
+        body: m ? maskPrivacyTitle(m.title, live.current.settings.privacy_mode, m.mediaKind === 'image' ? 'image' : 'video') : undefined,
+      })
     }
     setTasks((ts) => ts.filter((x) => x.id !== id))
   }
@@ -2348,6 +2521,58 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const setNotify = (b: boolean) => updateSettings({ notify_on_done: b })
+  const togglePrivacyMode = (force?: boolean) => {
+    const next = typeof force === 'boolean' ? force : !live.current.settings.privacy_mode
+    updateSettings({ privacy_mode: next })
+  }
+  const triggerBossHide = () => {
+    document.querySelectorAll('video, audio').forEach((el) => {
+      const mediaEl = el as HTMLMediaElement
+      try {
+        mediaEl.pause()
+        mediaEl.muted = true
+      } catch {
+        // ignore
+      }
+    })
+    window.dispatchEvent(new CustomEvent('telepulse:boss-hide'))
+    if (live.current.settings.boss_auto_privacy && !live.current.settings.privacy_mode) {
+      updateSettings({ privacy_mode: true })
+    }
+    void backend.winBossHide()
+  }
+  const setTheme = (mode: ThemeMode) => {
+    const normalized = normalizeThemeMode(mode)
+    applyDocumentTheme(normalized, systemTheme)
+    updateSettings({ theme: normalized })
+  }
+  const cycleTheme = () => {
+    const order: ThemeMode[] = ['dark', 'light', 'system']
+    const next = order[(order.indexOf(themeMode) + 1) % order.length]
+    setTheme(next)
+  }
+  const setSidebarCollapsed = (v: boolean) => {
+    setSidebarCollapsedState(v)
+    try {
+      localStorage.setItem('telepulse.ui2.sidebarCollapsed', v ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }
+  const toggleSidebarCollapsed = () => setSidebarCollapsed(!sidebarCollapsed)
+  const setInspectorPinned = (v: boolean) => {
+    setInspectorPinnedState(v)
+    if (v) setInspectorOpen(true)
+    try {
+      localStorage.setItem('telepulse.ui2.inspectorPinned', v ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }
+  const openInspector = (mediaId?: string) => {
+    if (mediaId) setSelectedId(mediaId)
+    setInspectorOpen(true)
+  }
   const setPlayer = (p: PlayerId) => updateSettings({ player: p })
 
   const handleSetProxy = (p: ProxyConfig) => {
@@ -2409,21 +2634,76 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   /* ——— 账号与配置连接 ——— */
-  const applyAuthResult = (res: AuthEventPayload, latMs?: number) => {
+  const isNonTelegramMediaId = (id: string) =>
+    id.startsWith('ext:') || id.startsWith('direct:') || id.startsWith('hls:') || id.startsWith('local:')
+
+  const clampOssWebQuality = (q?: string | null): DownloadQuality | undefined => {
+    if (!q) return undefined
+    if (q === '720' || q === '480' || q === '1080') return q
+    return '1080'
+  }
+
+  const clearTelegramCatalogOnAccountChange = () => {
+    setMediaIds((prev) => prev.filter((id) => isNonTelegramMediaId(id)))
+    setRawMap((prev) => {
+      const next: Record<string, RustMediaDescriptor> = {}
+      for (const [k, v] of Object.entries(prev)) {
+        if (isNonTelegramMediaId(k)) next[k] = v
+      }
+      return next
+    })
+    setBatchesById((prev) => {
+      const next: Record<string, ResolvedBatch> = {}
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.platform !== 'telegram') next[k] = v
+      }
+      return next
+    })
+    setSelectedId((prev) => (prev && !isNonTelegramMediaId(prev) ? null : prev))
+    setLatestBatchId(null)
+    setBatchFilterId(null)
+    setFresh([])
+  }
+
+  const applyAuthResult = (res: AuthEventPayload, latMs?: number): boolean => {
+    if (typeof res.auth_epoch === 'number') {
+      if (hasNumberedAuthEpochRef.current && res.auth_epoch < lastAuthEpochRef.current) {
+        return false
+      }
+      hasNumberedAuthEpochRef.current = true
+      lastAuthEpochRef.current = res.auth_epoch
+    } else if (hasNumberedAuthEpochRef.current) {
+      return false
+    }
+    const nextUid = res.state.state === 'authorized' ? res.state.user_id : null
+    if (activeTgUserIdRef.current !== null && activeTgUserIdRef.current !== nextUid) {
+      tgSessionEpochRef.current += 1
+      clearTelegramCatalogOnAccountChange()
+    }
+    activeTgUserIdRef.current = nextUid
     setAuthState(res.state)
     setHomeDc(res.home_dc)
+    if (res.saved_accounts) setSavedAccounts(res.saved_accounts)
     if (latMs !== undefined) setLatencyMs(latMs)
+    return true
   }
+  applyAuthResultRef.current = applyAuthResult
 
   const connectConfig = async (apiId: number, apiHash: string, p: ProxyConfig, dir: string) => {
     const t0 = performance.now()
     const proxyUrl = proxyConfigToUrl(p)
-    const res = await backend.connectTelegram({
-      api_id: apiId,
-      api_hash: apiHash,
-      proxy_url: proxyUrl,
-      download_dir: dir,
-    })
+    const cfgSeq = ++configSeqRef.current
+    const run = savedConfigSaveChainRef.current.then(() =>
+      backend.connectTelegram({
+        api_id: apiId,
+        api_hash: apiHash,
+        proxy_url: proxyUrl,
+        download_dir: dir,
+      }),
+    )
+    savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
+    const res = await run
+    if (configSeqRef.current !== cfgSeq) return res
     const lat = Math.max(1, Math.round(performance.now() - t0))
     setSavedConfig({ api_id: apiId, api_hash: apiHash, proxy_url: proxyUrl, download_dir: dir })
     setProxy(p)
@@ -2433,6 +2713,106 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return res
   }
 
+  const beginAddTelegramAccount = async () => {
+    const cfg = live.current.savedConfig
+    if (!cfg?.api_id || !cfg?.api_hash) {
+      openOnboarding('config')
+      return
+    }
+    const seq = ++connectSeqRef.current
+    pauseAll()
+    const run = savedConfigSaveChainRef.current.then(async () => {
+      const res = await backend.beginAddTelegramAccount()
+      const applied = applyAuthResultRef.current(res)
+      return { res, applied }
+    })
+    savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
+    try {
+      const { applied } = await run
+      if (connectSeqRef.current !== seq || !applied) return
+      setOnboarding('login')
+      pushToast({
+        kind: 'inline',
+        tone: 'info',
+        title: '已保留原账号会话',
+        body: '请扫码或使用手机号登录新 Telegram 账号，后续可随时一键切换',
+      })
+    } catch (e) {
+      if (connectSeqRef.current !== seq) return
+      pushToast({
+        kind: 'inline',
+        tone: 'bad',
+        title: '准备添加新账号失败',
+        body: scrubPrivacyDiagnostic(String(e), live.current.settings.privacy_mode),
+      })
+    }
+  }
+
+  const switchTelegramAccount = async (userId: number) => {
+    const seq = ++connectSeqRef.current
+    pauseAll()
+    const run = savedConfigSaveChainRef.current.then(async () => {
+      const res = await backend.switchTelegramAccount(userId)
+      const applied = applyAuthResultRef.current(res)
+      return { res, applied }
+    })
+    savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
+    try {
+      const { applied } = await run
+      if (connectSeqRef.current !== seq || !applied) return
+      setOnboarding(null)
+      setBanner(null)
+      pushToast({
+        kind: 'inline',
+        tone: 'ok',
+        title: '已切换 Telegram 账号',
+      })
+    } catch (e) {
+      if (connectSeqRef.current !== seq) return
+      void backend
+        .listSavedTelegramAccounts()
+        .then((list) => {
+          if (connectSeqRef.current === seq) setSavedAccounts(list)
+        })
+        .catch(() => {})
+      pushToast({
+        kind: 'inline',
+        tone: 'bad',
+        title: '切换 Telegram 账号失败',
+        body: scrubPrivacyDiagnostic(String(e), live.current.settings.privacy_mode),
+      })
+    }
+  }
+
+  const removeSavedTelegramAccount = async (userId: number) => {
+    const seq = ++connectSeqRef.current
+    const run = savedConfigSaveChainRef.current.then(async () => {
+      const wasActive = activeTgUserIdRef.current === userId || live.current.account?.userId === userId
+      if (wasActive) pauseAll()
+      const res = await backend.removeSavedTelegramAccount(userId)
+      const applied = applyAuthResultRef.current(res)
+      return { res, applied, wasActive }
+    })
+    savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
+    try {
+      const { applied, wasActive } = await run
+      if (connectSeqRef.current !== seq || !applied) return
+      pushToast({
+        kind: 'inline',
+        tone: 'info',
+        title: wasActive ? '已退出并移除当前账号' : '已移除已存账号槽位',
+      })
+    } catch (e) {
+      if (connectSeqRef.current !== seq) return
+      pushToast({
+        kind: 'inline',
+        tone: 'bad',
+        title: '移除账号失败',
+        body: scrubPrivacyDiagnostic(String(e), live.current.settings.privacy_mode),
+      })
+    }
+  }
+
   const finishOnboarding = () => {
     setOnboarding(null)
     setBanner(null)
@@ -2440,17 +2820,34 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const logout = () => {
+    const seq = ++connectSeqRef.current
     pauseAll()
-    void backend.logoutTelegram().then((res) => {
-      applyAuthResult(res)
-      showBanner({
-        tone: 'warning',
-        sticky: true,
-        title: '已退出登录',
-        detail: '解析私密群组与收藏夹需要重新登录 Telegram，已下载的本地文件与断点不受影响。',
-        action: { label: '重新登录', run: () => openOnboarding('login') },
-      })
+    const run = savedConfigSaveChainRef.current.then(async () => {
+      const res = await backend.logoutTelegram()
+      const applied = applyAuthResultRef.current(res)
+      return { res, applied }
     })
+    savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
+    void run
+      .then(({ applied }) => {
+        if (connectSeqRef.current !== seq || !applied) return
+        showBanner({
+          tone: 'warning',
+          sticky: true,
+          title: '已退出登录',
+          detail: '解析私密群组与收藏夹需要重新登录 Telegram，已下载的本地文件与断点不受影响。',
+          action: { label: '重新登录', run: () => openOnboarding('login') },
+        })
+      })
+      .catch((e) => {
+        if (connectSeqRef.current !== seq) return
+        pushToast({
+          kind: 'inline',
+          tone: 'bad',
+          title: '退出登录失败，请稍后重试',
+          body: scrubPrivacyDiagnostic(String(e), live.current.settings.privacy_mode),
+        })
+      })
   }
 
   const applyQuota = (snap: DailyQuotaSnapshot) => setQuota(snap)
@@ -2502,6 +2899,43 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('focus', onFocus)
   }, [bootstrapped])
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(prefers-color-scheme: light)')
+    const sync = () => setSystemTheme(mq.matches ? 'light' : 'dark')
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+
+  useEffect(() => {
+    applyDocumentTheme(themeMode, systemTheme)
+  }, [themeMode, systemTheme])
+
+  useEffect(() => {
+    const priv = settings.privacy_mode
+    document.title = priv ? 'Workspace Notes' : 'TelePulse OSS'
+    document.documentElement.dataset.privacy = priv
+      ? settings.privacy_hover_peek
+        ? 'peek'
+        : 'strict'
+      : 'off'
+    if (bootstrapped && backend.isTauri()) {
+      void backend.winSetPrivacyTitle(priv).catch(() => {})
+    }
+  }, [bootstrapped, settings.privacy_mode, settings.privacy_hover_peek])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault()
+        togglePrivacyMode()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
   const value: AppStore = {
     bootstrapped,
     edition,
@@ -2514,6 +2948,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     onboarding,
     authState,
     account,
+    savedAccounts,
     homeDc,
     latencyMs,
     savedConfig,
@@ -2532,6 +2967,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     concurrency: settings.max_concurrent_tasks,
     workersPerTask: settings.workers_per_task,
     notify: settings.notify_on_done,
+    privacyMode: settings.privacy_mode,
+    privacyHoverPeek: settings.privacy_hover_peek,
+    themeMode,
+    resolvedTheme,
+    sidebarCollapsed,
+    inspectorOpen,
+    inspectorPinned,
+    queueDrawerOpen,
     banner,
     dialog,
     toasts,
@@ -2600,6 +3043,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     closeOnboarding: () => setOnboarding(null),
     applyAuthResult,
     connectConfig,
+    beginAddTelegramAccount,
+    switchTelegramAccount,
+    removeSavedTelegramAccount,
     finishOnboarding,
     logout,
     openSettings,
@@ -2611,6 +3057,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     dismissBanner,
     pushToast,
     dismissToast,
+    muteCompletionNotifications,
+    togglePrivacyMode,
+    triggerBossHide,
+    setTheme,
+    cycleTheme,
+    setSidebarCollapsed,
+    toggleSidebarCollapsed,
+    setInspectorOpen,
+    setInspectorPinned,
+    openInspector,
+    setQueueDrawerOpen,
     openDialog: setDialog,
     closeDialog: () => setDialog(null),
     reveal,

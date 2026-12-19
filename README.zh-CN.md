@@ -30,7 +30,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/04-welcome.png" alt="欢迎页与多平台快速开始" /><br />
-      <sub><b>欢迎工作台</b> — 自动识别 Telegram、B站、YouTube、X、TikTok 等 27+ 站点</sub>
+      <sub><b>欢迎工作台</b> — 自动识别 Telegram、B站、YouTube、X、TikTok 等 32+ 站点</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/images/telepulse-map.jpg" alt="TelePulse OSS 架构总览图" /><br />
@@ -81,6 +81,8 @@
 
 ## 最新更新
 
+- **UI 2.5 静奢高级感与双主题（`Silver Noir` / `Paper Zinc`）**：落地静奢双主题设计变量，包含 `Silver Noir` 深色曜石锌灰壳层、`Paper Zinc` 浅色纸白壳层、跟随系统主题、`Nordic Fjord` / `Obsidian Pine` 矿物强调色、反相高对比主按钮、浮层液态玻璃 `TransferQueueDrawer`、rAF 节流指针高光边框（遵循减动画/减透明度偏好）以及隐私模式与全局老板键（`Alt+Q`）。
+- **加密多账号 Telegram 会话保险箱与分平台 Cookies 隔离**：新增 DPAPI 加密保护的多账号槽位与一键切换，全面补齐账号代次（epoch）缓存/取消/进度隔离、严格校验的浏览器 Profile 参数（`--cookies-from-browser BROWSER:PROFILE`）、fail-closed 分平台 `cookies.txt` 隔离，并将站点覆盖扩展至 **32+**（严格保留网页最高 1080P 与每日 2 个独立视频硬限额）。
 - **可自由拖放的群聊嗅探器与自适应比例浮窗播放器**：重构群组视频嗅探窗口（`ChatBrowserModal`）与流式播放器（`StreamPlayer`）为非阻塞可拖拽、可调尺寸、可折叠/关闭的双层悬浮窗，预览窗口按视频真实宽高比自动适配视口并常驻可拖动进度条。
 - **Telegram 评论链接解析、MTProto 自动自愈与异步脱敏日志**：支持 `?comment=` 与 `?single` 评论区视频解析、`SenderPoolRunner` 掉线重连与离线本地分片直读、严格断点清单/分片校验，以及按条异步脱敏落盘的解析诊断日志（`diag_log`）。
 - **整批一键下载与完整媒体删除交互**：支持多选/解析结果一键「全部下载」，并为媒体卡片、详情面板和批次栏补充右键菜单、可见删除按钮与 `Delete` 快捷键，删除时联动取消并清理关联后台任务。

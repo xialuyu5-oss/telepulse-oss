@@ -98,11 +98,11 @@ export function VirtualMediaGrid({
     }
   }, [virtualized, scrollEl])
 
-  const minColPx = responsiveMobile && isNarrow ? 168 : 200
-  const gapPx = responsiveMobile && isNarrow ? 12 : 16
+  const minColPx = responsiveMobile && isNarrow ? 176 : 248
+  const gapPx = responsiveMobile && isNarrow ? 14 : 22
   const cols = Math.max(1, Math.floor((gridWidth + gapPx) / (minColPx + gapPx)))
   const colWidth = Math.max(100, (gridWidth - gapPx * (cols - 1)) / cols)
-  const estimatedCardHeight = Math.round((colWidth * 9) / 16 + 133)
+  const estimatedCardHeight = Math.round((colWidth * 9) / 16 + 139)
   const sizeBucket = `${cols}:${Math.round(gridWidth / 20)}:${gapPx}`
   const cardHeight = measured && measured.bucket === sizeBucket ? measured.height : estimatedCardHeight
   const rowStride = cardHeight + gapPx
@@ -139,8 +139,8 @@ export function VirtualMediaGrid({
   }, [virtualized, startRow, cols, sizeBucket])
 
   const nativeGridClass = responsiveMobile
-    ? 'grid grid-cols-[repeat(auto-fill,minmax(168px,1fr))] gap-3 sm:grid-cols-[repeat(auto-fill,minmax(200px,1fr))] sm:gap-4'
-    : 'grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-4'
+    ? 'grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-3.5 sm:grid-cols-[repeat(auto-fill,minmax(248px,1fr))] sm:gap-[22px]'
+    : 'grid grid-cols-[repeat(auto-fill,minmax(248px,1fr))] gap-[22px]'
 
   if (!virtualized) {
     return (

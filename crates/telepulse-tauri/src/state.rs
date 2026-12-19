@@ -41,7 +41,11 @@ pub struct AppSettings {
     pub web_video_quality: String,
     pub web_proxy_policy: String,
     pub web_cookies_browser: String,
+    #[serde(default)]
+    pub web_cookies_profile: String,
     pub web_cookies_file: String,
+    #[serde(default)]
+    pub web_platform_cookies: HashMap<String, String>,
     pub custom_yt_dlp_path: String,
     #[serde(default)]
     pub allow_ytdlp_remote_ejs: bool,
@@ -49,6 +53,26 @@ pub struct AppSettings {
     pub default_play_mode: String,
     pub tg_flood_auto_retry: bool,
     pub language: String,
+    pub privacy_mode: bool,
+    pub privacy_hover_peek: bool,
+    #[serde(default = "default_boss_hotkey")]
+    pub boss_hotkey: String,
+    #[serde(default = "default_true")]
+    pub boss_auto_privacy: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_boss_hotkey() -> String {
+    "Alt+Q".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
 }
 
 pub fn clamp_oss_quality(raw: &str) -> &'static str {
@@ -76,13 +100,20 @@ impl Default for AppSettings {
             web_video_quality: "1080".into(),
             web_proxy_policy: "auto".into(),
             web_cookies_browser: "none".into(),
+            web_cookies_profile: String::new(),
             web_cookies_file: String::new(),
+            web_platform_cookies: HashMap::new(),
             custom_yt_dlp_path: String::new(),
             allow_ytdlp_remote_ejs: false,
             organize_by_source: false,
             default_play_mode: "internal".into(),
             tg_flood_auto_retry: true,
             language: "zh-CN".into(),
+            privacy_mode: false,
+            privacy_hover_peek: false,
+            boss_hotkey: default_boss_hotkey(),
+            boss_auto_privacy: true,
+            theme: default_theme(),
         }
     }
 }
@@ -996,5 +1027,16 @@ mod tests {
 
         let (_, reserved) = super::build_target_dir_and_filename("C:\\dl", "src", 7, "CON", "CON.mp4", &s);
         assert!(reserved.starts_with("_CON"), "got {reserved}");
+    }
+
+    #[test]
+    fn privacy_and_boss_settings_default_gracefully_from_legacy_json() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"notify_on_done":false}"#).unwrap();
+        assert!(!legacy.notify_on_done);
+        assert!(!legacy.privacy_mode);
+        assert!(!legacy.privacy_hover_peek);
+        assert_eq!(legacy.boss_hotkey, "Alt+Q");
+        assert!(legacy.boss_auto_privacy);
+        assert_eq!(legacy.theme, "dark");
     }
 }

@@ -1,5 +1,6 @@
 import { CircleAlert, CircleCheck, Info, Loader2, TriangleAlert, X } from 'lucide-react'
 import { Button, IconButton } from '@/components/ui'
+import { scrubPrivacyDiagnostic } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { useAppStore, type BannerTone } from '@/store'
 
@@ -8,11 +9,11 @@ const TONE: Record<BannerTone, { icon: typeof Info; box: string; icon_: string }
   success: { icon: CircleCheck, box: 'border-ok/20 bg-ok/[0.06]', icon_: 'text-ok' },
   error: { icon: CircleAlert, box: 'border-bad/25 bg-bad/[0.07]', icon_: 'text-bad' },
   warning: { icon: TriangleAlert, box: 'border-warn/25 bg-warn/[0.06]', icon_: 'text-warn' },
-  info: { icon: Info, box: 'border-line-strong bg-white/[0.03]', icon_: 'text-fg-2' },
+  info: { icon: Info, box: 'border-line-strong bg-tint-1', icon_: 'text-fg-2' },
 }
 
 export function StatusBanner({ className }: { className?: string }) {
-  const { banner, dismissBanner } = useAppStore()
+  const { banner, dismissBanner, privacyMode } = useAppStore()
   if (!banner) return null
   const t = TONE[banner.tone]
   const Icon = t.icon
@@ -24,8 +25,8 @@ export function StatusBanner({ className }: { className?: string }) {
     >
       <Icon size={16} className={cn('shrink-0', t.icon_)} />
       <div className="flex min-w-0 flex-1 items-baseline gap-2.5">
-        <span className="shrink-0 truncate text-body font-medium text-fg">{banner.title}</span>
-        {banner.detail && <span className="min-w-0 truncate text-xs text-fg-3">{banner.detail}</span>}
+        <span className="shrink-0 truncate text-body font-medium text-fg">{scrubPrivacyDiagnostic(banner.title, privacyMode)}</span>
+        {banner.detail && <span className="min-w-0 truncate text-xs text-fg-3">{scrubPrivacyDiagnostic(banner.detail, privacyMode)}</span>}
       </div>
       {banner.action && (
         <Button size="sm" variant="subtle" onClick={banner.action.run}>

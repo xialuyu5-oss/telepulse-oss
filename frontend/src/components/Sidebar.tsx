@@ -1,9 +1,10 @@
 import { memo, useMemo, type ReactNode } from 'react'
-import { ArrowDownToLine, Bookmark, LayoutGrid, Megaphone, MessageCircle, Plus, RefreshCw, Settings, Users, type LucideIcon } from 'lucide-react'
+import { ArrowDownToLine, Bookmark, LayoutGrid, Megaphone, MessageCircle, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Settings, Users, type LucideIcon } from 'lucide-react'
 import { IconButton, Progress, SectionLabel, Sparkline, StatusDot, Tooltip } from '@/components/ui'
 import { useMedia } from '@/lib/hooks'
 import { useI18n } from '@/lib/i18n'
 import { LIVE_PLATFORMS, PlatformGlyph, platformDisplayName } from '@/lib/platforms'
+import { maskPrivacySource } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { useActiveTaskCount, useAppStore, useTasks } from '@/store'
 import type { PlatformId, SourceKind } from '@/types'
@@ -19,7 +20,8 @@ export const SOURCE_ICON: Record<SourceKind, LucideIcon> = {
 export const Sidebar = memo(function Sidebar() {
   const s = useAppStore()
   const { locale, t } = useI18n()
-  const wide = useMedia('(min-width: 1280px)')
+  const mediaWide = useMedia('(min-width: 1180px)')
+  const wide = mediaWide && !s.sidebarCollapsed
   const badge = useActiveTaskCount()
 
   const savedCount = useMemo(
@@ -60,8 +62,18 @@ export const Sidebar = memo(function Sidebar() {
   )
 
   return (
-    <nav className={cn('flex shrink-0 flex-col border-r border-line bg-panel', wide ? 'w-[232px]' : 'w-[60px]')}>
-      <div className="space-y-0.5 p-2.5">
+    <nav className={cn('flex shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-200', wide ? 'w-[224px]' : 'w-[68px]')}>
+      <div className={cn('flex items-center px-2.5 pt-2.5 pb-1', wide ? 'justify-between' : 'justify-center')}>
+        {wide && <span className="px-1.5 text-[10.5px] font-semibold tracking-wider text-fg-3 uppercase">导航</span>}
+        <IconButton
+          size="xs"
+          icon={wide ? PanelLeftClose : PanelLeftOpen}
+          label={wide ? '收起侧栏' : '展开侧栏'}
+          tooltipSide="right"
+          onClick={s.toggleSidebarCollapsed}
+        />
+      </div>
+      <div className="space-y-1 p-2.5 pt-1">
         <NavItem wide={wide} icon={LayoutGrid} label={t('nav.workbench')} active={s.view === 'workbench'} onClick={() => s.navigate('workbench')} />
         <NavItem
           wide={wide}
@@ -96,7 +108,7 @@ export const Sidebar = memo(function Sidebar() {
                   {t('titlebar.connected')}
                 </span>
               ) : (
-                <span className="text-micro text-fg-4">{t('sidebar.notLoggedIn')}</span>
+                <span className="text-micro text-fg-3">{t('sidebar.notLoggedIn')}</span>
               )}
             </div>
             <div className="ml-[17px] space-y-px border-l border-line pl-2">
@@ -125,7 +137,7 @@ export const Sidebar = memo(function Sidebar() {
                     icon={RefreshCw}
                     label="同步我的收藏夹"
                     iconClassName={s.syncing ? 'animate-spin' : undefined}
-                    className={cn(!s.syncing && 'opacity-0 group-hover:opacity-100')}
+                    className={cn(!s.syncing && 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100')}
                     onClick={(e) => {
                       e.stopPropagation()
                       s.syncSaved()
@@ -137,8 +149,8 @@ export const Sidebar = memo(function Sidebar() {
                 <SourceItem
                   key={src.handle}
                   icon={SOURCE_ICON[src.kind]}
-                  label={src.name}
-                  sub={src.handle}
+                  label={maskPrivacySource(src.name, s.privacyMode)}
+                  sub={s.privacyMode ? '•••' : src.handle}
                   count={src.count}
                   active={s.sourceFilter === src.handle}
                   onClick={() => {
@@ -170,7 +182,7 @@ export const Sidebar = memo(function Sidebar() {
                       }}
                       className={cn(
                         'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body transition-colors',
-                        active ? 'bg-white/[0.06] text-fg' : 'text-fg-2 hover:bg-white/[0.035] hover:text-fg',
+                        active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
                       )}
                     >
                       <PlatformGlyph id={p.id} size={16} />
@@ -178,7 +190,7 @@ export const Sidebar = memo(function Sidebar() {
                       {cnt > 0 ? (
                         <span className="min-w-4 text-right text-micro text-fg-3 tabular-nums">{cnt}</span>
                       ) : (
-                        <span className="text-[10px] text-fg-4">{p.region === 'domestic' ? t('sidebar.domestic') : t('sidebar.overseas')}</span>
+                        <span className="text-[10px] text-fg-3">{p.region === 'domestic' ? t('sidebar.domestic') : t('sidebar.overseas')}</span>
                       )}
                     </button>
                   </Tooltip>
@@ -193,7 +205,7 @@ export const Sidebar = memo(function Sidebar() {
                   }}
                   className={cn(
                     'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body transition-colors',
-                    s.sourceFilter === 'platform:web' ? 'bg-white/[0.06] text-fg' : 'text-fg-2 hover:bg-white/[0.035] hover:text-fg',
+                    s.sourceFilter === 'platform:web' ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
                   )}
                 >
                   <PlatformGlyph id="web" size={16} />
@@ -204,7 +216,7 @@ export const Sidebar = memo(function Sidebar() {
               <button
                 type="button"
                 onClick={() => s.openSettings('accounts')}
-                className="flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-left text-micro text-fg-3 transition-colors hover:bg-white/[0.035] hover:text-fg-2"
+                className="flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-left text-micro text-fg-3 transition-colors hover:bg-tint-1 hover:text-fg-2"
               >
                 <span className={cn('h-1.5 w-1.5 rounded-full', s.multiPlatform.available ? 'bg-ok' : 'bg-warn')} />
                 <span className="truncate">
@@ -232,8 +244,8 @@ export const Sidebar = memo(function Sidebar() {
                     s.navigate('workbench')
                   }}
                   className={cn(
-                    'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-white/[0.05]',
-                    s.sourceFilter === `platform:${p.id}` && 'bg-white/[0.08]',
+                    'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
+                    s.sourceFilter === `platform:${p.id}` && 'bg-tint-2',
                   )}
                 >
                   <PlatformGlyph id={p.id} size={18} />
@@ -276,12 +288,12 @@ function NavItem({
           aria-label={label}
           className={cn(
             'relative flex h-10 w-10 items-center justify-center rounded-[10px] transition-colors',
-            active ? 'bg-white/[0.08] text-accent-fg' : 'text-fg-3 hover:bg-white/[0.05] hover:text-fg-2',
+            active ? 'bg-tint-2 text-accent-fg' : 'text-fg-3 hover:bg-tint-2 hover:text-fg-2',
           )}
         >
           <Icon size={18} />
           {badge && (
-            <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-white tabular-nums">
+            <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--color-accent-btn)] px-1 text-[10px] font-semibold text-[var(--color-accent-ink)] tabular-nums">
               {badge}
             </span>
           )}
@@ -295,7 +307,7 @@ function NavItem({
       onClick={onClick}
       className={cn(
         'group relative flex h-9 w-full items-center gap-3 rounded-lg px-2.5 text-body transition-colors',
-        active ? 'bg-white/[0.07] text-fg' : 'text-fg-2 hover:bg-white/[0.04] hover:text-fg',
+        active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
       )}
     >
       {active && <span className="absolute top-2 bottom-2 -left-2.5 w-[3px] rounded-r-full bg-accent" />}
@@ -327,20 +339,22 @@ function SourceItem({
 }) {
   return (
     <div
-      role="button"
-      tabIndex={0}
-      onClick={onClick}
-      onKeyDown={(e) => e.key === 'Enter' && onClick()}
       title={sub}
       className={cn(
-        'group flex h-8 items-center gap-2 rounded-md px-2 text-[12.5px] transition-colors',
-        active ? 'bg-white/[0.06] text-fg' : 'text-fg-2 hover:bg-white/[0.035] hover:text-fg',
+        'group flex h-8 items-center gap-1 rounded-md px-1 text-[12.5px] transition-colors',
+        active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
       )}
     >
-      <Icon size={14} className={cn('shrink-0', active ? 'text-accent-fg' : 'text-fg-3')} />
-      <span className="min-w-0 flex-1 truncate">{label}</span>
+      <button
+        type="button"
+        onClick={onClick}
+        className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+      >
+        <Icon size={14} className={cn('shrink-0', active ? 'text-accent-fg' : 'text-fg-3')} />
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+      </button>
       {trailing}
-      <span className="min-w-4 text-right text-micro text-fg-4 tabular-nums">{count}</span>
+      <span className="min-w-4 pr-1 text-right text-micro text-fg-3 tabular-nums">{count}</span>
     </div>
   )
 }
@@ -383,7 +397,7 @@ function TransferWidget({ wide }: { wide: boolean }) {
         side="right"
         className="flex justify-center pb-2"
       >
-        <button type="button" onClick={() => s.navigate('downloads')} className="flex w-11 flex-col items-center gap-0.5 rounded-lg py-1.5 hover:bg-white/[0.04]">
+        <button type="button" onClick={() => s.setQueueDrawerOpen(true)} className="flex w-11 flex-col items-center gap-0.5 rounded-lg py-1.5 hover:bg-tint-2">
           <ArrowDownToLine size={14} className={live.length ? 'text-accent-fg' : 'text-fg-4'} />
           <span className="font-mono text-[10px] text-fg-3 tabular-nums">{live.length ? (speed / MB).toFixed(1) : '—'}</span>
         </button>
@@ -395,11 +409,11 @@ function TransferWidget({ wide }: { wide: boolean }) {
     return (
       <button
         type="button"
-        onClick={() => s.navigate('downloads')}
-        className="mx-2.5 mb-2.5 flex items-center gap-2.5 rounded-xl border border-line bg-surface/60 px-3 py-2.5 text-left text-micro text-fg-3 transition-colors hover:border-white/[0.12]"
+        onClick={() => s.setQueueDrawerOpen(true)}
+        className="mx-2.5 mb-2.5 flex items-center gap-2.5 rounded-xl border border-line bg-surface/80 px-3 py-2.5 text-left text-micro text-fg-3 transition-colors hover:border-line-strong hover:bg-surface"
       >
         <ArrowDownToLine size={14} className="text-fg-4" />
-        {isZh ? '没有进行中的下载' : 'No active downloads'}
+        <span className="flex-1 truncate">{isZh ? '传输队列空闲' : 'Queue idle'}</span>
       </button>
     )
   }
@@ -407,8 +421,8 @@ function TransferWidget({ wide }: { wide: boolean }) {
   return (
     <button
       type="button"
-      onClick={() => s.navigate('downloads')}
-      className="mx-2.5 mb-2.5 rounded-xl border border-line bg-surface p-3 text-left transition-colors hover:border-white/[0.12]"
+      onClick={() => s.setQueueDrawerOpen(true)}
+      className="mx-2.5 mb-2.5 rounded-xl border border-line tp-glass-bar p-3 text-left transition-colors hover:border-line-strong"
     >
       <div className="flex items-center justify-between text-micro text-fg-3">
         <span className="flex items-center gap-1.5">

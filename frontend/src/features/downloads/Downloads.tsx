@@ -3,12 +3,14 @@ import {
   ArrowDownToLine,
   ArrowUp,
   Bell,
+  BellOff,
   CircleAlert,
   CircleCheck,
   Clock,
   FolderOpen,
   Gauge,
   History,
+  Image as ImageIcon,
   Inbox,
   Layers,
   MonitorPlay,
@@ -25,6 +27,7 @@ import { backend } from '@/lib/backend'
 import { formatBytes, formatEta, formatEtaWords, formatRelative, formatSpeed } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import { dcLocationLabel, PlatformGlyph, platformById, platformDisplayName } from '@/lib/platforms'
+import { maskPrivacyPath, maskPrivacySource, maskPrivacyTitle, maskPrivacyUrl } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { filePath, useAppStore, useQueuePosition, useTasks } from '@/store'
 import type { DownloadTask, ResumeBitmapInfo } from '@/types'
@@ -101,7 +104,7 @@ export function Downloads() {
             <div className="mr-auto">
               <h1 className="text-xl font-semibold tracking-tight text-fg">{t('nav.downloads')}</h1>
               <p className="mt-0.5 text-micro text-fg-3">
-                MTProto 512KB &amp; Multi-Platform · <span className="font-mono">{s.downloadDir}</span>
+                MTProto 512KB &amp; Multi-Platform · <span className="font-mono">{maskPrivacyPath(s.downloadDir, s.privacyMode)}</span>
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -185,7 +188,7 @@ export function Downloads() {
             </div>
             <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1 pb-1">
               <div className="mr-2 flex items-center gap-2 text-micro whitespace-nowrap text-fg-2">
-                <Bell size={13} className="shrink-0 text-fg-3" />
+                {s.notify ? <Bell size={13} className="shrink-0 text-accent-fg" /> : <BellOff size={13} className="shrink-0 text-fg-4" />}
                 {t('dl.notifyDone')}
                 <Switch size="sm" checked={s.notify} onChange={s.setNotify} label={t('dl.notifyDone')} />
               </div>
@@ -224,7 +227,7 @@ export function Downloads() {
           </div>
           {!visible.length && (
             <div className="flex flex-col items-center py-24 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-white/[0.03] text-fg-3">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-tint-1 text-fg-3">
                 <Inbox size={20} />
               </div>
               <div className="mt-4 text-body font-medium text-fg-2">{tasks.length ? t('dl.emptyFilter') : t('dl.emptyTitle')}</div>
@@ -324,23 +327,42 @@ const TaskRow = memo(function TaskRow({
     fn()
   }
 
+  const isImage = m.mediaKind === 'image'
   const actions: { icon: LucideIcon; label: string; run: () => void; danger?: boolean }[] = []
   if (task.status === 'downloading') {
-    actions.push({ icon: MonitorPlay, label: isZh ? '程序内边下边播' : 'Stream in App', run: () => s.playMedia(m, 'internal') })
+    if (!isImage) {
+      actions.push({ icon: MonitorPlay, label: isZh ? '程序内边下边播' : 'Stream in App', run: () => s.playMedia(m, 'internal') })
+    }
     actions.push({ icon: Pause, label: isZh ? '暂停' : 'Pause', run: () => s.pause(task.id) })
   }
   if (task.status === 'queued') actions.push({ icon: ArrowUp, label: isZh ? '排到队首' : 'Move to Top', run: () => s.prioritize(task.id) })
   if (task.status === 'paused') {
-    actions.push({ icon: MonitorPlay, label: isZh ? '程序内边下边播' : 'Stream in App', run: () => s.playMedia(m, 'internal') })
+    if (!isImage) {
+      actions.push({ icon: MonitorPlay, label: isZh ? '程序内边下边播' : 'Stream in App', run: () => s.playMedia(m, 'internal') })
+    }
     actions.push({ icon: Play, label: isZh ? '继续（断点续传）' : 'Resume', run: () => s.resume(task.id) })
   }
   if (task.status === 'failed') actions.push({ icon: RotateCw, label: isZh ? '重试' : 'Retry', run: () => s.resume(task.id) })
   if (task.status === 'done') {
+    if (isImage) {
+      actions.push({ icon: ImageIcon, label: isZh ? '查看原图' : 'View Image', run: () => s.playMedia(m, 'internal') })
+    }
     actions.push({ icon: Play, label: isZh ? '打开文件' : 'Open File', run: () => s.openFile(m, resolvedPath) })
   }
   actions.push({ icon: FolderOpen, label: isZh ? '打开所在文件夹' : 'Open Folder', run: () => s.reveal(resolvedPath) })
   if (task.status === 'done') actions.push({ icon: Trash2, label: isZh ? '删除记录（保留文件）' : 'Remove Entry (Keep File)', run: () => s.removeTask(task.id), danger: true })
   else actions.push({ icon: X, label: isZh ? '取消下载' : 'Cancel Download', run: () => s.cancel(task.id), danger: true })
+
+  const rawSourceLabel =
+    m.platform === 'telegram'
+      ? m.source.kind === 'saved'
+        ? isZh
+          ? '收藏夹'
+          : 'Saved Messages'
+        : m.source.handle
+      : m.source.name
+  const displayTitle = maskPrivacyTitle(m.title, s.privacyMode)
+  const displaySource = maskPrivacySource(rawSourceLabel, s.privacyMode)
 
   if (compact) {
     return (
@@ -348,12 +370,12 @@ const TaskRow = memo(function TaskRow({
         role="row"
         onClick={() => onSelect(task.id)}
         className={cn(
-          'rounded-xl border p-3 transition-colors',
-          selected ? 'border-accent/40 bg-accent/[0.06]' : 'border-line bg-surface/60 hover:bg-white/[0.03]',
+          'group rounded-xl border p-3 transition-colors',
+          selected ? 'border-accent/40 bg-accent/[0.06]' : 'border-line bg-surface/60 hover:bg-tint-1',
         )}
       >
         <div className="flex items-center gap-3">
-          <div className="relative h-9 w-[56px] shrink-0 overflow-hidden rounded-md bg-black ring-1 ring-white/[0.06]">
+          <div className="relative h-9 w-[56px] shrink-0 overflow-hidden rounded-md bg-black ring-1 ring-line">
             <img
               src={m.thumb}
               alt=""
@@ -361,8 +383,10 @@ const TaskRow = memo(function TaskRow({
               decoding="async"
               draggable={false}
               className={cn(
-                'h-full w-full object-cover',
+                'h-full w-full object-cover transition-[filter,transform] duration-200',
                 m.selfDestruct && 'blur-sm',
+                s.privacyMode && 'scale-110 blur-lg',
+                s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
                 (task.status === 'paused' || task.status === 'queued' || task.status === 'failed') && 'opacity-60 grayscale-[45%]',
               )}
             />
@@ -373,10 +397,10 @@ const TaskRow = memo(function TaskRow({
             )}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="truncate text-body font-medium text-fg">{m.title}</div>
+            <div className="truncate text-body font-medium text-fg">{displayTitle}</div>
             <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-micro text-fg-3">
               <PlatformGlyph id={m.platform} size={12} />
-              <span className="truncate">{m.platform === 'telegram' ? (m.source.kind === 'saved' ? (isZh ? '收藏夹' : 'Saved Messages') : m.source.handle) : m.source.name}</span>
+              <span className="truncate">{displaySource}</span>
               <span className="text-fg-4">·</span>
               <span className="shrink-0 tabular-nums">{formatBytes(task.total)}</span>
             </div>
@@ -427,10 +451,10 @@ const TaskRow = memo(function TaskRow({
       className={cn(
         'group rounded-xl border px-3 py-2.5 [contain:layout_paint] transition-colors',
         ROW_GRID,
-        selected ? 'border-accent/40 bg-accent/[0.06]' : 'border-transparent hover:bg-white/[0.03]',
+        selected ? 'border-accent/40 bg-accent/[0.06]' : 'border-transparent hover:bg-tint-1',
       )}
     >
-      <div className="relative h-8 w-[52px] overflow-hidden rounded-md bg-black ring-1 ring-white/[0.06] @[780px]:h-9 @[780px]:w-16">
+      <div className="relative h-8 w-[52px] overflow-hidden rounded-md bg-black ring-1 ring-line @[780px]:h-9 @[780px]:w-16">
         <img
           src={m.thumb}
           alt=""
@@ -438,8 +462,10 @@ const TaskRow = memo(function TaskRow({
           decoding="async"
           draggable={false}
           className={cn(
-            'h-full w-full object-cover',
+            'h-full w-full object-cover transition-[filter,transform] duration-200',
             m.selfDestruct && 'blur-sm',
+            s.privacyMode && 'scale-110 blur-lg',
+            s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
             (task.status === 'paused' || task.status === 'queued' || task.status === 'failed') && 'opacity-60 grayscale-[45%]',
           )}
         />
@@ -451,10 +477,10 @@ const TaskRow = memo(function TaskRow({
       </div>
 
       <div className="min-w-0">
-        <div className="truncate text-body font-medium text-fg">{m.title}</div>
+        <div className="truncate text-body font-medium text-fg">{displayTitle}</div>
         <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-micro text-fg-3">
           <PlatformGlyph id={m.platform} size={12} />
-          <span className="truncate">{m.platform === 'telegram' ? (m.source.kind === 'saved' ? (isZh ? '收藏夹' : 'Saved Messages') : m.source.handle) : m.source.name}</span>
+          <span className="truncate">{displaySource}</span>
           <span className="text-fg-4">·</span>
           <span className="shrink-0 tabular-nums">{formatBytes(task.total)}</span>
           {task.interrupted && (
@@ -550,10 +576,19 @@ function TaskDetail({ task, compact, onClose }: { task?: DownloadTask; compact?:
         {onClose && <IconButton size="xs" icon={X} label={isZh ? '关闭' : 'Close'} onClick={onClose} />}
       </div>
       <div key={task.id} className="flex-1 space-y-4 overflow-y-auto p-4 animate-fade-in">
-        <div className="relative aspect-video overflow-hidden rounded-xl bg-black ring-1 ring-white/[0.08]">
-          <img src={m.thumb} alt="" draggable={false} className={cn('h-full w-full object-cover', m.selfDestruct && 'scale-110 blur-lg')} />
-          <div className="absolute inset-0 bg-[linear-gradient(180deg,transparent_35%,rgb(0_0_0/0.8)_100%)]" />
-          <div className="absolute right-3 bottom-3 left-3 flex items-end justify-between">
+        <div className="group relative aspect-video overflow-hidden rounded-xl bg-black ring-1 ring-line">
+          <img
+            src={m.thumb}
+            alt=""
+            draggable={false}
+            className={cn(
+              'h-full w-full object-cover transition-[filter,transform] duration-200',
+              (m.selfDestruct || s.privacyMode) && 'scale-110 blur-lg',
+              s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
+            )}
+          />
+          <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,transparent_35%,rgb(0_0_0/0.8)_100%)]" />
+          <div className="pointer-events-none absolute right-3 bottom-3 left-3 flex items-end justify-between">
             <span className="font-mono text-[28px] leading-none font-semibold text-white tabular-nums">
               {(pct * 100).toFixed(task.status === 'done' ? 0 : 1)}
               <span className="ml-0.5 text-sm text-white/60">%</span>
@@ -562,9 +597,9 @@ function TaskDetail({ task, compact, onClose }: { task?: DownloadTask; compact?:
           </div>
         </div>
         <div>
-          <div className="text-body font-semibold text-fg">{m.title}</div>
-          <div className="mt-1 truncate font-mono text-[11.5px] text-fg-3" title={m.fileName}>
-            {m.fileName}
+          <div className="text-body font-semibold text-fg">{maskPrivacyTitle(m.title, s.privacyMode)}</div>
+          <div className="mt-1 truncate font-mono text-[11.5px] text-fg-3" title={maskPrivacyTitle(m.fileName, s.privacyMode)}>
+            {maskPrivacyTitle(m.fileName, s.privacyMode)}
           </div>
         </div>
 
@@ -602,17 +637,23 @@ function TaskDetail({ task, compact, onClose }: { task?: DownloadTask; compact?:
 
         <dl className="space-y-2.5 text-xs">
           <DetailRow label={isZh ? '保存到' : 'Save To'}>
-            <span className="font-mono text-[11.5px] select-text">{resolvedPath}</span>
+            <span className="font-mono text-[11.5px] select-text">{maskPrivacyPath(resolvedPath, s.privacyMode)}</span>
           </DetailRow>
           <DetailRow label={isZh ? '来源' : 'Source'}>
-            {m.source.name}{' '}
+            {maskPrivacySource(m.source.name, s.privacyMode)}{' '}
             <span className="font-mono text-[11.5px] text-fg-3">
-              {m.platform === 'telegram' ? (m.source.kind === 'saved' ? '' : m.source.handle) : platformDisplayName(m.platform, locale)}
+              {m.platform === 'telegram'
+                ? m.source.kind === 'saved'
+                  ? ''
+                  : s.privacyMode
+                    ? '•••'
+                    : m.source.handle
+                : platformDisplayName(m.platform, locale)}
             </span>
           </DetailRow>
           {m.url && (
             <DetailRow label={isZh ? '原始链接' : 'Origin URL'}>
-              <span className="font-mono text-[11.5px] select-text">{m.url}</span>
+              <span className="font-mono text-[11.5px] select-text">{maskPrivacyUrl(m.url, s.privacyMode)}</span>
             </DetailRow>
           )}
           <DetailRow label={m.platform === 'telegram' ? (isZh ? '数据中心' : 'Data Center') : isZh ? '所属平台' : 'Platform'}>
@@ -638,8 +679,14 @@ function TaskDetail({ task, compact, onClose }: { task?: DownloadTask; compact?:
           </Button>
         )}
         {task.status === 'done' && (
-          <Button size="sm" variant="primary" icon={Play} className="flex-1" onClick={() => s.openFile(m, resolvedPath)}>
-            {isZh ? '打开文件' : 'Open File'}
+          <Button
+            size="sm"
+            variant="primary"
+            icon={m.mediaKind === 'image' ? ImageIcon : Play}
+            className="flex-1"
+            onClick={() => (m.mediaKind === 'image' ? s.playMedia(m, 'internal') : s.openFile(m, resolvedPath))}
+          >
+            {m.mediaKind === 'image' ? (isZh ? '查看原图' : 'View Image') : isZh ? '打开文件' : 'Open File'}
           </Button>
         )}
         <Button size="sm" icon={FolderOpen} className="flex-1" onClick={() => s.reveal(resolvedPath)}>
@@ -745,7 +792,7 @@ const ChunkMap = memo(function ChunkMap({
       </div>
       <div className="mt-2.5 grid gap-[3px]" style={{ gridTemplateColumns: `repeat(${COLS}, minmax(0, 1fr))` }}>
         {Array.from({ length: N }, (_, i) => {
-          let cls = 'bg-white/[0.06]'
+          let cls = 'bg-tint-2'
           if (task.status === 'done') {
             cls = 'bg-ok/80'
           } else if (bitmap && bitmap.cells.length === N) {
@@ -762,7 +809,7 @@ const ChunkMap = memo(function ChunkMap({
       <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-fg-3">
         <Legend cls={doneColor} label={isZh ? '已完成' : 'Completed'} />
         {inflight > 0 && <Legend cls="bg-accent-hi" label={isZh ? `并发传输 (${inflight} 连接)` : `Active (${inflight} conns)`} />}
-        <Legend cls="bg-white/[0.08]" label={isZh ? '待下载' : 'Pending'} />
+        <Legend cls="bg-tint-2" label={isZh ? '待下载' : 'Pending'} />
       </div>
     </div>
   )

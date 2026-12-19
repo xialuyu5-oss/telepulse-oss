@@ -24,7 +24,7 @@ export function QuotaModal() {
       />
 
       <div className="space-y-4 px-5 pb-5">
-        <div className="rounded-xl border border-line bg-white/[0.025] p-4">
+        <div className="rounded-xl border border-line bg-tint-1 p-4">
           <div className="flex items-center justify-between gap-3">
             <div>
               <div className="text-micro text-fg-3">
@@ -43,7 +43,7 @@ export function QuotaModal() {
               {locked ? (isZh ? '今日已用完' : 'Daily Limit Reached') : isZh ? `已用 ${q.daily_used} 次` : `${q.daily_used} used`}
             </Chip>
           </div>
-          <div className="mt-3 h-2 overflow-hidden rounded-full bg-white/[0.06]">
+          <div className="mt-3 h-2 overflow-hidden rounded-full bg-tint-2">
             <div
               className={locked ? 'h-full rounded-full bg-warn transition-all' : 'h-full rounded-full bg-accent transition-all'}
               style={{ width: `${Math.min(100, Math.round((q.daily_used / Math.max(1, q.daily_limit)) * 100))}%` }}
@@ -71,7 +71,7 @@ export function QuotaModal() {
           </div>
         )}
 
-        <div className="space-y-2 rounded-xl border border-line bg-white/[0.015] p-3.5 text-micro leading-relaxed text-fg-2">
+        <div className="space-y-2 rounded-xl border border-line bg-tint-1 p-3.5 text-micro leading-relaxed text-fg-2">
           <div className="flex items-center gap-2 font-medium text-fg">
             <Lock size={13} className="text-accent-fg" />
             <span>{isZh ? '去重计数与开源限制说明' : 'Deduplicated Counting & Open-Source Limits'}</span>

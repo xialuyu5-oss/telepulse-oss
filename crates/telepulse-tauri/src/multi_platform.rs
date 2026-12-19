@@ -271,6 +271,88 @@ impl ExternalDownloadManager {
         let (target_url, target_referer) = normalize_platform_target(&clean_url, platform.id);
         let proxy_opt = effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy);
         let proxy_desc = proxy_label(proxy_opt.as_deref());
+
+        if is_direct_image_media_id(media_id)
+            || detect_direct_image_ext(&clean_url).is_some()
+            || detect_direct_image_ext(file_name).is_some()
+        {
+            if let Err(e) = tokio::fs::create_dir_all(download_dir).await {
+                self.clear_run_cancel(media_id, run_id);
+                return Err(format!("无法创建下载目录: {e}"));
+            }
+            let _permit = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let del = delete_on_cancel.load(Ordering::Relaxed);
+                    self.clear_run_cancel(media_id, run_id);
+                    return Err(if del { "已取消排队".into() } else { "任务已暂停".into() });
+                }
+                res = self.permit_pool.acquire() => res,
+            };
+            let ref_hint = self
+                .thumb_meta
+                .lock()
+                .ok()
+                .and_then(|m| m.get(media_id).map(|v| v.1.clone()))
+                .filter(|s| !s.is_empty())
+                .or_else(|| target_referer.map(|s| s.to_string()));
+            let res = download_direct_image_to_disk(
+                &clean_url,
+                download_dir,
+                file_name,
+                media_id,
+                ref_hint.as_deref(),
+                proxy_opt.as_deref(),
+                cancel.clone(),
+                on_progress,
+            )
+            .await;
+            self.clear_run_cancel(media_id, run_id);
+            match res {
+                Ok(resolved_path) => {
+                    let size_bytes = tokio::fs::metadata(&resolved_path)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    diag_log::append_diag_log(
+                        data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "download".into(),
+                            engine: "direct-img".into(),
+                            platform: platform.name.into(),
+                            url: clean_url,
+                            ok: true,
+                            elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                            proxy_used: proxy_desc,
+                            summary: format!("图片下载完成 ({size_bytes} bytes)"),
+                            detail: format!("path={}", resolved_path.display()),
+                        },
+                    );
+                    return Ok(resolved_path);
+                }
+                Err(err) => {
+                    diag_log::append_diag_log(
+                        data_dir,
+                        DiagLogEntry {
+                            id: 0,
+                            timestamp_ms: 0,
+                            action: "download".into(),
+                            engine: "direct-img".into(),
+                            platform: platform.name.into(),
+                            url: clean_url,
+                            ok: false,
+                            elapsed_ms: dl_started.elapsed().as_millis() as u64,
+                            proxy_used: proxy_desc,
+                            summary: redact_ytdlp_diag(&err, settings),
+                            detail: String::new(),
+                        },
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
         let yt_dlp_opt = if is_single_direct {
             None
         } else {
@@ -295,7 +377,7 @@ impl ExternalDownloadManager {
                     ok: false,
                     elapsed_ms: dl_started.elapsed().as_millis() as u64,
                     proxy_used: proxy_desc,
-                    summary: err.clone(),
+                    summary: redact_ytdlp_diag(&err, settings),
                     detail: "yt-dlp binary not found".into(),
                 },
             );
@@ -591,6 +673,7 @@ impl ExternalDownloadManager {
         let mut attempt_err: Option<String> = None;
         let mut attempts_used: usize = 0;
         let mut last_stderr = String::new();
+        let mut last_cookies_tag: &'static str = "none";
 
         for attempt in 0..2 {
             attempts_used = attempt + 1;
@@ -640,7 +723,13 @@ impl ExternalDownloadManager {
             if let Some(referer) = target_referer {
                 cmd.args(["--referer", referer]);
             }
-            apply_cookies_args(&mut cmd, settings);
+            match apply_cookies_args(&mut cmd, settings, Some(platform.id), &target_url) {
+                Ok(tag) => last_cookies_tag = tag,
+                Err(e) => {
+                    self.clear_run_cancel(media_id, run_id);
+                    return Err(e);
+                }
+            }
 
             cmd.arg("-o").arg(&rel_out_template).arg("--").arg(&target_url);
 
@@ -817,10 +906,11 @@ impl ExternalDownloadManager {
                     ok: false,
                     elapsed_ms: dl_started.elapsed().as_millis() as u64,
                     proxy_used: proxy_desc,
-                    summary: err.clone(),
+                    summary: redact_ytdlp_diag(&err, settings),
                     detail: format!(
-                        "attempts={attempts_used} target={target_url} cookies={}\n{last_stderr}",
-                        settings.web_cookies_browser
+                        "attempts={attempts_used} platform={} cookies={last_cookies_tag}\n{}",
+                        platform.id,
+                        redact_ytdlp_diag(&last_stderr, settings)
                     ),
                 },
             );
@@ -1042,16 +1132,21 @@ pub fn extract_primary_url(raw: &str) -> Option<String> {
         "youtu.be/",
         "bilibili.com/",
         "www.bilibili.com/",
+        "live.bilibili.com/",
         "b23.tv/",
+        "bili2233.cn/",
         "douyin.com/",
         "www.douyin.com/",
         "v.douyin.com/",
+        "iesdouyin.com/",
         "xiaohongshu.com/",
         "www.xiaohongshu.com/",
         "xhslink.com/",
         "kuaishou.com/",
         "v.kuaishou.com/",
         "weibo.com/",
+        "weibo.cn/",
+        "video.weibo.com/",
         "m.weibo.cn/",
         "ixigua.com/",
         "www.ixigua.com/",
@@ -1063,18 +1158,26 @@ pub fn extract_primary_url(raw: &str) -> Option<String> {
         "twitter.com/",
         "fxtwitter.com/",
         "vxtwitter.com/",
+        "video.twimg.com/",
         "tiktok.com/",
         "www.tiktok.com/",
         "vt.tiktok.com/",
+        "vm.tiktok.com/",
         "instagram.com/",
         "www.instagram.com/",
+        "instagr.am/",
         "reddit.com/",
         "www.reddit.com/",
         "old.reddit.com/",
         "redd.it/",
         "v.redd.it/",
         "twitch.tv/",
+        "www.twitch.tv/",
         "clips.twitch.tv/",
+        "kick.com/",
+        "www.kick.com/",
+        "tumblr.com/",
+        "www.tumblr.com/",
         "vimeo.com/",
         "player.vimeo.com/",
         "facebook.com/",
@@ -1220,10 +1323,24 @@ pub fn classify_platform(url: &str) -> PlatformMeta {
             is_domestic: false,
         };
     }
-    if host_matches(host, "instagram.com") {
+    if host_matches(host, "instagram.com") || host_matches(host, "instagr.am") {
         return PlatformMeta {
             id: "instagram",
             name: "Instagram",
+            is_domestic: false,
+        };
+    }
+    if host_matches(host, "kick.com") {
+        return PlatformMeta {
+            id: "kick",
+            name: "Kick",
+            is_domestic: false,
+        };
+    }
+    if host_matches(host, "tumblr.com") {
+        return PlatformMeta {
+            id: "tumblr",
+            name: "Tumblr",
             is_domestic: false,
         };
     }
@@ -1559,6 +1676,7 @@ pub fn find_node_exe() -> Option<PathBuf> {
 }
 
 fn detect_installed_browsers() -> Vec<String> {
+    #[allow(unused_mut)]
     let mut out = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -1569,6 +1687,48 @@ fn detect_installed_browsers() -> Vec<String> {
             ("edge", PathBuf::from(&local_app).join(r"Microsoft\Edge\User Data")),
             ("chrome", PathBuf::from(&local_app).join(r"Google\Chrome\User Data")),
             ("brave", PathBuf::from(&local_app).join(r"BraveSoftware\Brave-Browser\User Data")),
+            ("chromium", PathBuf::from(&local_app).join(r"Chromium\User Data")),
+            ("vivaldi", PathBuf::from(&local_app).join(r"Vivaldi\User Data")),
+            ("opera", PathBuf::from(&roaming).join(r"Opera Software\Opera Stable")),
+        ];
+        for (id, path) in checks {
+            if path.exists() {
+                out.push(id.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let app_support = PathBuf::from(&home).join("Library/Application Support");
+        let checks = [
+            ("safari", PathBuf::from(&home).join("Library/Cookies")),
+            ("firefox", app_support.join("Firefox/Profiles")),
+            ("chrome", app_support.join("Google/Chrome")),
+            ("edge", app_support.join("Microsoft Edge")),
+            ("brave", app_support.join("BraveSoftware/Brave-Browser")),
+            ("chromium", app_support.join("Chromium")),
+            ("vivaldi", app_support.join("Vivaldi")),
+            ("opera", app_support.join("com.operasoftware.Opera")),
+        ];
+        for (id, path) in checks {
+            if path.exists() {
+                out.push(id.to_string());
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let config = PathBuf::from(&home).join(".config");
+        let checks = [
+            ("firefox", PathBuf::from(&home).join(".mozilla/firefox")),
+            ("chrome", config.join("google-chrome")),
+            ("edge", config.join("microsoft-edge")),
+            ("brave", config.join("BraveSoftware/Brave-Browser")),
+            ("chromium", config.join("chromium")),
+            ("vivaldi", config.join("vivaldi")),
+            ("opera", config.join("opera")),
         ];
         for (id, path) in checks {
             if path.exists() {
@@ -1594,20 +1754,185 @@ pub fn detect_status(data_dir: &Path, custom_path: &str) -> MultiPlatformStatus 
     }
 }
 
-fn apply_cookies_args(cmd: &mut Command, settings: &AppSettings) {
-    let browser = settings.web_cookies_browser.trim();
+pub fn sanitize_browser_profile_name(raw: &str) -> Option<String> {
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn validate_cookie_file_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        return Err("Cookies 文件路径包含非法控制字符".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Cookies 文件路径为空".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Cookies 文件路径非法（禁止以 '-' 开头）".into());
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("Cookies 文件必须使用绝对路径".into());
+    }
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|_| "配置的 Cookies 文件不存在或无法访问（已阻止回退至全局凭据）".to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("Cookies 文件路径异常（拒绝目录或符号链接）".into());
+    }
+    Ok(p.to_path_buf())
+}
+
+fn redact_ytdlp_diag(raw: &str, settings: &AppSettings) -> String {
+    let mut out = raw.to_string();
+    let global_file = settings.web_cookies_file.trim();
+    if !global_file.is_empty() {
+        out = out.replace(global_file, "[REDACTED_COOKIE_FILE]");
+    }
+    for v in settings.web_platform_cookies.values() {
+        let p = v.trim();
+        if !p.is_empty() {
+            out = out.replace(p, "[REDACTED_COOKIE_FILE]");
+        }
+    }
+    let custom_exe = settings.custom_yt_dlp_path.trim();
+    if !custom_exe.is_empty() {
+        out = out.replace(custom_exe, "[yt-dlp]");
+    }
+    let prof = settings.web_cookies_profile.trim();
+    if prof.len() >= 3 && !matches!(prof.to_ascii_lowercase().as_str(), "default" | "profile") {
+        out = out.replace(prof, "[REDACTED_PROFILE]");
+    }
+    let browser = settings.web_cookies_browser.trim().to_ascii_lowercase();
+    if !browser.is_empty() && !matches!(browser.as_str(), "none" | "file") && !prof.is_empty() {
+        let combined = format!("{browser}:{prof}");
+        out = out.replace(&combined, &format!("{browser}:[REDACTED_PROFILE]"));
+    }
+    diag_log::redact_sensitive(&out)
+}
+
+pub fn resolve_cookies_cli_pair(
+    settings: &AppSettings,
+    platform_id: Option<&str>,
+) -> Result<Option<(&'static str, String, &'static str)>, String> {
+    let pid_opt = platform_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref pid) = pid_opt {
+        if matches!(pid.as_str(), "web" | "direct" | "local") {
+            return Ok(None);
+        }
+        let mut match_count: usize = 0;
+        let mut matched_path: Option<&str> = None;
+        for (k, v) in &settings.web_platform_cookies {
+            if k.trim().eq_ignore_ascii_case(pid) {
+                match_count += 1;
+                if match_count > 1 {
+                    return Err(format!(
+                        "平台 {pid} 存在冲突的多条 Cookies 文件配置（大小写重复），已拒绝请求"
+                    ));
+                }
+                if v.trim().is_empty() {
+                    return Err(format!(
+                        "平台 {pid} 存在空白 Cookies 文件覆盖配置，已拒绝回退至全局凭据"
+                    ));
+                }
+                matched_path = Some(v.as_str());
+            }
+        }
+        if let Some(path) = matched_path {
+            let valid = validate_cookie_file_path(path)?;
+            return Ok(Some((
+                "--cookies",
+                valid.to_string_lossy().to_string(),
+                "platform-file",
+            )));
+        }
+    } else {
+        return Ok(None);
+    }
+
+    let browser = settings.web_cookies_browser.trim().to_ascii_lowercase();
     if browser.is_empty() || browser == "none" {
-        return;
+        return Ok(None);
     }
     if browser == "file" {
-        let f = settings.web_cookies_file.trim();
-        if !f.is_empty() && Path::new(f).is_file() {
-            cmd.arg("--cookies").arg(f);
+        if settings.web_cookies_file.trim().is_empty() {
+            return Err("已选择全局 cookies.txt 模式但未配置有效文件路径".into());
         }
-        return;
+        let valid = validate_cookie_file_path(&settings.web_cookies_file)?;
+        return Ok(Some((
+            "--cookies",
+            valid.to_string_lossy().to_string(),
+            "global-file",
+        )));
     }
-    if matches!(browser, "firefox" | "edge" | "chrome" | "brave") {
-        cmd.arg("--cookies-from-browser").arg(browser);
+    if matches!(
+        browser.as_str(),
+        "firefox" | "edge" | "chrome" | "brave" | "chromium" | "vivaldi" | "opera" | "safari"
+    ) {
+        if settings
+            .web_cookies_profile
+            .chars()
+            .any(|c| c.is_control() || c == '\0')
+        {
+            return Err(
+                "浏览器配置集 (Profile) 名称包含非法控制字符，已拒绝回退至默认 Profile"
+                    .to_string(),
+            );
+        }
+        let prof_raw = settings.web_cookies_profile.trim();
+        if prof_raw.is_empty() {
+            return Ok(Some(("--cookies-from-browser", browser, "browser")));
+        }
+        let prof = sanitize_browser_profile_name(prof_raw).ok_or_else(|| {
+            "浏览器配置集 (Profile) 名称不合法，已拒绝回退至默认 Profile".to_string()
+        })?;
+        return Ok(Some((
+            "--cookies-from-browser",
+            format!("{browser}:{prof}"),
+            "browser-profile",
+        )));
+    }
+    Err("不支持的浏览器 Cookies 来源配置".into())
+}
+
+fn apply_cookies_args(
+    cmd: &mut Command,
+    settings: &AppSettings,
+    platform_id: Option<&str>,
+    target_url: &str,
+) -> Result<&'static str, String> {
+    if let Some(pid) = platform_id {
+        let target_pid = classify_platform(target_url).id;
+        if target_pid != pid {
+            return Ok("none");
+        }
+    }
+    match resolve_cookies_cli_pair(settings, platform_id)? {
+        Some((flag, val, tag)) => {
+            cmd.arg(flag).arg(val);
+            Ok(tag)
+        }
+        None => Ok("none"),
     }
 }
 
@@ -2546,6 +2871,304 @@ where
     Ok(final_out)
 }
 
+pub fn detect_direct_image_ext(url_or_name: &str) -> Option<&'static str> {
+    let trimmed = url_or_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (path_part, query_part) = no_frag
+        .split_once('?')
+        .map(|(p, q)| (p, Some(q)))
+        .unwrap_or((no_frag, None));
+    let lower_path = path_part.to_ascii_lowercase();
+    for (suffix, canonical) in [
+        (".jpeg", "jpg"),
+        (".jpg", "jpg"),
+        (".png", "png"),
+        (".webp", "webp"),
+        (".gif", "gif"),
+        (".bmp", "bmp"),
+        (".avif", "avif"),
+        (".heic", "heic"),
+        (".heif", "heif"),
+    ] {
+        if lower_path.ends_with(suffix) {
+            return Some(canonical);
+        }
+    }
+    if lower_path.contains("pbs.twimg.com/media/") {
+        if let Some(q) = query_part {
+            let lower_q = q.to_ascii_lowercase();
+            for pair in lower_q.split('&') {
+                if let Some(fmt) = pair.strip_prefix("format=") {
+                    return match fmt {
+                        "jpg" | "jpeg" => Some("jpg"),
+                        "png" => Some("png"),
+                        "webp" => Some("webp"),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn image_mime_for_ext(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "heic" | "heif" => "image/heic",
+        _ => "image/jpeg",
+    }
+}
+
+fn is_direct_image_media_id(media_id: &str) -> bool {
+    media_id.starts_with("ext:img:")
+        || media_id.starts_with("ext:tgweb_img:")
+        || media_id.starts_with("ext:x:img_")
+        || media_id.starts_with("ext:x:img:")
+}
+
+fn detect_image_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        Some("jpg")
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some("png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.starts_with(b"BM") {
+        Some("bmp")
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis" | b"mif1" | b"heic" | b"heix")
+    {
+        if matches!(&bytes[8..12], b"heic" | b"heix" | b"mif1") {
+            Some("heic")
+        } else {
+            Some("avif")
+        }
+    } else {
+        None
+    }
+}
+
+fn derive_direct_image_title_and_ext(url: &str, ext: &str) -> (String, String) {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let no_q = no_frag.split('?').next().unwrap_or(no_frag);
+    let leaf = no_q
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image");
+    let stem_raw = split_known_video_ext(leaf, ext).0.trim();
+    let base_stem = if stem_raw.is_empty() {
+        "image"
+    } else {
+        stem_raw
+    };
+    let clean_stem = format_title_stem_with_ellipsis(base_stem, MAX_TITLE_STEM_CHARS);
+    let title = truncate_display_title(base_stem);
+    let dot_ext = format!(".{}", ext.trim_start_matches('.'));
+    (title, format!("{clean_stem}{dot_ext}"))
+}
+
+async fn fetch_remote_bytes_bounded(
+    url: &str,
+    referer: Option<&str>,
+    proxy_opt: Option<&str>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if !is_mobile_os() {
+        let curl_bin = if cfg!(target_os = "windows") {
+            find_in_path("curl.exe").unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\curl.exe"))
+        } else {
+            find_in_path("curl").unwrap_or_else(|| PathBuf::from("curl"))
+        };
+        if curl_bin.is_file() || !cfg!(target_os = "windows") {
+            let mut cmd = new_hidden_cmd(&curl_bin);
+            cmd.args([
+                "-fsSL",
+                "--max-time",
+                "35",
+                "-A",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ]);
+            if let Some(ref_url) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.arg("-e").arg(ref_url);
+            }
+            match proxy_opt.map(str::trim) {
+                Some("") => {
+                    cmd.args(["--noproxy", "*"]);
+                }
+                Some(p) => {
+                    let p_arg = p
+                        .strip_prefix("socks5://")
+                        .map(|r| format!("socks5h://{r}"))
+                        .unwrap_or_else(|| p.to_string());
+                    cmd.arg("-x").arg(p_arg);
+                }
+                None => {}
+            }
+            cmd.arg(url);
+            let (status, stdout_bytes, stderr_bytes) = run_hidden_cmd_bounded(
+                cmd,
+                Duration::from_secs(40),
+                max_bytes as u64,
+                128 * 1024,
+                "下载远程资源超时（40 秒）".to_string(),
+            )
+            .await?;
+            if !status.success() {
+                let err = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+                return Err(if err.is_empty() {
+                    format!("请求失败 (exit={:?})", status.code())
+                } else {
+                    format!("请求失败: {err}")
+                });
+            }
+            return Ok(stdout_bytes);
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(40))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| format!("构造 HTTP 客户端失败: {e}"))?;
+    let mut req = client.get(url);
+    if let Some(ref_url) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header(reqwest::header::REFERER, ref_url);
+    }
+    let mut resp = req.send().await.map_err(|e| format!("请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP 状态失败: {}", resp.status()));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取响应流失败: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("远程资源大小超过限制".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_direct_image_to_disk<F>(
+    image_url: &str,
+    download_dir: &str,
+    file_name: &str,
+    media_id: &str,
+    referer: Option<&str>,
+    proxy_opt: Option<&str>,
+    cancel: CancellationToken,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(TransferProgress) + Send + Sync,
+{
+    let mid = MediaId(media_id.to_string());
+    on_progress(TransferProgress {
+        media_id: mid.clone(),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        speed_bps: 0,
+        phase: DownloadPhase::Downloading,
+        active_workers: 1,
+    });
+
+    let fut = fetch_remote_bytes_bounded(image_url, referer, proxy_opt, 64 * 1024 * 1024);
+    let bytes = tokio::select! {
+        _ = cancel.cancelled() => return Err("已取消排队".into()),
+        res = fut => res?,
+    };
+    if bytes.is_empty() || !is_valid_image(&bytes) {
+        return Err("目标地址返回的不是受支持的图片内容".into());
+    }
+
+    let inferred_ext = detect_image_ext_from_bytes(&bytes)
+        .or_else(|| detect_direct_image_ext(file_name))
+        .or_else(|| detect_direct_image_ext(image_url))
+        .unwrap_or("jpg");
+    let fallback_dot_ext = format!(".{inferred_ext}");
+    let (raw_stem, parsed_ext) = split_known_video_ext(file_name.trim(), &fallback_dot_ext);
+    let clean_stem = if raw_stem.trim().is_empty() {
+        "image"
+    } else {
+        raw_stem.trim()
+    };
+    let dot_ext = if parsed_ext.starts_with('.') {
+        parsed_ext
+    } else if parsed_ext.is_empty() {
+        fallback_dot_ext
+    } else {
+        format!(".{parsed_ext}")
+    };
+    let sanitized_name = crate::state::finalize_filename_component(clean_stem, &dot_ext, "image");
+    let dst_path = Path::new(download_dir).join(&sanitized_name);
+    let stage_tmp = core_ports::fs_persist::next_unique_tmp_path(
+        &dst_path,
+        &format!("tp_img_{}", &stable_hash_hex(media_id)[..8]),
+    );
+    {
+        use tokio::io::AsyncWriteExt;
+        let write_res: Result<(), String> = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&stage_tmp)
+                .await
+                .map_err(|e| format!("无法创建图片临时文件: {e}"))?;
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| format!("写入图片临时文件失败: {e}"))?;
+            file.flush()
+                .await
+                .map_err(|e| format!("刷新图片临时文件失败: {e}"))?;
+            file.sync_all()
+                .await
+                .map_err(|e| format!("同步图片临时文件失败: {e}"))?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = write_res {
+            let _ = tokio::fs::remove_file(&stage_tmp).await;
+            return Err(err);
+        }
+    }
+    let published = match core_ports::fs_persist::atomic_publish_disambiguated(&stage_tmp, &dst_path)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&stage_tmp).await;
+            return Err(format!("保存图片文件失败: {e}"));
+        }
+    };
+
+    let total = bytes.len() as u64;
+    on_progress(TransferProgress {
+        media_id: mid,
+        downloaded_bytes: total,
+        total_bytes: total,
+        speed_bps: 0,
+        phase: DownloadPhase::Completed,
+        active_workers: 0,
+    });
+    Ok(published)
+}
+
 pub async fn resolve_external_url(
     raw_input: &str,
     data_dir: &Path,
@@ -2553,7 +3176,72 @@ pub async fn resolve_external_url(
     saved_proxy: Option<&str>,
 ) -> Result<Vec<ResolvedExternalItem>, String> {
     let url = extract_primary_url(raw_input)
-        .ok_or_else(|| "无法识别的视频链接，请确认以 http:// 或 https:// 开头".to_string())?;
+        .ok_or_else(|| "无法识别的链接，请确认以 http:// 或 https:// 开头".to_string())?;
+
+    if let Some(ext) = detect_direct_image_ext(&url) {
+        let started = Instant::now();
+        let platform = classify_platform(&url);
+        let (_, target_referer) = normalize_platform_target(&url, platform.id);
+        let hash = stable_hash_hex(&url);
+        let media_id = format!("ext:img:{}", &hash[..12]);
+        let (title, file_name) = derive_direct_image_title_and_ext(&url, ext);
+        let mime = image_mime_for_ext(ext);
+        let msg_num = (stable_hash_u64(&media_id) & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        let item = ResolvedExternalItem {
+            descriptor: MediaDescriptor {
+                media_id: MediaId(media_id),
+                tdlib_file_id: 0,
+                chat_id: 0,
+                message_id: msg_num,
+                title,
+                source_label: format!("{} · 图片直链", platform.name),
+                original_link: url.clone(),
+                video: VideoStreamMeta {
+                    file_name,
+                    mime_type: mime.into(),
+                    file_size_bytes: 0,
+                    duration_secs: 0,
+                    width: 0,
+                    height: 0,
+                    video_codec: ext.to_ascii_uppercase(),
+                    audio_codec: String::new(),
+                    supports_streaming: false,
+                    dc_id: 0,
+                },
+                protection: ProtectionPolicy {
+                    user_has_view_permission: true,
+                    can_be_saved: true,
+                    chat_has_protected_content: false,
+                    is_self_destructing: false,
+                },
+                media_album_id: None,
+                loopback_stream_url: Some(url.clone()),
+            },
+            thumbnail_url: Some(url.clone()),
+            referer: target_referer.unwrap_or(&url).to_string(),
+            is_domestic: platform.is_domestic,
+        };
+        diag_log::append_diag_log(
+            data_dir,
+            DiagLogEntry {
+                id: 0,
+                timestamp_ms: 0,
+                action: "resolve".into(),
+                engine: "direct-img".into(),
+                platform: platform.name.into(),
+                url,
+                ok: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                proxy_used: proxy_label(
+                    effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy)
+                        .as_deref(),
+                ),
+                summary: "图片直链解析成功".into(),
+                detail: String::new(),
+            },
+        );
+        return Ok(vec![item]);
+    }
 
     if is_direct_http_media_url(&url) {
         let started = Instant::now();
@@ -2603,6 +3291,19 @@ pub async fn resolve_external_url(
     if let Some(yt_dlp) = find_yt_dlp(data_dir, &settings.custom_yt_dlp_path) {
         return resolve_with_yt_dlp(&yt_dlp, &url, &platform, data_dir, settings, saved_proxy)
             .await;
+    }
+
+    if platform.id == "x" {
+        if let Some(status_id) = extract_x_status_id(&url) {
+            let proxy_opt = effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy);
+            if let Ok(fx_items) =
+                resolve_x_via_fxtwitter(status_id, &url, &platform, proxy_opt.as_deref()).await
+            {
+                if !fx_items.is_empty() {
+                    return Ok(fx_items);
+                }
+            }
+        }
     }
 
     let err = if is_mobile_os() {
@@ -2671,7 +3372,7 @@ async fn resolve_with_yt_dlp(
     if let Some(referer) = target_referer {
         cmd.args(["--referer", referer]);
     }
-    apply_cookies_args(&mut cmd, settings);
+    let cookies_tag = apply_cookies_args(&mut cmd, settings, Some(platform.id), &target_url)?;
     cmd.arg("--").arg(&target_url);
 
     let (_, stdout_bytes, stderr_bytes) = match run_hidden_cmd_bounded(
@@ -2700,7 +3401,7 @@ async fn resolve_with_yt_dlp(
                     ok: false,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     proxy_used: proxy_desc,
-                    summary: err.clone(),
+                    summary: redact_ytdlp_diag(&err, settings),
                     detail: format!("target={target_url}"),
                 },
             );
@@ -2740,7 +3441,7 @@ async fn resolve_with_yt_dlp(
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         proxy_used: proxy_desc,
                         summary: format!("{} 网页直连兜底解析成功", platform.name),
-                        detail: format!("primary stderr:\n{stderr_txt}"),
+                        detail: format!("primary stderr:\n{}", redact_ytdlp_diag(&stderr_txt, settings)),
                     },
                 );
                 return Ok(vec![fallback_item]);
@@ -2770,7 +3471,7 @@ async fn resolve_with_yt_dlp(
                                 elapsed_ms: started.elapsed().as_millis() as u64,
                                 proxy_used: proxy_desc,
                                 summary: format!("fxtwitter 兜底解析成功（{} 个视频）", fx_items.len()),
-                                detail: format!("primary stderr:\n{stderr_txt}"),
+                                detail: format!("primary stderr:\n{}", redact_ytdlp_diag(&stderr_txt, settings)),
                             },
                         );
                         return Ok(fx_items);
@@ -2791,10 +3492,12 @@ async fn resolve_with_yt_dlp(
                 ok: false,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 proxy_used: proxy_desc,
-                summary: err.clone(),
+                summary: redact_ytdlp_diag(&err, settings),
                 detail: format!(
-                    "target={target_url} cookies={} quality={}\n{stderr_txt}",
-                    settings.web_cookies_browser, settings.web_video_quality
+                    "platform={} cookies={cookies_tag} quality={}\n{}",
+                    platform.id,
+                    settings.web_video_quality,
+                    redact_ytdlp_diag(&stderr_txt, settings)
                 ),
             },
         );
@@ -2870,7 +3573,16 @@ async fn resolve_x_via_fxtwitter(
     let videos = tweet
         .pointer("/media/videos")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| "该推文未包含视频".to_string())?;
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    let photos = tweet
+        .pointer("/media/photos")
+        .and_then(|v| v.as_array())
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    if videos.is_empty() && photos.is_empty() {
+        return Err("该推文未包含视频或图片".to_string());
+    }
 
     let screen_name = tweet
         .pointer("/author/screen_name")
@@ -2882,12 +3594,13 @@ async fn resolve_x_via_fxtwitter(
         .and_then(|x| x.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("X Video");
+        .unwrap_or("X Media");
     let base_title = truncate_display_title(raw_text);
     let source_label = format!("{} · @{screen_name}", platform.name);
 
     let mut items = Vec::new();
-    let multi = videos.len() > 1;
+    let multi = videos.len() + photos.len() > 1;
+    let mut item_index = 0usize;
     for (idx, vid) in videos.iter().enumerate() {
         let Some(mp4_url) = vid
             .get("url")
@@ -2896,6 +3609,7 @@ async fn resolve_x_via_fxtwitter(
         else {
             continue;
         };
+        item_index += 1;
         let media_id = format!("ext:x:{status_id}_{idx}");
         let width = vid.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
         let height = vid.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
@@ -2910,7 +3624,7 @@ async fn resolve_x_via_fxtwitter(
             .filter(|s| s.starts_with("http"))
             .map(str::to_string);
         let title = if multi {
-            format!("{base_title} (P{})", idx + 1)
+            format!("{base_title} (P{item_index})")
         } else {
             base_title.clone()
         };
@@ -2953,8 +3667,162 @@ async fn resolve_x_via_fxtwitter(
         });
     }
 
+    for (idx, photo) in photos.iter().enumerate() {
+        let Some(img_url) = photo
+            .get("url")
+            .and_then(|x| x.as_str())
+            .filter(|s| s.starts_with("http"))
+        else {
+            continue;
+        };
+        item_index += 1;
+        let media_id = format!("ext:x:img_{status_id}_{idx}");
+        let ext = detect_direct_image_ext(img_url).unwrap_or("jpg");
+        let width = photo.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let height = photo.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let title = if multi {
+            format!("{base_title} (P{item_index})")
+        } else {
+            base_title.clone()
+        };
+        let stem = format_title_stem_with_ellipsis(&title, MAX_TITLE_STEM_CHARS);
+        let msg_num = (stable_hash_u64(&media_id) & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        let desc = MediaDescriptor {
+            media_id: MediaId(media_id),
+            tdlib_file_id: 0,
+            chat_id: 0,
+            message_id: msg_num,
+            title,
+            source_label: source_label.clone(),
+            original_link: img_url.to_string(),
+            video: VideoStreamMeta {
+                file_name: format!("{stem}.{ext}"),
+                mime_type: image_mime_for_ext(ext).into(),
+                file_size_bytes: 0,
+                duration_secs: 0,
+                width,
+                height,
+                video_codec: ext.to_ascii_uppercase(),
+                audio_codec: String::new(),
+                supports_streaming: false,
+                dc_id: 0,
+            },
+            protection: ProtectionPolicy {
+                user_has_view_permission: true,
+                can_be_saved: true,
+                chat_has_protected_content: false,
+                is_self_destructing: false,
+            },
+            media_album_id: None,
+            loopback_stream_url: Some(img_url.to_string()),
+        };
+        items.push(ResolvedExternalItem {
+            descriptor: desc,
+            thumbnail_url: Some(img_url.to_string()),
+            referer: original_url.to_string(),
+            is_domestic: false,
+        });
+    }
+
     if items.is_empty() {
-        return Err("fxtwitter 未返回有效的 MP4 视频流".into());
+        return Err("fxtwitter 未返回有效的视频或图片媒体".into());
+    }
+    Ok(items)
+}
+
+pub async fn resolve_telegram_public_web_images(
+    raw_url: &str,
+    saved_proxy: Option<&str>,
+) -> Result<Vec<ResolvedExternalItem>, String> {
+    let url = extract_primary_url(raw_url)
+        .ok_or_else(|| "无效的 Telegram 公开链接".to_string())?;
+    if !is_telegram_input(&url) {
+        return Err("非 Telegram 链接".into());
+    }
+    let no_frag = url.split('#').next().unwrap_or(&url);
+    let embed_url = if let Some((base, q)) = no_frag.split_once('?') {
+        let filtered: Vec<&str> = q
+            .split('&')
+            .filter(|p| !p.is_empty() && !p.starts_with("embed="))
+            .collect();
+        if filtered.is_empty() {
+            format!("{base}?embed=1")
+        } else {
+            format!("{base}?{}&embed=1", filtered.join("&"))
+        }
+    } else {
+        format!("{no_frag}?embed=1")
+    };
+
+    let bytes = fetch_remote_bytes_bounded(&embed_url, Some(&url), saved_proxy, 4 * 1024 * 1024).await?;
+    let html = String::from_utf8_lossy(&bytes);
+    let mut img_urls: Vec<String> = Vec::new();
+    let mut rest = html.as_ref();
+    while let Some(pos) = rest.find("tgme_widget_message_photo_wrap") {
+        let after = &rest[pos..];
+        if let Some(bg_pos) = after.find("background-image:url('") {
+            let url_start = &after[bg_pos + "background-image:url('".len()..];
+            if let Some(end_q) = url_start.find('\'') {
+                let candidate = url_start[..end_q].replace("&amp;", "&");
+                if candidate.starts_with("http") && !img_urls.contains(&candidate) {
+                    img_urls.push(candidate);
+                }
+            }
+        }
+        rest = &after["tgme_widget_message_photo_wrap".len()..];
+    }
+    if img_urls.is_empty() {
+        return Err("公开页面未包含可解析图片".into());
+    }
+
+    let source_label = "Telegram · 公开预览".to_string();
+    let mut items = Vec::with_capacity(img_urls.len());
+    let multi = img_urls.len() > 1;
+    for (idx, img_url) in img_urls.into_iter().enumerate() {
+        let ext = detect_direct_image_ext(&img_url).unwrap_or("jpg");
+        let hash = stable_hash_hex(&img_url);
+        let media_id = format!("ext:tgweb_img:{}_{idx}", &hash[..10]);
+        let title = if multi {
+            format!("Telegram 图片 (P{})", idx + 1)
+        } else {
+            "Telegram 图片".to_string()
+        };
+        let stem = format_title_stem_with_ellipsis(&title, MAX_TITLE_STEM_CHARS);
+        let msg_num = (stable_hash_u64(&media_id) & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        items.push(ResolvedExternalItem {
+            descriptor: MediaDescriptor {
+                media_id: MediaId(media_id),
+                tdlib_file_id: 0,
+                chat_id: 0,
+                message_id: msg_num,
+                title,
+                source_label: source_label.clone(),
+                original_link: img_url.clone(),
+                video: VideoStreamMeta {
+                    file_name: format!("{stem}.{ext}"),
+                    mime_type: image_mime_for_ext(ext).into(),
+                    file_size_bytes: 0,
+                    duration_secs: 0,
+                    width: 0,
+                    height: 0,
+                    video_codec: ext.to_ascii_uppercase(),
+                    audio_codec: String::new(),
+                    supports_streaming: false,
+                    dc_id: 0,
+                },
+                protection: ProtectionPolicy {
+                    user_has_view_permission: true,
+                    can_be_saved: true,
+                    chat_has_protected_content: false,
+                    is_self_destructing: false,
+                },
+                media_album_id: None,
+                loopback_stream_url: Some(img_url.clone()),
+            },
+            thumbnail_url: Some(img_url),
+            referer: url.clone(),
+            is_domestic: false,
+        });
     }
     Ok(items)
 }
@@ -3057,6 +3925,20 @@ pub async fn extract_playable_stream(
     let started = Instant::now();
     let url = extract_primary_url(raw_input)
         .ok_or_else(|| "无法识别的视频链接，无法启动边下边播".to_string())?;
+    if let Some(ext) = detect_direct_image_ext(&url) {
+        let platform = classify_platform(&url);
+        let (_, target_referer) = normalize_platform_target(&url, platform.id);
+        let proxy_used = effective_proxy_arg(&platform, &settings.web_proxy_policy, saved_proxy)
+            .filter(|s| !s.trim().is_empty());
+        return Ok(crate::local_media::RemoteProxyEntry {
+            url: url.clone(),
+            referer: target_referer.unwrap_or(&url).to_string(),
+            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into(),
+            proxy_url: proxy_used,
+            content_length: None,
+            mime_type: image_mime_for_ext(ext).into(),
+        });
+    }
     if is_direct_http_media_url(&url) {
         let content_length = probe_http_head_size_reqwest(&url).await;
         let path_only = url.split(['?', '#']).next().unwrap_or(&url);
@@ -3107,7 +3989,7 @@ pub async fn extract_playable_stream(
     if let Some(referer) = target_referer {
         cmd.args(["--referer", referer]);
     }
-    apply_cookies_args(&mut cmd, settings);
+    let cookies_tag = apply_cookies_args(&mut cmd, settings, Some(platform.id), &target_url)?;
     cmd.arg("--").arg(&target_url);
 
     let (status, stdout_bytes, stderr_bytes) = run_hidden_cmd_bounded(
@@ -3134,8 +4016,12 @@ pub async fn extract_playable_stream(
                 ok: false,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 proxy_used: proxy_desc,
-                summary: err.clone(),
-                detail: stderr.to_string(),
+                summary: redact_ytdlp_diag(&err, settings),
+                detail: format!(
+                    "platform={} cookies={cookies_tag}\n{}",
+                    platform.id,
+                    redact_ytdlp_diag(&stderr, settings)
+                ),
             },
         );
         return Err(err);
@@ -3615,9 +4501,7 @@ pub async fn download_remote_thumbnail(
 }
 
 fn is_valid_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xFF, 0xD8])
-        || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47])
-        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+    detect_image_ext_from_bytes(bytes).is_some()
 }
 
 const STAGE_OWNER_MARKER_FILE: &str = ".tp-stage-owner.json";
@@ -4675,5 +5559,155 @@ mod tests {
         assert!(format_ytdlp_error("X", "ERROR: No video could be found in this tweet").contains("未包含视频资源"));
         assert!(build_platform_format_selector("vimeo", "1080").starts_with("b[protocol=https][height<=1080]"));
         assert!(format_ytdlp_error("Vimeo", "ERROR: This format is DRM protected").contains("DRM"));
+    }
+
+    #[test]
+    fn detects_direct_image_urls_and_twimg_media() {
+        assert_eq!(
+            detect_direct_image_ext("https://example.com/assets/photo.png?width=1200#top"),
+            Some("png")
+        );
+        assert_eq!(
+            detect_direct_image_ext("https://pbs.twimg.com/media/GhTest?format=webp&name=large"),
+            Some("webp")
+        );
+        assert_eq!(
+            detect_direct_image_ext("https://www.youtube.com/watch?v=T5gJPXweuYo"),
+            None
+        );
+        assert!(is_valid_image(b"GIF89a\x01\x00\x01\x00"));
+        assert!(is_valid_image(b"\x00\x00\x00\x1cftypavif\x00\x00"));
+    }
+
+    #[test]
+    fn sanitizes_browser_profile_names_and_isolates_per_platform_cookies() {
+        assert_eq!(sanitize_browser_profile_name("Default").as_deref(), Some("Default"));
+        assert_eq!(sanitize_browser_profile_name("Profile 1").as_deref(), Some("Profile 1"));
+        assert_eq!(sanitize_browser_profile_name("--exec=calc"), None);
+        assert_eq!(sanitize_browser_profile_name("Default::container+keyring"), None);
+        assert_eq!(sanitize_browser_profile_name("../etc/passwd"), None);
+
+        let dir = std::env::temp_dir().join(format!("tp_oss_mp_cookies_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bili_cookie = dir.join("bilibili.txt");
+        std::fs::write(&bili_cookie, "# Netscape HTTP Cookie File\n").unwrap();
+
+        let mut settings = AppSettings {
+            web_cookies_browser: "firefox".into(),
+            web_cookies_profile: "Profile 2".into(),
+            ..AppSettings::default()
+        };
+        settings
+            .web_platform_cookies
+            .insert("bilibili".into(), bili_cookie.to_string_lossy().to_string());
+
+        let (fb, vb, tb) = resolve_cookies_cli_pair(&settings, Some("bilibili"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fb, "--cookies");
+        assert_eq!(vb, bili_cookie.to_string_lossy());
+        assert_eq!(tb, "platform-file");
+
+        let missing_cookie = dir.join("deleted_douyin.txt");
+        settings
+            .web_platform_cookies
+            .insert("DouYin".into(), missing_cookie.to_string_lossy().to_string());
+        assert!(resolve_cookies_cli_pair(&settings, Some("douyin")).is_err());
+
+        settings
+            .web_platform_cookies
+            .insert("BILIBILI".into(), bili_cookie.with_file_name("other.txt").to_string_lossy().to_string());
+        assert!(resolve_cookies_cli_pair(&settings, Some("bilibili")).is_err());
+        settings
+            .web_platform_cookies
+            .insert("BILIBILI".into(), bili_cookie.to_string_lossy().to_string());
+        assert!(resolve_cookies_cli_pair(&settings, Some("bilibili")).is_err());
+        settings.web_platform_cookies.remove("BILIBILI");
+
+        settings
+            .web_platform_cookies
+            .insert("web".into(), bili_cookie.to_string_lossy().to_string());
+        settings
+            .web_platform_cookies
+            .insert("direct".into(), bili_cookie.to_string_lossy().to_string());
+        settings
+            .web_platform_cookies
+            .insert("local".into(), bili_cookie.to_string_lossy().to_string());
+        assert!(resolve_cookies_cli_pair(&settings, Some("web")).unwrap().is_none());
+        assert!(resolve_cookies_cli_pair(&settings, Some("direct")).unwrap().is_none());
+        assert!(resolve_cookies_cli_pair(&settings, Some("local")).unwrap().is_none());
+        settings.web_platform_cookies.remove("web");
+        settings.web_platform_cookies.remove("direct");
+        settings.web_platform_cookies.remove("local");
+
+        let leading_nl = format!("\n{}", bili_cookie.to_string_lossy());
+        let trailing_tab = format!("{}\t", bili_cookie.to_string_lossy());
+        for bad_path in [
+            "relative.txt",
+            "-cookies.txt",
+            "C:\\bad\0cookie.txt",
+            "C:\\bad\ncookie.txt",
+            leading_nl.as_str(),
+            trailing_tab.as_str(),
+        ] {
+            assert!(validate_cookie_file_path(bad_path).is_err(), "must reject {bad_path:?}");
+        }
+
+        settings.web_platform_cookies.remove("DouYin");
+        settings.web_platform_cookies.insert("douyin".into(), "   ".into());
+        let blank_err = resolve_cookies_cli_pair(&settings, Some("douyin")).unwrap_err();
+        assert!(blank_err.contains("空白"), "expected blank-override error, got: {blank_err}");
+        settings.web_platform_cookies.remove("douyin");
+
+        for bad_prof in ["\tProfile 1", "Profile 1\n", "Profile\x001"] {
+            assert_eq!(sanitize_browser_profile_name(bad_prof), None);
+            settings.web_cookies_profile = bad_prof.into();
+            assert!(resolve_cookies_cli_pair(&settings, Some("youtube")).is_err());
+        }
+        settings.web_cookies_profile = "Profile 2".into();
+
+        let raw_diag = format!(
+            "cookies={} profile=firefox:Profile 2 token=abc123",
+            bili_cookie.to_string_lossy()
+        );
+        let redacted = redact_ytdlp_diag(&raw_diag, &settings);
+        assert!(!redacted.contains(&*bili_cookie.to_string_lossy()));
+        assert!(!redacted.contains("Profile 2"));
+        assert!(redacted.contains("[REDACTED_COOKIE_FILE]"));
+        assert!(redacted.contains("firefox:[REDACTED_PROFILE]"));
+
+        let (fy, vy, ty) = resolve_cookies_cli_pair(&settings, Some("youtube"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fy, "--cookies-from-browser");
+        assert_eq!(vy, "firefox:Profile 2");
+        assert_eq!(ty, "browser-profile");
+
+        assert!(resolve_cookies_cli_pair(&settings, Some("web")).unwrap().is_none());
+        assert!(resolve_cookies_cli_pair(&settings, Some("direct")).unwrap().is_none());
+        assert!(resolve_cookies_cli_pair(&settings, Some("local")).unwrap().is_none());
+        assert!(resolve_cookies_cli_pair(&settings, None).unwrap().is_none());
+
+        settings.web_cookies_profile = "Default::container+keyring".into();
+        assert!(resolve_cookies_cli_pair(&settings, Some("youtube")).is_err());
+
+        settings.web_cookies_profile = String::new();
+        let (fb2, vb2, tb2) = resolve_cookies_cli_pair(&settings, Some("youtube"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fb2, "--cookies-from-browser");
+        assert_eq!(vb2, "firefox");
+        assert_eq!(tb2, "browser");
+
+        assert_eq!(classify_platform("https://kick.com/streamer").id, "kick");
+        assert_eq!(classify_platform("https://www.tumblr.com/blog/123").id, "tumblr");
+        assert_eq!(classify_platform("https://instagr.am/p/Abc123").id, "instagram");
+        assert_eq!(
+            extract_primary_url("live.bilibili.com/12345").as_deref(),
+            Some("https://live.bilibili.com/12345")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

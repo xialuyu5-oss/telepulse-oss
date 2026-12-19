@@ -18,9 +18,11 @@ import type {
   PlayerId,
   ProxyConfig,
   ResumeBitmapInfo,
+  SavedTelegramAccount,
   StreamPlaybackPayload,
 } from '@/types'
 import { detectLink, platformById } from '@/lib/platforms'
+import { isImageMimeOrName } from '@/lib/privacy'
 
 export const isTauriEnv = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
@@ -35,6 +37,8 @@ export type RustAuthState =
 export interface AuthEventPayload {
   state: RustAuthState
   home_dc: number
+  saved_accounts?: SavedTelegramAccount[]
+  auth_epoch?: number
 }
 
 export interface RustMediaDescriptor {
@@ -88,13 +92,20 @@ export interface RustAppSettings {
   workers_per_task: number
   web_video_quality: DownloadQuality
   web_proxy_policy: 'auto' | 'always' | 'direct'
-  web_cookies_browser: 'none' | 'firefox' | 'edge' | 'chrome' | 'brave' | 'file'
+  web_cookies_browser: 'none' | 'firefox' | 'edge' | 'chrome' | 'brave' | 'chromium' | 'vivaldi' | 'opera' | 'safari' | 'file'
+  web_cookies_profile?: string
   web_cookies_file: string
+  web_platform_cookies?: Record<string, string>
   custom_yt_dlp_path: string
   organize_by_source: boolean
   default_play_mode: 'internal' | 'external'
   tg_flood_auto_retry: boolean
   language: string
+  privacy_mode: boolean
+  privacy_hover_peek: boolean
+  boss_hotkey: string
+  boss_auto_privacy: boolean
+  theme?: 'dark' | 'light' | 'system'
 }
 
 export interface ImportedLocalMediaPayload {
@@ -134,6 +145,8 @@ export interface BootstrapPayload {
   owned_media_seq?: number
   auth_state: RustAuthState
   home_dc: number
+  saved_accounts?: SavedTelegramAccount[]
+  auth_epoch?: number
   saved_config: SavedConnectionConfig | null
   bridge_addr: string
   local_media_addr: string
@@ -341,14 +354,16 @@ export function descriptorToMediaItem(
   const platform = inferPlatformId(d)
   const pDef = platformById(platform)
   const source = parseMediaSource(d, platform)
-  const w = d.video.width || 1920
-  const h = d.video.height || 1080
+  const isImage = isImageMimeOrName(d.video.mime_type, d.video.file_name)
+  const w = d.video.width || (isImage ? 0 : 1920)
+  const h = d.video.height || (isImage ? 0 : 1080)
   const cleanUrl = d.original_link?.startsWith('tg://')
     ? undefined
     : d.original_link?.replace(/^https?:\/\//i, '') || undefined
 
   return {
     id: d.media_id,
+    mediaKind: isImage ? 'image' : 'video',
     platform,
     title: d.title || d.video.file_name,
     fileName: d.video.file_name,
@@ -357,19 +372,28 @@ export function descriptorToMediaItem(
     chatId: d.chat_id,
     width: w,
     height: h,
-    fps: 30,
+    fps: isImage ? 0 : 30,
     sizeBytes: d.video.file_size_bytes,
-    duration: Math.max(1, d.video.duration_secs),
-    codec: `${d.video.video_codec} · ${d.video.audio_codec}`,
+    duration: isImage ? 0 : Math.max(1, d.video.duration_secs),
+    codec: isImage
+      ? (d.video.video_codec || 'IMAGE').toUpperCase()
+      : `${d.video.video_codec} · ${d.video.audio_codec}`,
     dc: d.video.dc_id || (platform === 'telegram' ? 5 : 0),
     messageId: d.message_id,
-    postedAt: platform === 'telegram' ? 'Telegram 云端消息' : `${pDef.name} 在线视频`,
+    postedAt:
+      platform === 'telegram'
+        ? isImage
+          ? 'Telegram 云端图片'
+          : 'Telegram 云端消息'
+        : isImage
+          ? `${pDef.name} 在线图片`
+          : `${pDef.name} 在线视频`,
     thumb:
       coverUrl ||
       makeCoverDataUri({
         title: d.title,
-        width: w,
-        height: h,
+        width: w || 1280,
+        height: h || 720,
         dc: d.video.dc_id || 5,
         platformName: platform === 'telegram' ? undefined : pDef.name,
         isPrivate: source.kind === 'group',
@@ -388,6 +412,9 @@ export const backend = {
   winMinimize: () => (isTauriEnv() ? invoke<void>('win_minimize') : Promise.resolve()),
   winToggleMaximize: () => (isTauriEnv() ? invoke<boolean>('win_toggle_maximize') : Promise.resolve(false)),
   winClose: () => (isTauriEnv() ? invoke<void>('win_close') : Promise.resolve()),
+  winBossHide: () => (isTauriEnv() ? invoke<boolean>('win_boss_hide') : Promise.resolve(false)),
+  winSetPrivacyTitle: (privateMode: boolean) =>
+    isTauriEnv() ? invoke<void>('win_set_privacy_title', { privateMode }) : Promise.resolve(),
 
   getBootstrapState: () => invoke<BootstrapPayload>('get_bootstrap_state'),
   getMultiPlatformStatus: () => invoke<MultiPlatformStatus>('get_multi_platform_status_cmd'),
@@ -444,11 +471,33 @@ export const backend = {
   verifyPhoneCode: (code: string) => invoke<AuthEventPayload>('verify_phone_code_cmd', { code }),
   verify2faPassword: (password: string) => invoke<AuthEventPayload>('verify_2fa_password_cmd', { password }),
   logoutTelegram: () => invoke<AuthEventPayload>('logout_telegram_cmd'),
+  listSavedTelegramAccounts: () =>
+    isTauriEnv()
+      ? invoke<SavedTelegramAccount[]>('list_saved_telegram_accounts_cmd')
+      : Promise.resolve([]),
+  beginAddTelegramAccount: () =>
+    invoke<AuthEventPayload>('begin_add_telegram_account_cmd'),
+  switchTelegramAccount: (userId: number) =>
+    invoke<AuthEventPayload>('switch_telegram_account_cmd', { userId }),
+  removeSavedTelegramAccount: (userId: number) =>
+    invoke<AuthEventPayload>('remove_saved_telegram_account_cmd', { userId }),
 
   resolveLink: (rawUrl: string) => invoke<RustMediaDescriptor[]>('resolve_link_cmd', { rawUrl }),
   listJoinedChats: () => invoke<JoinedChatSummary[]>('list_joined_chats_cmd'),
-  scanChatVideos: (args: { chatId: number; limit: number; minSizeMb: number; keyword: string }) =>
-    invoke<RustMediaDescriptor[]>('scan_chat_videos_cmd', args),
+  scanChatVideos: (args: {
+    chatId: number
+    limit: number
+    minSizeMb: number
+    keyword: string
+    mediaKind?: 'all' | 'video' | 'image'
+  }) =>
+    invoke<RustMediaDescriptor[]>('scan_chat_videos_cmd', {
+      chatId: args.chatId,
+      limit: args.limit,
+      minSizeMb: args.minSizeMb,
+      keyword: args.keyword,
+      mediaKind: args.mediaKind && args.mediaKind !== 'all' ? args.mediaKind : null,
+    }),
   syncSavedMessages: () => invoke<RustMediaDescriptor[]>('sync_saved_messages_cmd'),
   trimMemory: (level: 'normal' | 'moderate' | 'critical') =>
     invoke<MemoryTelemetry>('trim_memory_cmd', { level }),

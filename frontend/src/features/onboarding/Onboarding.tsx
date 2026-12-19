@@ -15,7 +15,7 @@ import {
   LockKeyhole,
   QrCode,
   RefreshCw,
-  Scissors,
+  Download,
   Smartphone,
   type LucideIcon,
 } from 'lucide-react'
@@ -24,6 +24,7 @@ import { Avatar, Button, Chip, Field, LogoMark, Segmented, TextInput } from '@/c
 import { backend, type AuthEventPayload } from '@/lib/backend'
 import { formatBytes } from '@/lib/format'
 import { DC_LOCATION, PLATFORMS, PlatformGlyph } from '@/lib/platforms'
+import { maskPrivacyAccount } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { useAppStore, type OnboardingStep } from '@/store'
 import type { ProxyConfig } from '@/types'
@@ -92,7 +93,7 @@ function BrandPanel({ step }: { step: OnboardingStep }) {
         <LogoMark size={34} />
         <div>
           <div className="text-[17px] leading-6 font-semibold tracking-tight text-fg">TelePulse</div>
-          <div className="text-micro text-fg-3">视频解析 · 高速下载 · 多段剪辑</div>
+          <div className="text-micro text-fg-3">视频解析 · 断点续传 · 边下边播</div>
         </div>
       </div>
 
@@ -115,7 +116,7 @@ function BrandPanel({ step }: { step: OnboardingStep }) {
                   'relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold tabular-nums transition-colors',
                   done && 'bg-accent text-white',
                   active && 'bg-accent/15 text-accent-fg ring-2 ring-accent/70',
-                  !done && !active && 'bg-white/[0.04] text-fg-4 ring-1 ring-line-strong',
+                  !done && !active && 'bg-tint-1 text-fg-4 ring-1 ring-line-strong',
                 )}
               >
                 {done ? <Check size={14} strokeWidth={3} /> : i + 1}
@@ -129,7 +130,7 @@ function BrandPanel({ step }: { step: OnboardingStep }) {
         })}
       </ol>
 
-      <div className="relative mt-auto flex gap-2.5 rounded-xl border border-line bg-black/45 p-3.5 text-micro text-fg-3">
+      <div className="relative mt-auto flex gap-2.5 rounded-xl border border-line bg-surface p-3.5 text-micro text-fg-3">
         <LockKeyhole size={14} className="mt-px shrink-0 text-fg-2" />
         API 凭据与登录会话仅保存在本机 `.telepulse_data` 目录，TelePulse 不会上传你的任何账号信息。
       </div>
@@ -164,7 +165,9 @@ function Block({ title, aside, children }: { title: string; aside?: ReactNode; c
 function PlatformStep() {
   const s = useAppStore()
   const tg = PLATFORMS[0]
-  const multi = PLATFORMS.filter((p) => p.id !== 'telegram' && p.id !== 'web' && p.id !== 'direct' && p.id !== 'local').slice(0, 8)
+  const multi = PLATFORMS.filter(
+    (p) => p.status === 'live' && p.id !== 'telegram' && p.id !== 'web' && p.id !== 'direct' && p.id !== 'local',
+  ).slice(0, 8)
   return (
     <>
       <StepHeader
@@ -193,7 +196,7 @@ function PlatformStep() {
       </button>
       <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         {multi.map((p) => (
-          <div key={p.id} className="flex items-center gap-3 rounded-xl border border-line bg-white/[0.02] p-3">
+          <div key={p.id} className="flex items-center gap-3 rounded-xl border border-line bg-tint-1 p-3">
             <PlatformGlyph id={p.id} size={26} />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
@@ -334,7 +337,7 @@ function ConfigStep() {
         </div>
         <p className="mt-2 text-micro text-fg-3">
           {freeBytes > 0 ? `剩余空间 ${formatBytes(freeBytes)} · ` : ''}
-          剪辑导出默认保存在所配置的导出目录中
+          下载文件默认保存在所配置的下载目录中
         </p>
       </Block>
 
@@ -399,7 +402,26 @@ function LoginStep() {
 
   return (
     <>
-      <StepHeader eyebrow="第 3 步 · 共 3 步" title="登录 Telegram 账号" desc="只需登录一次，之后启动 TelePulse 会自动恢复会话。" />
+      <StepHeader eyebrow="第 3 步 · 共 3 步" title="登录 Telegram 账号" desc="只需登录一次，之后启动 TelePulse 会自动恢复会话，且支持多账号一键切换。" />
+      {s.savedAccounts.length > 0 && (
+        <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface px-3.5 py-2.5 text-xs text-fg-2">
+          <span>已保存 {s.savedAccounts.length} 个本机账号：</span>
+          {s.savedAccounts.map((acc, idx) => {
+            const label = s.privacyMode ? `已保存账号 ${idx + 1}` : acc.display_name || acc.username || `ID ${acc.user_id}`
+            return (
+              <Button
+                key={acc.user_id}
+                size="xs"
+                variant="secondary"
+                icon={RefreshCw}
+                onClick={() => void s.switchTelegramAccount(acc.user_id)}
+              >
+                切回 {label}
+              </Button>
+            )
+          })}
+        </div>
+      )}
       {needPasswordHint !== null ? (
         <TwoFactor
           hint={needPasswordHint}
@@ -442,13 +464,18 @@ function QrLogin({ onAuth }: { onAuth: (res: AuthEventPayload) => void }) {
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState<string | null>(null)
   const onAuthRef = useRef(onAuth)
+  const mountedRef = useRef(true)
+  const reqSeqRef = useRef(0)
   onAuthRef.current = onAuth
 
   const pollOnce = () => {
+    if (!mountedRef.current) return Promise.resolve()
+    const seq = ++reqSeqRef.current
     setErr(null)
     return backend
       .exportOrPollQrLogin()
       .then((res) => {
+        if (!mountedRef.current || reqSeqRef.current !== seq) return
         if (res.state.state === 'waiting_qr_confirmation') {
           setQrSvg(res.state.qr_svg)
           setLeft(Math.max(1, res.state.expires_in_secs || 30))
@@ -456,17 +483,25 @@ function QrLogin({ onAuth }: { onAuth: (res: AuthEventPayload) => void }) {
           onAuthRef.current(res)
         }
       })
-      .catch((e) => setErr(String(e)))
-      .finally(() => setLoading(false))
+      .catch((e) => {
+        if (mountedRef.current && reqSeqRef.current === seq) setErr(String(e))
+      })
+      .finally(() => {
+        if (mountedRef.current && reqSeqRef.current === seq) setLoading(false)
+      })
   }
 
   useEffect(() => {
+    mountedRef.current = true
     void pollOnce()
     const pollIv = window.setInterval(() => {
       void pollOnce()
     }, 2500)
-    const tickIv = window.setInterval(() => setLeft((l) => Math.max(0, l - 1)), 1000)
+    const tickIv = window.setInterval(() => {
+      if (mountedRef.current) setLeft((l) => Math.max(0, l - 1))
+    }, 1000)
     return () => {
+      mountedRef.current = false
       window.clearInterval(pollIv)
       window.clearInterval(tickIv)
     }
@@ -533,10 +568,10 @@ function QrLogin({ onAuth }: { onAuth: (res: AuthEventPayload) => void }) {
           {[
             ['在手机上打开 Telegram', '确保手机已登录同一账号'],
             ['进入「设置 → 设备 → 连接桌面设备」', 'iOS 与 Android 路径相同'],
-            ['扫描左侧官方二维码并确认', '每 2.5 秒自动同步扫码确认状态'],
+            ['扫描二维码并确认', '每 2.5 秒自动同步扫码确认状态'],
           ].map(([t, d], i) => (
             <li key={t} className="flex gap-3">
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/[0.06] text-micro font-semibold text-fg-2 tabular-nums">{i + 1}</span>
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-tint-2 text-micro font-semibold text-fg-2 tabular-nums">{i + 1}</span>
               <div>
                 <div className="text-body text-fg">{t}</div>
                 <div className="text-micro text-fg-3">{d}</div>
@@ -680,7 +715,7 @@ function PhoneLogin({ onAuth }: { onAuth: (res: AuthEventPayload) => void }) {
               e.preventDefault()
               fill(Array.from({ length: 5 }, (_, k) => v[k] ?? ''))
             }}
-            className="h-14 w-12 rounded-xl border border-line-strong bg-black/25 text-center font-mono text-[22px] font-semibold text-fg outline-none transition-[border-color,box-shadow] focus:border-accent/70 focus:shadow-[0_0_0_3px_rgb(61_142_255/0.18)] disabled:opacity-60"
+            className="h-14 w-12 rounded-xl border border-line-strong bg-surface text-center font-mono text-[22px] font-semibold text-fg outline-none transition-[border-color,box-shadow] focus:border-accent/70 focus:shadow-[0_0_0_3px_rgb(61_142_255/0.18)] disabled:opacity-60"
           />
         ))}
       </div>
@@ -773,22 +808,28 @@ function DoneStep() {
   const tips: { icon: LucideIcon; title: string; desc: string }[] = [
     { icon: Link2, title: '粘贴即解析', desc: '复制 t.me 链接后在窗口内 Ctrl+V' },
     { icon: Bookmark, title: '同步收藏夹', desc: '转发给自己的视频一键拉取' },
-    { icon: Scissors, title: '下载与剪辑', desc: '多线程续传，多段剪辑导出成片' },
+    { icon: Download, title: '下载与续传', desc: '多线程分片续传，支持边下边播' },
   ]
   return (
     <div className="flex flex-col items-center text-center">
       <div className="relative">
         <div className="absolute inset-0 scale-150 rounded-full bg-accent/25 blur-2xl" />
-        <Avatar initials={a?.initials || 'T'} size={76} className="relative text-[30px]" />
-        <PlatformGlyph id="telegram" size={26} className="absolute -right-1 -bottom-1 rounded-full ring-4 ring-canvas" />
+        <Avatar initials={s.privacyMode ? 'PU' : a?.initials || 'T'} size={76} className="relative text-[30px]" />
+        {!s.privacyMode && (
+          <PlatformGlyph id="telegram" size={26} className="absolute -right-1 -bottom-1 rounded-full ring-4 ring-canvas" />
+        )}
       </div>
       <div className="mt-6 flex items-center gap-2 text-micro font-medium text-ok">
         <Check size={13} strokeWidth={3} />
         登录成功
       </div>
-      <h2 className="mt-1.5 text-[26px] leading-9 font-semibold tracking-tight text-fg">欢迎，{a?.name || 'Telegram 用户'}</h2>
+      <h2 className="mt-1.5 text-[26px] leading-9 font-semibold tracking-tight text-fg">
+        欢迎，{maskPrivacyAccount(a?.name || 'Telegram 用户', s.privacyMode)}
+      </h2>
       <p className="mt-1 text-body text-fg-2">
-        已登录 Telegram · @{a?.username || 'authorized'} · DC{dc} {DC_LOCATION[dc] ?? ''}
+        {s.privacyMode
+          ? '已登录 Telegram · 已加密保存会话'
+          : `已登录 Telegram · @${a?.username || 'authorized'} · DC${dc} ${DC_LOCATION[dc] ?? ''}`}
       </p>
       <div className="mt-8 grid w-full grid-cols-3 gap-3 text-left">
         {tips.map(({ icon: Icon, title, desc }) => (

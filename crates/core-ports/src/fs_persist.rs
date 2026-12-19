@@ -219,12 +219,10 @@ fn try_flock_file(file: &std::fs::File) -> std::io::Result<bool> {
 
 #[cfg(not(windows))]
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
     let dir = std::fs::File::open(parent)?;
     match dir.sync_all() {
         Ok(()) => Ok(()),
@@ -236,14 +234,18 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn next_unique_tmp_path(target: &Path, tag: &str) -> PathBuf {
+pub fn next_unique_tmp_path(target: &Path, tag: &str) -> PathBuf {
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("data.bin");
-    target.with_file_name(format!(".{name}.{tag}.{pid}.{seq}"))
+    target.with_file_name(format!(".{name}.{tag}.{pid}.{nanos}.{seq}"))
 }
 
 fn backup_path_for(path: &Path) -> PathBuf {
@@ -354,6 +356,166 @@ struct InflightCopyMarker {
     state: String,
     #[serde(default)]
     src_path: Option<String>,
+    #[serde(default)]
+    target_dev: Option<u64>,
+    #[serde(default)]
+    target_ino: Option<u64>,
+    #[serde(default)]
+    target_created_ms: Option<u64>,
+    #[serde(default)]
+    started_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetIdentityCheck {
+    Matches,
+    Missing,
+    DifferentFile,
+    UnknownOrIoError,
+}
+
+#[cfg(any(not(windows), test))]
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn capture_file_identity(path: &Path) -> (Option<u64>, Option<u64>, Option<u64>) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => capture_metadata_identity(&m),
+        Err(_) => (None, None, None),
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn capture_metadata_identity(meta: &std::fs::Metadata) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let created_ms = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return (Some(meta.dev()), Some(meta.ino()), created_ms);
+    }
+    #[cfg(not(unix))]
+    {
+        (None, None, created_ms)
+    }
+}
+
+fn check_target_identity_and_len(
+    path: &Path,
+    marker: &InflightCopyMarker,
+) -> (TargetIdentityCheck, Option<u64>) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (TargetIdentityCheck::Missing, None);
+        }
+        Err(_) => return (TargetIdentityCheck::UnknownOrIoError, None),
+    };
+    let len = meta.len();
+    if !meta.file_type().is_file() {
+        return (TargetIdentityCheck::DifferentFile, Some(len));
+    }
+    let has_recorded_id = marker.target_dev.is_some()
+        || marker.target_ino.is_some()
+        || marker.target_created_ms.is_some();
+    if !has_recorded_id {
+        // Pre-identity marker created before `dst` identity was persisted:
+        // never guess ownership of an unidentified file — preserve it for inspection.
+        return (TargetIdentityCheck::UnknownOrIoError, Some(len));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Some(dev), Some(ino)) = (marker.target_dev, marker.target_ino) {
+            return if meta.dev() == dev && meta.ino() == ino {
+                (TargetIdentityCheck::Matches, Some(len))
+            } else {
+                (TargetIdentityCheck::DifferentFile, Some(len))
+            };
+        }
+        (TargetIdentityCheck::UnknownOrIoError, Some(len))
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(expected_ms) = marker.target_created_ms {
+            let Some(actual_ms) = meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+            else {
+                return (TargetIdentityCheck::UnknownOrIoError, Some(len));
+            };
+            return if actual_ms == expected_ms {
+                (TargetIdentityCheck::Matches, Some(len))
+            } else {
+                (TargetIdentityCheck::DifferentFile, Some(len))
+            };
+        }
+        (TargetIdentityCheck::UnknownOrIoError, Some(len))
+    }
+}
+
+fn check_target_identity(path: &Path, marker: &InflightCopyMarker) -> TargetIdentityCheck {
+    check_target_identity_and_len(path, marker).0
+}
+
+#[cfg(any(not(windows), test))]
+fn rollback_copy_target_and_marker(
+    dst: &Path,
+    marker_path: &Path,
+    marker: &InflightCopyMarker,
+    dst_file: std::fs::File,
+) -> bool {
+    match check_target_identity(dst, marker) {
+        TargetIdentityCheck::Matches => {
+            #[cfg(not(unix))]
+            drop(dst_file);
+            let res = std::fs::remove_file(dst);
+            #[cfg(unix)]
+            drop(dst_file);
+            match res {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(marker_path);
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = std::fs::remove_file(marker_path);
+                    false
+                }
+                Err(_) => {
+                    // Keep marker so restart recovery can finish removing this verified partial file.
+                    false
+                }
+            }
+        }
+        TargetIdentityCheck::Missing | TargetIdentityCheck::DifferentFile => {
+            drop(dst_file);
+            let _ = std::fs::remove_file(marker_path);
+            false
+        }
+        TargetIdentityCheck::UnknownOrIoError => {
+            drop(dst_file);
+            // Preserve both target and marker when ownership cannot be proved.
+            false
+        }
+    }
+}
+
+fn ledger_lock_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("store.json");
+    path.with_file_name(format!(".{name}.lock"))
 }
 
 #[cfg(any(not(windows), test))]
@@ -373,11 +535,82 @@ fn inflight_copy_lock_path(dst: &Path) -> PathBuf {
     dst.with_file_name(format!(".tp-inflight-copy.{name}.lock"))
 }
 
+fn files_have_identical_bytes(a: &Path, b: &Path, expected_bytes: u64) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let Ok(na) = fa.read(&mut buf_a) else {
+            return false;
+        };
+        let Ok(nb) = fb.read(&mut buf_b) else {
+            return false;
+        };
+        if na != nb {
+            return false;
+        }
+        if na == 0 {
+            return total == expected_bytes;
+        }
+        if buf_a[..na] != buf_b[..nb] {
+            return false;
+        }
+        total = total.saturating_add(na as u64);
+    }
+}
+
+/// 判断恢复标记中记录的 `src_path` 是否安全可删：
+/// - 必须是真实普通文件（非符号链接）且长度与 `expected_bytes` 一致；
+/// - 绝不能等于 `target`；
+/// - 必须位于目标目录或系统临时目录下，具有明确暂存命名前后缀（`.tp-*` / `*.part` / `*.tmp` / `*.stage.*`），且与已提交的 `target` 逐字节完全一致。
+fn is_safe_recovery_source(src_p: &Path, dir: &Path, target: &Path, expected_bytes: u64) -> bool {
+    if src_p == target {
+        return false;
+    }
+    let Ok(src_meta) = std::fs::symlink_metadata(src_p) else {
+        return false;
+    };
+    if !src_meta.file_type().is_file() || src_meta.len() != expected_bytes {
+        return false;
+    }
+    let Ok(src_canon) = std::fs::canonicalize(src_p) else {
+        return false;
+    };
+    let Ok(target_canon) = std::fs::canonicalize(target) else {
+        return false;
+    };
+    if src_canon == target_canon {
+        return false;
+    }
+    let in_trusted_dir = std::fs::canonicalize(dir)
+        .map(|d| src_canon.starts_with(&d))
+        .unwrap_or(false)
+        || std::fs::canonicalize(std::env::temp_dir())
+            .map(|t| src_canon.starts_with(&t))
+            .unwrap_or(false);
+    let fname = src_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let looks_like_staging = fname.starts_with(".tp-")
+        || fname.starts_with(".telepulse")
+        || fname.ends_with(".part")
+        || fname.ends_with(".tmp")
+        || fname.contains(".stage.")
+        || fname.contains(".tpstage.");
+    in_trusted_dir && looks_like_staging && files_have_identical_bytes(&src_canon, &target_canon, expected_bytes)
+}
+
 /// 两阶段可恢复地扫描并清理无硬链接卷拷贝发布遗留标记（修复 R6/R7 P1 #3）：
-/// - 对任何当前仍被活跃发布锁（`.tp-inflight-copy.<name>.lock`）持有的任务一律跳过；
-/// - 若 `state == "committed"`：**绝不删除已刷盘完整成品 `target`**（此时它可能是唯一完整副本！），仅安全核对大小后补删残余 `src_path` 与清理标记；
-/// - 若 `state == "copying"`：说明拷贝尚未完成且 `src` 仍完整留在暂存侧，安全清理半成品 `target` 与未完成标记；
-/// - 对无标记的既有成品文件永不触碰。
+/// - **先持独占锁再重读标记**，避免读取过期 `copying` 状态后误删刚提交的成品；
+/// - 绝不删除 `.lock` 文件路径，避免并发实例锁定不同 inode；
+/// - 若 `state == "committed"`：**绝不删除已刷盘完整成品 `target`**，仅在严格校验暂存文件归属后补删残余 `src_path`；
+/// - 若 `state == "copying"`：安全清理半成品普通文件 `target` 与未完成标记；
+/// - 任何未知 `state`：一律拒绝删除，保持现场不动。
 pub fn cleanup_incomplete_copy_markers(dir: &Path) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
@@ -391,52 +624,86 @@ pub fn cleanup_incomplete_copy_markers(dir: &Path) -> usize {
         if !fname.starts_with(".tp-inflight-copy.") || !fname.ends_with(".json") {
             continue;
         }
-        let Ok(raw) = std::fs::read(&path) else {
+        // 预先解析目标文件名以定位锁文件，但绝不凭锁前内容做任何删除决定
+        let Some(target_hint) = fname
+            .strip_prefix(".tp-inflight-copy.")
+            .and_then(|s| s.strip_suffix(".json"))
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && *s != "." && *s != "..")
+        else {
             continue;
         };
-        let Ok(marker) = serde_json::from_slice::<InflightCopyMarker>(&raw) else {
-            continue;
-        };
-        if marker.app != "telepulse-copy-publish" || marker.target_name.is_empty() {
-            continue;
-        }
-        // 安全校验：target_name 必须是单文件名，禁止路径穿越
-        if marker.target_name.contains('/') || marker.target_name.contains('\\') {
-            continue;
-        }
-        let target = dir.join(&marker.target_name);
+        let target = dir.join(target_hint);
         let lock_path = inflight_copy_lock_path(&target);
         let Ok(Some(lock_guard)) = try_lock_file_exclusive(&lock_path) else {
             // 有活跃发布任务正在持有该目标的锁，跳过绝不误删！
             continue;
         };
 
-        if marker.state == "committed" {
-            let target_len_ok = std::fs::metadata(&target)
-                .map(|m| m.is_file() && m.len() == marker.expected_bytes)
-                .unwrap_or(false);
-            if target_len_ok {
-                if let Some(ref src_raw) = marker.src_path {
-                    let src_p = PathBuf::from(src_raw);
-                    if src_p != target && src_p.is_file() {
-                        let _ = std::fs::remove_file(&src_p);
-                    }
-                }
-                let _ = std::fs::remove_file(&path);
-            }
+        // 持锁后重新读取并解析标记：若已被发布线程清理或变更，立刻按最新状态决策
+        let Ok(raw) = std::fs::read(&path) else {
             drop(lock_guard);
-            let _ = std::fs::remove_file(&lock_path);
+            continue;
+        };
+        let Ok(marker) = serde_json::from_slice::<InflightCopyMarker>(&raw) else {
+            drop(lock_guard);
+            continue;
+        };
+        if marker.app != "telepulse-copy-publish" || marker.target_name != target_hint {
+            drop(lock_guard);
             continue;
         }
 
-        // 未提交的 "copying" 状态：安全删掉半成品目标与标记（源暂存文件仍在）
-        if target.exists() {
-            let _ = std::fs::remove_file(&target);
-            cleaned += 1;
+        match marker.state.as_str() {
+            "committed" => {
+                let target_len_ok = std::fs::symlink_metadata(&target)
+                    .map(|m| m.file_type().is_file() && m.len() == marker.expected_bytes)
+                    .unwrap_or(false);
+                if target_len_ok {
+                    let mut can_remove_marker = true;
+                    if let Some(ref src_raw) = marker.src_path {
+                        let src_p = PathBuf::from(src_raw);
+                        if is_safe_recovery_source(&src_p, dir, &target, marker.expected_bytes) {
+                            match std::fs::remove_file(&src_p) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(_) => can_remove_marker = false,
+                            }
+                        }
+                    }
+                    if can_remove_marker {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            "copying" => {
+                // 未提交的 "copying" 状态：严格区分匹配/缺失/异文件/未知与 I/O 错误
+                match check_target_identity(&target, &marker) {
+                    TargetIdentityCheck::Matches => match std::fs::remove_file(&target) {
+                        Ok(()) => {
+                            cleaned += 1;
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        Err(_) => {
+                            // Keep marker for next recovery pass.
+                        }
+                    },
+                    TargetIdentityCheck::Missing | TargetIdentityCheck::DifferentFile => {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    TargetIdentityCheck::UnknownOrIoError => {
+                        // Preserve both target and marker until ownership can be verified safely.
+                    }
+                }
+            }
+            _ => {
+                // 未知状态：严禁盲目删除目标或源文件
+            }
         }
-        let _ = std::fs::remove_file(&path);
+        // 保持 `.lock` 文件存在以维持锁 inode 稳定性
         drop(lock_guard);
-        let _ = std::fs::remove_file(&lock_path);
     }
     cleaned
 }
@@ -463,7 +730,48 @@ fn publish_no_clobber_copy_fallback(src: &Path, dst: &Path) -> std::io::Result<(
     let lock_guard = lock_file_exclusive(&lock_path, Duration::from_secs(10))
         .map_err(std::io::Error::other)?;
 
-    // 1. 先排他创建目标文件（确保 dst 已存在时立刻返回 AlreadyExists，绝不写标记或触碰既有成品）
+    let src_canon_str = std::fs::canonicalize(src)
+        .unwrap_or_else(|_| src.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+
+    let started_at_ms = now_epoch_ms();
+
+    // 1. 先排他创建（create_new）预置 `state: "copying"` 标记（避免先建目标再写标记的崩溃窗口）
+    let marker_pre = InflightCopyMarker {
+        app: "telepulse-copy-publish".into(),
+        target_name: target_name.clone(),
+        expected_bytes,
+        state: "copying".into(),
+        src_path: Some(src_canon_str.clone()),
+        target_dev: None,
+        target_ino: None,
+        target_created_ms: None,
+        started_at_ms: Some(started_at_ms),
+    };
+    let marker_pre_bytes = serde_json::to_vec(&marker_pre)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    {
+        let mut mf = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker_path)?;
+        if let Err(e) = mf.write_all(&marker_pre_bytes).and_then(|_| mf.sync_all()) {
+            drop(mf);
+            let _ = std::fs::remove_file(&marker_path);
+            drop(lock_guard);
+            return Err(e);
+        }
+        #[cfg(not(windows))]
+        if let Err(e) = sync_parent_dir(&marker_path) {
+            drop(mf);
+            let _ = std::fs::remove_file(&marker_path);
+            drop(lock_guard);
+            return Err(e);
+        }
+    }
+
+    // 2. 排他创建目标文件（若 dst 已存在立刻返回 AlreadyExists 并仅清理本事务预置标记，绝不触碰既有成品）
     let mut dst_file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -471,44 +779,32 @@ fn publish_no_clobber_copy_fallback(src: &Path, dst: &Path) -> std::io::Result<(
     {
         Ok(f) => f,
         Err(e) => {
+            let _ = std::fs::remove_file(&marker_path);
             drop(lock_guard);
             return Err(e);
         }
     };
 
-    let src_canon_str = std::fs::canonicalize(src)
-        .unwrap_or_else(|_| src.to_path_buf())
-        .to_string_lossy()
-        .to_string();
-
-    // 2. 写入并 sync `state: "copying"` 未完成拷贝标记
-    let marker_copying = InflightCopyMarker {
-        app: "telepulse-copy-publish".into(),
-        target_name: target_name.clone(),
-        expected_bytes,
-        state: "copying".into(),
-        src_path: Some(src_canon_str.clone()),
+    // 从已打开的句柄直接获取目标文件唯一身份（避免路径竞态），写入内容前完成持久化
+    let dst_meta = match dst_file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            rollback_copy_target_and_marker(dst, &marker_path, &marker_pre, dst_file);
+            drop(lock_guard);
+            return Err(e);
+        }
     };
-    let marker_bytes = serde_json::to_vec(&marker_copying)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    if let Err(e) = (|| -> std::io::Result<()> {
-        let mut mf = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&marker_path)?;
-        mf.write_all(&marker_bytes)?;
-        mf.sync_all()?;
-        #[cfg(not(windows))]
-        sync_parent_dir(&marker_path)?;
-        Ok(())
-    })() {
-        drop(dst_file);
-        let _ = std::fs::remove_file(dst);
-        let _ = std::fs::remove_file(&marker_path);
+    let (target_dev, target_ino, target_created_ms) = capture_metadata_identity(&dst_meta);
+    let marker_copying = InflightCopyMarker {
+        target_dev,
+        target_ino,
+        target_created_ms,
+        ..marker_pre
+    };
+    if let Err(e) = atomic_write_replaceable_json(&marker_path, &marker_copying) {
+        rollback_copy_target_and_marker(dst, &marker_path, &marker_copying, dst_file);
         drop(lock_guard);
-        let _ = std::fs::remove_file(&lock_path);
-        return Err(e);
+        return Err(std::io::Error::other(e));
     }
 
     // 3. 流式拷贝并 sync 目标与父目录（此时 src 仍完整）
@@ -524,21 +820,26 @@ fn publish_no_clobber_copy_fallback(src: &Path, dst: &Path) -> std::io::Result<(
         dst_file.sync_all()?;
         Ok(())
     })();
-    drop(dst_file);
     if let Err(e) = copy_res {
-        let _ = std::fs::remove_file(dst);
-        let _ = std::fs::remove_file(&marker_path);
+        rollback_copy_target_and_marker(dst, &marker_path, &marker_copying, dst_file);
         drop(lock_guard);
-        let _ = std::fs::remove_file(&lock_path);
         return Err(e);
     }
     #[cfg(not(windows))]
     if let Err(e) = sync_parent_dir(dst) {
-        let _ = std::fs::remove_file(dst);
-        let _ = std::fs::remove_file(&marker_path);
+        rollback_copy_target_and_marker(dst, &marker_path, &marker_copying, dst_file);
         drop(lock_guard);
-        let _ = std::fs::remove_file(&lock_path);
         return Err(e);
+    }
+
+    // 3b. 保持 dst_file 句柄存活并以单次 metadata 快照核验身份与长度（防 inode 回收与双次查询 TOCTOU）
+    let (pre_commit_check, pre_commit_len) = check_target_identity_and_len(dst, &marker_copying);
+    if pre_commit_check != TargetIdentityCheck::Matches || pre_commit_len != Some(expected_bytes) {
+        rollback_copy_target_and_marker(dst, &marker_path, &marker_copying, dst_file);
+        drop(lock_guard);
+        return Err(std::io::Error::other(
+            "目标文件在拷贝期间被替换或长度异常，已中止提交并保留源文件",
+        ));
     }
 
     // 4. 在删除源文件之前，先持久化 `state = "committed"`；若切换失败则回滚 `dst` 并保留完好 `src`
@@ -548,20 +849,40 @@ fn publish_no_clobber_copy_fallback(src: &Path, dst: &Path) -> std::io::Result<(
         expected_bytes,
         state: "committed".into(),
         src_path: Some(src_canon_str),
+        target_dev,
+        target_ino,
+        target_created_ms,
+        started_at_ms: Some(started_at_ms),
     };
     if let Err(e) = atomic_write_replaceable_json(&marker_path, &marker_committed) {
-        let _ = std::fs::remove_file(dst);
-        let _ = std::fs::remove_file(&marker_path);
+        rollback_copy_target_and_marker(dst, &marker_path, &marker_copying, dst_file);
         drop(lock_guard);
-        let _ = std::fs::remove_file(&lock_path);
         return Err(std::io::Error::other(e));
     }
 
-    // 5. 此时 `dst` 已完成刷盘且已提交：移除 `src` 与清理标记；即使删源/删标记失败也绝不删除唯一成品 `dst`！
-    let _ = std::fs::remove_file(src);
-    let _ = std::fs::remove_file(&marker_path);
+    // 4b. 删除源文件前以单次 metadata 快照最终核验目标仍完整属于本事务（此时仍持有 dst_file 句柄）
+    let (post_commit_check, post_commit_len) = check_target_identity_and_len(dst, &marker_committed);
+    drop(dst_file);
+    if post_commit_check != TargetIdentityCheck::Matches || post_commit_len != Some(expected_bytes) {
+        drop(lock_guard);
+        return Err(std::io::Error::other(
+            "目标文件在提交后状态异常，已保留源文件与恢复标记",
+        ));
+    }
+
+    // 5. 此时 `dst` 已完成刷盘且已提交：仅在删源成功或源已不存在时才清理 committed 标记
+    match std::fs::remove_file(src) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&marker_path);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(&marker_path);
+        }
+        Err(_) => {
+            // 保留 committed marker 供下次恢复补清残余暂存文件
+        }
+    }
     drop(lock_guard);
-    let _ = std::fs::remove_file(&lock_path);
     Ok(())
 }
 
@@ -636,9 +957,37 @@ fn write_synced_temp_bytes(target: &Path, tag: &str, bytes: &[u8]) -> Result<Pat
             std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         }
     }
-    let tmp_path = next_unique_tmp_path(target, tag);
-    let mut f =
-        std::fs::File::create(&tmp_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
+    let mut last_err = None;
+    let mut chosen: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..16 {
+        let tmp_path = next_unique_tmp_path(target, tag);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if tag == "sec" {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(f) => {
+                chosen = Some((tmp_path, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => {
+                return Err(format!("创建临时文件失败: {e}"));
+            }
+        }
+    }
+    let (tmp_path, mut f) = chosen.ok_or_else(|| {
+        let err = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "重试次数耗尽".to_string());
+        format!("创建唯一临时文件失败: {err}")
+    })?;
     f.write_all(bytes).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
         format!("写入临时文件失败: {e}")
@@ -665,14 +1014,35 @@ pub fn atomic_write_ledger_json_typed<T: Serialize + DeserializeOwned>(
     path: &Path,
     value: &T,
 ) -> Result<(), LedgerWriteError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| LedgerWriteError::FailedBeforeCommit(format!("创建账本目录失败: {e}")))?;
+        }
+    }
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| LedgerWriteError::FailedBeforeCommit(format!("JSON 序列化失败: {e}")))?;
     let bak_path = backup_path_for(path);
+    let lock_path = ledger_lock_path_for(path);
+    let _lock = lock_file_exclusive(&lock_path, Duration::from_secs(10))
+        .map_err(LedgerWriteError::FailedBeforeCommit)?;
 
-    // 仅当现存主文件本身经验证是合法 T 时，才允许轮转更新 .bak
-    let prev_valid_bytes = std::fs::read(path)
-        .ok()
-        .filter(|raw| serde_json::from_slice::<T>(raw).is_ok());
+    // 仅当现存主文件本身经验证是合法 T 时，才允许轮转更新 .bak；真实读取 I/O 错误必须中止
+    let prev_valid_bytes = match std::fs::read(path) {
+        Ok(raw) => {
+            if serde_json::from_slice::<T>(&raw).is_ok() {
+                Some(raw)
+            } else {
+                None
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(LedgerWriteError::FailedBeforeCommit(format!(
+                "读取现存账本文件失败: {e}"
+            )));
+        }
+    };
 
     if let Some(ref valid_prev) = prev_valid_bytes {
         let bak_tmp = write_synced_temp_bytes(&bak_path, "baktmp", valid_prev)
@@ -695,9 +1065,11 @@ pub fn atomic_write_ledger_json_typed<T: Serialize + DeserializeOwned>(
                 return Err(LedgerWriteError::FailedBeforeCommit(msg));
             }
             LedgerWriteError::CommittedDurabilityUncertain(msg) => {
-                let bak_valid_now = std::fs::read(&bak_path)
-                    .ok()
-                    .is_some_and(|raw| serde_json::from_slice::<T>(&raw).is_ok());
+                let bak_valid_now = match std::fs::read(&bak_path) {
+                    Ok(raw) => serde_json::from_slice::<T>(&raw).is_ok(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true, // 无法确认读取失败时避免误覆写潜在好备份
+                };
                 if !bak_valid_now {
                     if let Ok(bak_tmp) = write_synced_temp_bytes(&bak_path, "bakinit", &bytes) {
                         if atomic_replace_file(&bak_tmp, &bak_path).is_err() {
@@ -711,14 +1083,26 @@ pub fn atomic_write_ledger_json_typed<T: Serialize + DeserializeOwned>(
     }
 
     // 主文件已成功提交：若此时尚无合法 .bak（例如首次创建，或此前 .bak 损坏），用本次已提交数据补齐合法 .bak
-    let bak_valid_now = std::fs::read(&bak_path)
-        .ok()
-        .is_some_and(|raw| serde_json::from_slice::<T>(&raw).is_ok());
+    let bak_valid_now = match std::fs::read(&bak_path) {
+        Ok(raw) => serde_json::from_slice::<T>(&raw).is_ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(LedgerWriteError::CommittedDurabilityUncertain(format!(
+                "主账本已提交，但核验备份文件失败: {e}"
+            )));
+        }
+    };
     if !bak_valid_now {
-        if let Ok(bak_tmp) = write_synced_temp_bytes(&bak_path, "bakinit", &bytes) {
-            if atomic_replace_file(&bak_tmp, &bak_path).is_err() {
-                let _ = std::fs::remove_file(&bak_tmp);
-            }
+        let bak_tmp = write_synced_temp_bytes(&bak_path, "bakinit", &bytes).map_err(|e| {
+            LedgerWriteError::CommittedDurabilityUncertain(format!(
+                "主账本已提交，但建立备份文件暂存失败: {e}"
+            ))
+        })?;
+        if let Err(e) = atomic_replace_file(&bak_tmp, &bak_path) {
+            let _ = std::fs::remove_file(&bak_tmp);
+            return Err(LedgerWriteError::CommittedDurabilityUncertain(format!(
+                "主账本已提交，但建立备份文件失败: {e}"
+            )));
         }
     }
 
@@ -738,27 +1122,37 @@ pub fn atomic_write_ledger_json<T: Serialize + DeserializeOwned>(
     atomic_write_ledger_json_typed(path, value).map_err(|e| e.to_string())
 }
 
-/// 安全加载带备份的 JSON 账本：
-/// - 主文件与 `.bak` 均不存在 -> `Ok(None)`（真正的首次启动）。
-/// - 主文件可读且合法 -> `Ok(Some(val))`。
-/// - 主文件损坏或缺失，但 `.bak` 合法 -> 自愈写回主文件并返回 `Ok(Some(val))`。
-/// - 主文件损坏且无合法 `.bak`，或主文件缺失但存在损坏的 `.bak` -> `Err(...)`（严禁静默当成首次启动 `None`）。
-pub fn load_ledger_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+/// 安全加载带备份的 JSON 账本并返回是否从 `.bak` 恢复（修复并发自愈覆盖新写入与隐私静默回退）：
+/// - 持事务排他锁读取并按需自愈，绝不会用旧备份覆盖并发提交的新主文件；
+/// - 返回 `Ok(Some((val, recovered_from_backup)))`，或首次启动 `Ok(None)`。
+pub fn load_ledger_json_with_source<T: DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<(T, bool)>, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            match parent.try_exists() {
+                Ok(false) => return Ok(None),
+                Ok(true) => {}
+                Err(e) => return Err(format!("检查账本目录 {} 失败: {e}", parent.display())),
+            }
+        }
+    }
     let bak_path = backup_path_for(path);
+    let lock_path = ledger_lock_path_for(path);
+    let _lock = lock_file_exclusive(&lock_path, Duration::from_secs(10))?;
 
     match std::fs::read(path) {
         Ok(primary_bytes) => match serde_json::from_slice::<T>(&primary_bytes) {
-            Ok(val) => Ok(Some(val)),
+            Ok(val) => Ok(Some((val, false))),
             Err(primary_err) => match std::fs::read(&bak_path) {
                 Ok(bak_bytes) => match serde_json::from_slice::<T>(&bak_bytes) {
                     Ok(recovered) => {
-                        // 用已验证的好备份立即自愈修复损坏的主文件
                         if let Ok(heal_tmp) = write_synced_temp_bytes(path, "heal", &bak_bytes) {
                             if atomic_replace_file(&heal_tmp, path).is_err() {
                                 let _ = std::fs::remove_file(&heal_tmp);
                             }
                         }
-                        Ok(Some(recovered))
+                        Ok(Some((recovered, true)))
                     }
                     Err(bak_err) => Err(format!(
                         "账本文件 {} 与备份均已损坏（主文件: {primary_err}; 备份: {bak_err}）",
@@ -779,7 +1173,7 @@ pub fn load_ledger_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, S
                             let _ = std::fs::remove_file(&heal_tmp);
                         }
                     }
-                    Ok(Some(recovered))
+                    Ok(Some((recovered, true)))
                 }
                 Err(bak_err) => Err(format!(
                     "主账本缺失且仅存的备份 {} 已损坏，拒绝回退为空账本: {bak_err}",
@@ -791,6 +1185,15 @@ pub fn load_ledger_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, S
         },
         Err(e) => Err(format!("读取账本文件 {} 失败: {e}", path.display())),
     }
+}
+
+/// 安全加载带备份的 JSON 账本：
+/// - 主文件与 `.bak` 均不存在 -> `Ok(None)`（真正的首次启动）。
+/// - 主文件可读且合法 -> `Ok(Some(val))`。
+/// - 主文件损坏或缺失，但 `.bak` 合法 -> 持锁自愈写回主文件并返回 `Ok(Some(val))`。
+/// - 主文件损坏且无合法 `.bak`，或主文件缺失但存在损坏的 `.bak` -> `Err(...)`（严禁静默当成首次启动 `None`）。
+pub fn load_ledger_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    load_ledger_json_with_source(path).map(|opt| opt.map(|(v, _)| v))
 }
 
 const DPAPI_MAGIC: &[u8] = b"TPDPAPI1:";
@@ -950,15 +1353,45 @@ pub fn write_protected_secret_bytes(path: &Path, plaintext: &[u8]) -> Result<(),
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("secret.bin");
-        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_path = dir.join(format!(".{base_name}.sec.{pid}.{seq}.tmp"));
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|e| format!("创建受限敏感文件失败 ({}): {e}", tmp_path.display()))?;
+        let mut f_opt = None;
+        let mut tmp_path = dir.join(format!(".{base_name}.sec.tmp"));
+        let mut last_err = None;
+        for _ in 0..8 {
+            let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            tmp_path = dir.join(format!(".{base_name}.sec.{pid}.{nanos}.{seq}.tmp"));
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+            {
+                Ok(file) => {
+                    f_opt = Some(file);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!("创建受限敏感文件失败 ({}): {e}", tmp_path.display()));
+                }
+            }
+        }
+        let mut f = match f_opt {
+            Some(file) => file,
+            None => {
+                let err_msg = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "重试次数耗尽".to_string());
+                return Err(format!("创建受限敏感文件失败 ({}): {err_msg}", tmp_path.display()));
+            }
+        };
         if let Err(e) = f.write_all(plaintext).and_then(|_| f.sync_all()) {
             drop(f);
             let _ = std::fs::remove_file(&tmp_path);
@@ -970,6 +1403,7 @@ pub fn write_protected_secret_bytes(path: &Path, plaintext: &[u8]) -> Result<(),
             return Err(format!("替换敏感文件 {} 失败: {e}", path.display()));
         }
         sync_parent_dir(path)
+            .map_err(|e| format!("同步敏感文件父目录失败 ({}): {e}", path.display()))
     }
 }
 
@@ -1031,7 +1465,8 @@ pub fn read_and_upgrade_protected_secret_bytes(path: &Path) -> Result<Vec<u8>, S
         }
     };
     if needs_upgrade && !raw.is_empty() {
-        let _ = write_protected_secret_bytes(path, &raw);
+        write_protected_secret_bytes(path, &raw)
+            .map_err(|e| format!("升级敏感文件 {} 保护状态失败: {e}", path.display()))?;
     }
     Ok(raw)
 }
@@ -1109,15 +1544,20 @@ mod tests {
         assert!(!staged.exists());
         assert!(!inflight_copy_marker_path(&fresh).exists());
 
-        // 1) 模拟无硬链接卷拷贝中途断电：marker 仍为 "copying" -> 清理半成品与标记，既有成品不动
+        // 1) 模拟无硬链接卷拷贝中途断电：marker 仍为 "copying" 且文件身份匹配 -> 清理半成品与标记，既有成品不动
         let partial = dir.join("half.mp4");
         std::fs::write(&partial, b"PART").unwrap();
+        let (p_dev, p_ino, p_created) = capture_file_identity(&partial);
         let marker = InflightCopyMarker {
             app: "telepulse-copy-publish".into(),
             target_name: "half.mp4".into(),
             expected_bytes: 9999,
             state: "copying".into(),
             src_path: None,
+            target_dev: p_dev,
+            target_ino: p_ino,
+            target_created_ms: p_created,
+            started_at_ms: None,
         };
         std::fs::write(
             inflight_copy_marker_path(&partial),
@@ -1134,6 +1574,7 @@ mod tests {
         let busy_target = dir.join("busy.mp4");
         let busy_lock = inflight_copy_lock_path(&busy_target);
         std::fs::write(&busy_target, b"IN_PROGRESS").unwrap();
+        let (b_dev, b_ino, b_created) = capture_file_identity(&busy_target);
         std::fs::write(
             inflight_copy_marker_path(&busy_target),
             serde_json::to_vec(&InflightCopyMarker {
@@ -1142,6 +1583,10 @@ mod tests {
                 expected_bytes: 9999,
                 state: "copying".into(),
                 src_path: None,
+                target_dev: b_dev,
+                target_ino: b_ino,
+                target_created_ms: b_created,
+                started_at_ms: None,
             })
             .unwrap(),
         )
@@ -1166,6 +1611,10 @@ mod tests {
                 expected_bytes: 12,
                 state: "committed".into(),
                 src_path: Some(leftover_src.to_string_lossy().to_string()),
+                target_dev: None,
+                target_ino: None,
+                target_created_ms: None,
+                started_at_ms: None,
             })
             .unwrap(),
         )
@@ -1186,6 +1635,10 @@ mod tests {
                 expected_bytes: 19,
                 state: "committed".into(),
                 src_path: Some(dir.join("gone_src.mp4").to_string_lossy().to_string()),
+                target_dev: None,
+                target_ino: None,
+                target_created_ms: None,
+                started_at_ms: None,
             })
             .unwrap(),
         )

@@ -11,6 +11,7 @@ import {
   MonitorPlay,
   Moon,
   Network,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
   Sun,
@@ -24,9 +25,10 @@ import { backend, proxyConfigToUrl } from '@/lib/backend'
 import { formatBytes } from '@/lib/format'
 import { LOCALE_OPTIONS, normalizeLocale, useI18n, type MessageKey } from '@/lib/i18n'
 import { DC_LOCATION, DOMESTIC_PLATFORMS, OVERSEAS_PLATFORMS, PlatformGlyph } from '@/lib/platforms'
+import { maskPrivacyAccount, maskPrivacyPath } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { PLAYER_NAMES, useAppStore, type SettingsSection } from '@/store'
-import type { CacheStatsPayload, PlayerId } from '@/types'
+import type { CacheStatsPayload, PlatformId, PlayerId } from '@/types'
 
 const SECTIONS: { id: SettingsSection; labelKey: MessageKey; icon: LucideIcon }[] = [
   { id: 'general', labelKey: 'settings.general', icon: SlidersHorizontal },
@@ -52,7 +54,7 @@ export function Settings() {
               onClick={() => s.setSettingsSection(id)}
               className={cn(
                 'flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs whitespace-nowrap transition-colors',
-                s.settingsSection === id ? 'bg-white/[0.08] font-medium text-fg' : 'text-fg-2 hover:bg-white/[0.04]',
+                s.settingsSection === id ? 'bg-tint-2 font-medium text-fg' : 'text-fg-2 hover:bg-tint-1',
               )}
             >
               <Icon size={14} className={s.settingsSection === id ? 'text-accent-fg' : 'text-fg-3'} />
@@ -71,7 +73,7 @@ export function Settings() {
                 onClick={() => s.setSettingsSection(id)}
                 className={cn(
                   'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-body transition-colors',
-                  s.settingsSection === id ? 'bg-white/[0.07] font-medium text-fg' : 'text-fg-2 hover:bg-white/[0.04] hover:text-fg',
+                  s.settingsSection === id ? 'bg-tint-2 font-medium text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
                 )}
               >
                 <Icon size={15} className={s.settingsSection === id ? 'text-accent-fg' : 'text-fg-3'} />
@@ -128,7 +130,6 @@ function Row({ label, desc, children }: { label: ReactNode; desc?: ReactNode; ch
 function General() {
   const s = useAppStore()
   const { t } = useI18n()
-  const [theme, setTheme] = useState<'dark' | 'light' | 'system'>('dark')
   const [cacheStats, setCacheStats] = useState<CacheStatsPayload | null>(null)
   const [cleaningCache, setCleaningCache] = useState(false)
 
@@ -158,53 +159,90 @@ function General() {
     }
   }
 
-  const themes: { id: typeof theme; label: string; icon: LucideIcon; soon?: boolean }[] = [
-    { id: 'dark', label: '深色 Obsidian', icon: Moon },
-    { id: 'light', label: '浅色', icon: Sun, soon: true },
-    { id: 'system', label: '跟随系统', icon: Monitor, soon: true },
+  const themes: { id: 'dark' | 'light' | 'system'; label: string; desc: string; icon: LucideIcon }[] = [
+    { id: 'dark', label: '深色 Silver Noir', desc: '静奢曜石锌灰控制台', icon: Moon },
+    { id: 'light', label: '浅色 Paper Zinc', desc: '纸白雾灰 + 浮层液态玻璃', icon: Sun },
+    {
+      id: 'system',
+      label: '跟随系统',
+      desc: `自动匹配 (${s.resolvedTheme === 'light' ? '当前浅色' : '当前深色'})`,
+      icon: Monitor,
+    },
   ]
   return (
     <>
       <Head title={t('settings.general')} desc="外观、多语言、空间清理与窗口行为" />
-      <section className="mb-6">
-        <h2 className="mb-2 px-1 text-xs font-semibold text-fg-2">外观主题</h2>
-        <div className="grid grid-cols-3 gap-3">
-          {themes.map(({ id, label, icon: Icon, soon }) => (
-            <button
-              key={id}
-              type="button"
-              disabled={soon}
-              onClick={() => setTheme(id)}
-              className={cn(
-                'overflow-hidden rounded-xl border text-left transition-[border-color,box-shadow]',
-                theme === id ? 'border-accent/60 shadow-[0_0_0_1px_rgb(61_142_255/0.35)]' : 'border-line hover:border-white/15',
-                soon && 'cursor-not-allowed opacity-60',
-              )}
-            >
-              <div className={cn('flex h-20 gap-1.5 p-2.5', id === 'light' ? 'bg-[#eef0f4]' : id === 'system' ? 'bg-[linear-gradient(90deg,#0d0f13_50%,#eef0f4_50%)]' : 'bg-[#0d0f13]')}>
-                <div className={cn('w-8 rounded-md', id === 'light' ? 'bg-white' : 'bg-white/[0.06]')} />
-                <div className="flex flex-1 flex-col gap-1.5">
-                  <div className={cn('h-3 rounded', id === 'light' ? 'bg-white' : 'bg-white/[0.08]')} />
-                  <div className="grid flex-1 grid-cols-3 gap-1.5">
-                    {[0, 1, 2].map((k) => (
-                      <div key={k} className={cn('rounded', k === 0 ? 'bg-accent/70' : id === 'light' ? 'bg-white' : 'bg-white/[0.06]')} />
-                    ))}
+      <section className="mb-7">
+        <div className="mb-2.5 flex items-center justify-between px-1">
+          <h2 className="text-xs font-semibold text-fg-2">外观主题</h2>
+          <span className="text-micro text-fg-3">切换即时生效 · 支持降透明度无障碍模式</span>
+        </div>
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+          {themes.map(({ id, label, desc, icon: Icon }) => {
+            const active = s.themeMode === id
+            return (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => s.setTheme(id)}
+                className={cn(
+                  'group overflow-hidden rounded-2xl border bg-surface text-left tp-card-shadow transition-[border-color,box-shadow] duration-150',
+                  active ? 'border-fg/80 shadow-[0_0_0_1px_var(--color-fg)]' : 'border-line hover:border-line-strong',
+                )}
+              >
+                <div
+                  className={cn(
+                    'flex h-20 gap-1.5 p-2.5',
+                    id === 'light'
+                      ? 'bg-[#fafafa]'
+                      : id === 'system'
+                        ? 'bg-[linear-gradient(90deg,#0b0b0c_50%,#fafafa_50%)]'
+                        : 'bg-[#0b0b0c]',
+                  )}
+                >
+                  <div className={cn('w-8 rounded-md border', id === 'light' ? 'border-black/8 bg-white shadow-xs' : 'border-white/10 bg-[#161618]')} />
+                  <div className="flex flex-1 flex-col gap-1.5">
+                    <div
+                      className={cn(
+                        'h-3 rounded border',
+                        id === 'light'
+                          ? 'border-black/8 bg-white shadow-xs'
+                          : id === 'system'
+                            ? 'border-black/10 bg-white/90 shadow-xs'
+                            : 'border-white/10 bg-[#1c1c1f]',
+                      )}
+                    />
+                    <div className="grid flex-1 grid-cols-3 gap-1.5">
+                      {[0, 1, 2].map((k) => (
+                        <div
+                          key={k}
+                          className={cn(
+                            'rounded',
+                            k === 0
+                              ? 'bg-[#3a617e]'
+                              : id === 'light'
+                                ? 'border border-black/6 bg-white shadow-xs'
+                                : id === 'system' && k === 2
+                                  ? 'border border-black/8 bg-white shadow-xs'
+                                  : 'bg-[#1c1c1f]',
+                          )}
+                        />
+                      ))}
+                    </div>
                   </div>
                 </div>
-              </div>
-              <div className="flex items-center gap-2 border-t border-line bg-surface px-3 py-2 text-body text-fg">
-                <Icon size={14} className="shrink-0 text-fg-3" />
-                <span className="min-w-0 truncate">{label}</span>
-                {soon ? (
-                  <Chip size="xs" className="ml-auto">
-                    即将推出
-                  </Chip>
-                ) : (
-                  theme === id && <Check size={14} className="ml-auto text-accent-fg" />
-                )}
-              </div>
-            </button>
-          ))}
+                <div className="flex items-start gap-2.5 border-t border-line bg-surface px-3.5 py-2.5 text-fg">
+                  <Icon size={14} className={cn('mt-0.5 shrink-0', active ? 'text-fg' : 'text-fg-3')} />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-body font-medium">{label}</div>
+                    <div className="truncate text-[11px] text-fg-3">{desc}</div>
+                  </div>
+                  {active && <Check size={14} className="mt-0.5 shrink-0 text-fg" />}
+                </div>
+              </button>
+            )
+          })}
         </div>
       </section>
       <Group title="启动、多语言与窗口">
@@ -222,8 +260,8 @@ function General() {
                   className={cn(
                     'flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors',
                     active
-                      ? 'border-accent/60 bg-accent/15 text-fg'
-                      : 'border-line bg-black/20 text-fg-2 hover:border-line-strong hover:bg-white/[0.04]',
+                      ? 'border-fg/60 bg-tint-2 text-fg'
+                      : 'border-line bg-tint-1 text-fg-2 hover:border-line-strong hover:bg-tint-2',
                   )}
                 >
                   <div className="min-w-0">
@@ -263,6 +301,60 @@ function General() {
             label="监听剪贴板"
           />
         </Row>
+        <Row label="下载完成弹出通知" desc="每次仅保留最新 1 条通知，不会在右下角堆叠弹出；关闭后静默落盘">
+          <Switch
+            checked={s.notify}
+            onChange={s.setNotify}
+            label="下载完成弹出通知"
+          />
+        </Row>
+      </Group>
+
+      <Group title="隐私与老板键 (一键隐藏)">
+        <Row label="隐私模式 (Ctrl+Shift+P)" desc="模糊全部封面缩略图，打码标题、文件名、群组来源与账号，并将窗口标题伪装为 Workspace Notes">
+          <Switch
+            checked={s.settings.privacy_mode}
+            onChange={(v) => s.updateSettings({ privacy_mode: v })}
+            label="隐私模式"
+          />
+        </Row>
+        <Row label="悬停临时预览封面" desc="隐私模式下鼠标悬停卡片时临时清晰显示封面">
+          <Switch
+            checked={s.settings.privacy_hover_peek}
+            onChange={(v) => s.updateSettings({ privacy_hover_peek: v })}
+            label="悬停临时预览封面"
+          />
+        </Row>
+        {!s.isMobileOs && (
+          <>
+            {(!s.platformOs || s.platformOs === 'windows') && (
+              <Row label="全局老板键 (一键隐藏/恢复)" desc="全局快捷键可一键隐藏窗口并静音播放；再次按下或重新运行程序即可恢复显示">
+                <Segmented
+                  size="xs"
+                  value={s.settings.boss_hotkey || 'Alt+Q'}
+                  onChange={(v) => s.updateSettings({ boss_hotkey: v })}
+                  options={[
+                    { value: 'Alt+Q', label: 'Alt+Q' },
+                    { value: 'Alt+Z', label: 'Alt+Z' },
+                    { value: 'Ctrl+Shift+H', label: 'Ctrl+Shift+H' },
+                    { value: 'Alt+Backquote', label: 'Alt+`' },
+                    { value: 'none', label: '禁用' },
+                  ]}
+                />
+              </Row>
+            )}
+            <Row
+              label={(!s.platformOs || s.platformOs === 'windows') ? '一键隐藏时自动开启隐私模式' : '一键最小化时自动开启隐私模式'}
+              desc={(!s.platformOs || s.platformOs === 'windows') ? '触发老板键或点击标题栏「隐藏」时自动进入隐私模式' : '点击标题栏「隐藏」最小化并静音时自动进入隐私模式'}
+            >
+              <Switch
+                checked={s.settings.boss_auto_privacy}
+                onChange={(v) => s.updateSettings({ boss_auto_privacy: v })}
+                label="一键隐藏时自动开启隐私模式"
+              />
+            </Row>
+          </>
+        )}
       </Group>
 
       <Group title={t('settings.cacheTitle')}>
@@ -321,11 +413,55 @@ function maskHash(hash?: string) {
   return `${hash.slice(0, 4)}••••••••••••••••••••••••${hash.slice(-4)}`
 }
 
+const PER_PLATFORM_COOKIE_TARGETS: { id: PlatformId; name: string; hint: string }[] = [
+  { id: 'bilibili', name: '哔哩哔哩', hint: '大会员 / 番剧' },
+  { id: 'douyin', name: '抖音', hint: '无水印高清 / 合集' },
+  { id: 'xiaohongshu', name: '小红书', hint: '视频笔记 / 原画' },
+  { id: 'weibo', name: '微博', hint: '高清视频 / 私密关注' },
+  { id: 'youtube', name: 'YouTube', hint: '年龄限制 / 会员' },
+  { id: 'x', name: 'X (Twitter)', hint: '敏感 / 关注可见内容' },
+  { id: 'tiktok', name: 'TikTok', hint: '原画 / 区域内容' },
+  { id: 'instagram', name: 'Instagram', hint: 'Reels / 登录墙' },
+  { id: 'twitch', name: 'Twitch', hint: '订阅回放 VOD' },
+  { id: 'niconico', name: 'Niconico', hint: '会员画质 / 限制稿件' },
+]
+
+const BROWSER_COOKIE_LABELS: Record<string, string> = {
+  none: '不使用',
+  firefox: 'Firefox',
+  edge: 'Edge',
+  chrome: 'Chrome',
+  brave: 'Brave',
+  chromium: 'Chromium',
+  vivaldi: 'Vivaldi',
+  opera: 'Opera',
+  safari: 'Safari',
+  file: '全局 cookies.txt',
+}
+
 function Accounts() {
   const s = useAppStore()
   const a = s.account
   const [probing, setProbing] = useState(false)
   const mp = s.multiPlatform
+  const platformCookies = s.settings.web_platform_cookies || {}
+  const configuredPlatformCookieCount = Object.values(platformCookies).filter((v) => v?.trim()).length
+
+  const browserOptionKeys = Array.from(
+    new Set([
+      'none',
+      'firefox',
+      'edge',
+      'chrome',
+      ...mp.detected_browsers.filter((b) => b in BROWSER_COOKIE_LABELS),
+      ...(s.settings.web_cookies_browser && s.settings.web_cookies_browser in BROWSER_COOKIE_LABELS
+        ? [s.settings.web_cookies_browser]
+        : []),
+      'file',
+    ]),
+  )
+  const isBrowserProfileMode =
+    s.settings.web_cookies_browser !== 'none' && s.settings.web_cookies_browser !== 'file'
 
   const pickYtDlp = () => {
     void backend.pickExecutable(s.settings.custom_yt_dlp_path || mp.yt_dlp_path || undefined).then((p) => {
@@ -342,17 +478,39 @@ function Accounts() {
     })
   }
 
+  const pickPlatformCookie = (platformId: PlatformId) => {
+    void backend.pickCookiesFile(platformCookies[platformId] || undefined).then((p) => {
+      if (!p) return
+      s.updateSettings({
+        web_platform_cookies: {
+          ...platformCookies,
+          [platformId]: p,
+        },
+      })
+    })
+  }
+
+  const clearPlatformCookie = (platformId: PlatformId) => {
+    const next = { ...platformCookies }
+    delete next[platformId]
+    s.updateSettings({ web_platform_cookies: next })
+  }
+
   return (
     <>
       <Head
         title="账号与多平台"
-        desc="Telegram 使用独立 MTProto 会话与原画流；国内外主流视频平台已集成并支持最高 1080P 网页画质选择、智能代理分流与浏览器 Cookies。"
+        desc={
+          s.isMobileOs
+            ? 'Telegram 支持多账号独立加密会话与一键切换；同时支持本地视频导入与标准 HTTP(S) 媒体直链。'
+            : 'Telegram 支持多账号独立加密会话与一键切换；国内外 29+ 主流视频平台支持最高 1080P 网页画质、浏览器 Profile 与分平台独立 Cookies 隔离。'
+        }
       />
-      <Group title="Telegram 已连接账号">
-        <div className="flex items-center gap-4 px-4 py-4">
+      <Group title="Telegram 多账号管理">
+        <div className="flex flex-wrap items-center gap-4 px-4 py-4">
           <div className="relative">
             {a ? (
-              <Avatar initials={a.initials} size={44} />
+              <Avatar initials={s.privacyMode ? 'PU' : a.initials} size={44} />
             ) : (
               <span className="flex h-11 w-11 items-center justify-center rounded-full border border-dashed border-fg-4">
                 <UserRound size={18} className="text-fg-3" />
@@ -362,10 +520,10 @@ function Accounts() {
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
-              <span className="text-title font-semibold text-fg">{a ? a.name : 'Telegram'}</span>
+              <span className="text-title font-semibold text-fg">{a ? maskPrivacyAccount(a.name, s.privacyMode) : 'Telegram'}</span>
               {a ? (
                 <Chip tone="ok" size="xs">
-                  已登录
+                  当前已登录
                 </Chip>
               ) : (
                 <Chip size="xs">未登录</Chip>
@@ -373,30 +531,79 @@ function Accounts() {
             </div>
             <div className="mt-0.5 text-xs text-fg-3">
               {a
-                ? `@${a.username}${a.userId ? ` · ID ${a.userId}` : ''} · DC${a.dc} ${DC_LOCATION[a.dc] ?? ''} · 会话保存在本机`
-                : '登录后才能解析 Telegram 私密群组与收藏夹内容'}
+                ? `@${s.privacyMode ? 'hidden_user' : a.username}${!s.privacyMode && a.userId ? ` · ID ${a.userId}` : ''} · DC${a.dc} ${DC_LOCATION[a.dc] ?? ''} · 独立加密会话已保存`
+                : s.savedAccounts.length > 0
+                  ? `本机已加密保存 ${s.savedAccounts.length} 个账号，可在下方一键恢复`
+                  : '登录后才能解析 Telegram 私密群组与收藏夹内容'}
             </div>
           </div>
-          {a ? (
-            <>
-              <Button size="sm" icon={RefreshCw} onClick={() => s.openOnboarding('login')}>
-                切换账号
+          <div className="flex flex-wrap items-center gap-2">
+            {a ? (
+              <>
+                <Button size="sm" icon={Plus} onClick={() => void s.beginAddTelegramAccount()}>
+                  添加新账号
+                </Button>
+                <Button size="sm" variant="danger" icon={LogOut} onClick={s.logout}>
+                  退出当前账号
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" variant="primary" onClick={() => s.openOnboarding()}>
+                登录 Telegram
               </Button>
-              <Button size="sm" variant="danger" icon={LogOut} onClick={s.logout}>
-                退出登录
-              </Button>
-            </>
-          ) : (
-            <Button size="sm" variant="primary" onClick={() => s.openOnboarding()}>
-              登录 Telegram
-            </Button>
-          )}
+            )}
+          </div>
         </div>
+        {s.savedAccounts.length > 0 && (
+          <div className="divide-y divide-line border-t border-line bg-tint-1/40">
+            {s.savedAccounts.map((acc) => {
+              const isCurrent = !!a && a.userId === acc.user_id
+              const displayName = acc.display_name || acc.username || `ID ${acc.user_id}`
+              return (
+                <div key={acc.user_id} className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-xs">
+                  <Avatar initials={s.privacyMode ? 'PU' : [...displayName][0]?.toUpperCase() || 'T'} size={28} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate font-medium text-fg">{maskPrivacyAccount(displayName, s.privacyMode)}</span>
+                      {isCurrent && (
+                        <Chip tone="ok" size="xs">
+                          当前使用
+                        </Chip>
+                      )}
+                    </div>
+                    <div className="truncate text-micro text-fg-3">
+                      {s.privacyMode
+                        ? '已加密隔离存储于本机'
+                        : `@${acc.username || `id${acc.user_id}`} · ID ${acc.user_id} · DC${acc.home_dc} ${DC_LOCATION[acc.home_dc] ?? ''}`}
+                    </div>
+                  </div>
+                  {!isCurrent && (
+                    <Button size="xs" variant="secondary" icon={RefreshCw} onClick={() => void s.switchTelegramAccount(acc.user_id)}>
+                      一键切换
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    icon={Trash2}
+                    onClick={() => void s.removeSavedTelegramAccount(acc.user_id)}
+                  >
+                    {isCurrent ? '退出并移除' : '移除'}
+                  </Button>
+                </div>
+              )
+            })}
+          </div>
+        )}
         <Row
           label="API 凭据"
           desc={
             <span className="font-mono">
-              {s.savedConfig ? `api_id ${s.savedConfig.api_id} · api_hash ${maskHash(s.savedConfig.api_hash)}` : '尚未填写 api_id / api_hash'}
+              {s.savedConfig
+                ? s.privacyMode
+                  ? 'api_id •••••• · api_hash ••••••••••'
+                  : `api_id ${s.savedConfig.api_id} · api_hash ${maskHash(s.savedConfig.api_hash)}`
+                : '尚未填写 api_id / api_hash'}
             </span>
           }
         >
@@ -436,7 +643,7 @@ function Accounts() {
               }
               desc={
                 <span className="font-mono">
-                  {mp.yt_dlp_path || '未检测到 yt-dlp.exe（请安装 yt-dlp 或手动指定路径）'} · FFmpeg {mp.ffmpeg_available ? '已就绪' : '缺失'}
+                  {mp.yt_dlp_path ? maskPrivacyPath(mp.yt_dlp_path, s.privacyMode) : '未检测到 yt-dlp.exe（请安装 yt-dlp 或手动指定路径）'} · FFmpeg {mp.ffmpeg_available ? '已就绪' : '缺失'}
                 </span>
               }
             >
@@ -490,32 +697,104 @@ function Accounts() {
               />
             </Row>
             <Row
-              label="登录态 Cookies"
-              desc="解析 B站 4K/大会员、抖音/小红书及 YouTube 受限内容时使用（Chrome/Edge 运行中易锁库，推荐 Firefox 或 cookies.txt）"
+              label="全局登录态 Cookies"
+              desc="作为未单独绑定平台 cookies.txt 时的兜底登录态（Chrome/Edge 运行中易锁库，推荐 Firefox 或分平台 cookies.txt）"
             >
               <Segmented
                 size="xs"
                 value={s.settings.web_cookies_browser}
-                onChange={(v) => s.updateSettings({ web_cookies_browser: v })}
-                options={[
-                  { value: 'none', label: '不使用' },
-                  { value: 'firefox', label: 'Firefox' },
-                  { value: 'edge', label: 'Edge' },
-                  { value: 'chrome', label: 'Chrome' },
-                  { value: 'file', label: 'cookies.txt' },
-                ]}
+                onChange={(v) =>
+                  s.updateSettings({
+                    web_cookies_browser: v as typeof s.settings.web_cookies_browser,
+                  })
+                }
+                options={browserOptionKeys.map((k) => ({
+                  value: k,
+                  label: BROWSER_COOKIE_LABELS[k] || k,
+                }))}
               />
             </Row>
+            {isBrowserProfileMode && (
+              <Row
+                label="浏览器多用户配置 (Profile)"
+                desc="同一浏览器登录了多个账号时填写配置目录名（留空使用默认 Profile，已严防参数注入）"
+              >
+                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                  {['', 'Default', 'Profile 1', 'Profile 2'].map((preset) => (
+                    <Button
+                      key={preset || 'auto'}
+                      size="xs"
+                      variant={!s.privacyMode && (s.settings.web_cookies_profile || '') === preset ? 'primary' : 'ghost'}
+                      onClick={() => s.updateSettings({ web_cookies_profile: preset })}
+                    >
+                      {preset || '默认'}
+                    </Button>
+                  ))}
+                  <TextInput
+                    mono
+                    type={s.privacyMode ? 'password' : 'text'}
+                    value={s.settings.web_cookies_profile || ''}
+                    onChange={(e) => s.updateSettings({ web_cookies_profile: e.target.value })}
+                    placeholder="如 Profile 1"
+                    wrapperClassName="w-36"
+                  />
+                </div>
+              </Row>
+            )}
             {s.settings.web_cookies_browser === 'file' && (
               <Row
-                label="Netscape cookies.txt 路径"
-                desc={<span className="font-mono">{s.settings.web_cookies_file || '尚未选择导出的 cookies.txt 文件'}</span>}
+                label="全局 cookies.txt 路径"
+                desc={<span className="font-mono">{s.settings.web_cookies_file ? maskPrivacyPath(s.settings.web_cookies_file, s.privacyMode) : '尚未选择导出的 cookies.txt 文件'}</span>}
               >
                 <Button size="sm" icon={FolderOpen} onClick={pickCookies}>
                   选择文件…
                 </Button>
               </Row>
             )}
+            <div className="border-t border-line px-4 py-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-body font-medium text-fg">分平台独立 Cookies 保险箱（多平台账号隔离）</div>
+                  <div className="text-micro text-fg-3">
+                    为不同平台单独绑定导出的 Netscape cookies.txt；优先级高于全局 Cookies，且严格仅对对应平台生效，防止跨站泄露
+                  </div>
+                </div>
+                <Chip tone={configuredPlatformCookieCount > 0 ? 'ok' : 'neutral'} size="xs">
+                  已隔离 {configuredPlatformCookieCount} 个平台
+                </Chip>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {PER_PLATFORM_COOKIE_TARGETS.map((item) => {
+                  const bound = platformCookies[item.id]?.trim() || ''
+                  return (
+                    <div key={item.id} className="flex items-center gap-2.5 rounded-lg border border-line bg-tint-1/50 px-3 py-2">
+                      <PlatformGlyph id={item.id} size={22} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-medium text-fg">{item.name}</span>
+                          {bound && (
+                            <Chip tone="ok" size="xs">
+                              已绑定
+                            </Chip>
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-[10.5px] text-fg-3">
+                          {bound ? maskPrivacyPath(bound, s.privacyMode) : item.hint}
+                        </div>
+                      </div>
+                      <Button size="xs" variant="ghost" onClick={() => pickPlatformCookie(item.id)}>
+                        {bound ? '更换' : '绑定'}
+                      </Button>
+                      {bound && (
+                        <Button size="xs" variant="ghost" onClick={() => clearPlatformCookie(item.id)}>
+                          清除
+                        </Button>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
           </Group>
 
           <section className="mb-6">
@@ -530,8 +809,8 @@ function Accounts() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="text-body font-medium text-fg">{p.name}</span>
-                      <Chip tone="ok" size="xs">
-                        已接入
+                      <Chip tone={p.status === 'live' ? 'ok' : 'warn'} size="xs">
+                        {p.status === 'live' ? '已接入' : '待适配'}
                       </Chip>
                     </div>
                     <div className="mt-0.5 text-micro text-fg-3">{p.blurb}</div>
@@ -554,8 +833,8 @@ function Accounts() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="text-body font-medium text-fg">{p.name}</span>
-                      <Chip tone="ok" size="xs">
-                        已接入
+                      <Chip tone={p.status === 'live' ? 'ok' : 'warn'} size="xs">
+                        {p.status === 'live' ? '已接入' : '待适配'}
                       </Chip>
                     </div>
                     <div className="mt-0.5 text-micro text-fg-3">{p.blurb}</div>
@@ -639,7 +918,7 @@ function DownloadsSection() {
           label="默认下载目录"
           desc={
             <span className="font-mono">
-              {s.downloadDir} {s.diskFreeBytes > 0 ? `· 剩余 ${formatBytes(s.diskFreeBytes)}` : ''}
+              {maskPrivacyPath(s.downloadDir, s.privacyMode)} {s.diskFreeBytes > 0 ? `· 剩余 ${formatBytes(s.diskFreeBytes)}` : ''}
             </span>
           }
         >
@@ -665,7 +944,7 @@ function DownloadsSection() {
             options={[4, 8, 12, 16].map((n) => ({ value: n, label: `${n} 线程` }))}
           />
         </Row>
-        <Row label="完成后发送系统通知">
+        <Row label="完成后发送系统通知" desc="仅展示最新 1 个完成文件并自动收起；也可在弹窗上直接点「不再提示」">
           <Switch checked={s.notify} onChange={s.setNotify} label="完成后发送系统通知" />
         </Row>
         <Row label="完成后自动打开所在文件夹">
@@ -768,14 +1047,14 @@ function PlayerSection() {
           const custom = s.settings.custom_player_paths[p.id]
           const resolvedPath = custom || p.path
           return (
-            <div key={p.id} className="flex items-center gap-3 px-4 py-3 hover:bg-white/[0.02]">
+            <div key={p.id} className="flex items-center gap-3 px-4 py-3 hover:bg-tint-1">
               <button
                 type="button"
                 onClick={() => s.setPlayer(p.id)}
                 className="flex min-w-0 flex-1 items-center gap-3 text-left"
               >
-                <span className={cn('flex h-4 w-4 shrink-0 items-center justify-center rounded-full border', s.player === p.id ? 'border-accent bg-accent' : 'border-white/25')}>
-                  {s.player === p.id && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                <span className={cn('flex h-4 w-4 shrink-0 items-center justify-center rounded-full border', s.player === p.id ? 'border-fg bg-[var(--color-accent-btn)]' : 'border-line-strong')}>
+                  {s.player === p.id && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-accent-ink)]" />}
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="text-body text-fg">{p.name}</div>
@@ -836,7 +1115,7 @@ function About() {
     <>
       <Head title="关于" desc="版本信息与开源许可" />
       <div className="mb-6 flex items-center gap-4 rounded-xl border border-line bg-surface p-5">
-        <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-[linear-gradient(135deg,#7cbcff,#3d8eff_50%,#5a55f5)] shadow-[0_12px_30px_-10px_rgb(61_142_255/0.8)]">
+        <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-white/15 bg-[linear-gradient(135deg,#edf3f7,#a3bed0_38%,#3a617e_72%,#0f1f2e)] shadow-[0_12px_28px_-12px_rgb(15_31_46/0.55)]">
           <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden>
             <path d="M3.4 12.7h3.6l2-4.8 3.2 9.2 2.2-6 1.4 1.6h4.8" fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
@@ -864,7 +1143,7 @@ function About() {
       <Modal open={licenseOpen} onClose={() => setLicenseOpen(false)} width={640}>
         <ModalHeader title="第三方开源协议审计清单" subtitle="THIRD_PARTY_LICENSES.md" onClose={() => setLicenseOpen(false)} />
         <div className="max-h-[60vh] overflow-y-auto px-5 pb-5">
-          <pre className="rounded-xl border border-line bg-black/35 p-4 font-mono text-[11.5px] leading-6 whitespace-pre-wrap text-fg-2 select-text">
+          <pre className="rounded-xl border border-line bg-tint-1 p-4 font-mono text-[11.5px] leading-6 whitespace-pre-wrap text-fg-2 select-text">
             {licenseText || '正在读取许可清单…'}
           </pre>
         </div>

@@ -16,8 +16,8 @@ use core_ports::{
 };
 pub use mtproto_live::{
     build_video_title_and_filename, format_title_stem_with_ellipsis, render_qr_rgba,
-    split_known_video_ext, JoinedChatSummary, LiveMtProtoManager, SavedConnectionConfig,
-    MAX_DISPLAY_TITLE_CHARS, MAX_TITLE_STEM_CHARS,
+    split_known_video_ext, AuthSnapshot, JoinedChatSummary, LiveMtProtoManager,
+    SavedConnectionConfig, SavedTelegramAccount, MAX_DISPLAY_TITLE_CHARS, MAX_TITLE_STEM_CHARS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -86,11 +86,15 @@ pub struct TelegramMediaAdapter {
     live: Arc<LiveMtProtoManager>,
     compliance_mode: ComplianceMode,
     auth_state: Arc<RwLock<AuthState>>,
+    auth_epoch: Arc<std::sync::atomic::AtomicU64>,
+    auth_snapshot_cache: Arc<RwLock<AuthSnapshot>>,
+    adapter_auth_lock: Arc<tokio::sync::Mutex<()>>,
     catalog: Arc<RwLock<HashMap<MediaId, MediaDescriptor>>>,
+    catalog_epoch: Arc<std::sync::atomic::AtomicU64>,
     slab_pool: BoundedSlabPool,
     event_hub: CoalescingEventHub,
     loopback_url_builder: Arc<RwLock<Option<LoopbackUrlBuilder>>>,
-    inflight_prefetches: Arc<Mutex<HashSet<(MediaId, u64)>>>,
+    inflight_prefetches: Arc<Mutex<HashSet<(u64, MediaId, u64)>>>,
 }
 
 impl TelegramMediaAdapter {
@@ -104,11 +108,21 @@ impl TelegramMediaAdapter {
             event_hub.clone(),
             config.compliance_mode,
         ));
+        let initial_snap = AuthSnapshot {
+            state: AuthState::LoggedOut,
+            home_dc: live.active_home_dc(),
+            saved_accounts: live.list_saved_accounts(),
+            auth_epoch: 1,
+        };
         let adapter = Self {
             live,
             compliance_mode: config.compliance_mode,
             auth_state: Arc::new(RwLock::new(AuthState::LoggedOut)),
+            auth_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            auth_snapshot_cache: Arc::new(RwLock::new(initial_snap)),
+            adapter_auth_lock: Arc::new(tokio::sync::Mutex::new(())),
             catalog: Arc::new(RwLock::new(HashMap::new())),
+            catalog_epoch: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             slab_pool,
             event_hub,
             loopback_url_builder: Arc::new(RwLock::new(None)),
@@ -119,6 +133,7 @@ impl TelegramMediaAdapter {
     }
 
     pub async fn restore_saved_session(&self) -> Option<AuthState> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
         if let Some(st) = self.live.try_restore_saved_session().await {
             self.set_auth_state(st.clone());
             Some(st)
@@ -139,40 +154,178 @@ impl TelegramMediaAdapter {
         self.live.load_saved_config()
     }
 
-    pub async fn connect_telegram(&self, cfg: SavedConnectionConfig) -> Result<AuthState, String> {
+    pub fn list_saved_accounts(&self) -> Vec<SavedTelegramAccount> {
+        self.live.list_saved_accounts()
+    }
+
+    pub fn active_home_dc(&self) -> u8 {
+        self.live.active_home_dc()
+    }
+
+    pub fn current_auth_epoch(&self) -> u64 {
+        self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn auth_snapshot(&self) -> AuthSnapshot {
+        self.auth_snapshot_cache
+            .read()
+            .expect("auth_snapshot_cache lock")
+            .clone()
+    }
+
+    fn snapshot_for_state(&self, state: AuthState, auth_epoch: u64) -> AuthSnapshot {
+        AuthSnapshot {
+            state,
+            home_dc: self.live.active_home_dc(),
+            saved_accounts: self.live.list_saved_accounts(),
+            auth_epoch,
+        }
+    }
+
+    pub fn consistent_auth_and_items(&self) -> (AuthState, Vec<MediaDescriptor>) {
+        let auth_guard = self.auth_state.read().expect("auth lock");
+        let items = self.list_cached_descriptors();
+        (auth_guard.clone(), items)
+    }
+
+    pub fn clear_user_catalog_and_slabs(&self) {
+        self.catalog_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.event_hub.advance_epoch_and_clear_progress();
+        {
+            let mut guard = self.catalog.write().expect("catalog lock");
+            guard.retain(|id, _| {
+                matches!(
+                    id.0.as_str(),
+                    "tg:public_open_cinema_1042" | "tg:protected_209918231_312"
+                )
+            });
+        }
+        {
+            let mut inflight = self.inflight_prefetches.lock().expect("prefetch lock");
+            inflight.clear();
+            let _ = self
+                .slab_pool
+                .on_memory_pressure(core_memory::MemoryPressureLevel::CriticalOrBackground);
+        }
+    }
+
+    fn apply_auth_transition(&self, next: AuthState, clear_catalog: bool) -> AuthSnapshot {
+        let snap = {
+            let mut guard = self.auth_state.write().expect("auth lock");
+            if clear_catalog {
+                self.clear_user_catalog_and_slabs();
+            }
+            *guard = next.clone();
+            let epoch = self
+                .auth_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let built = self.snapshot_for_state(next.clone(), epoch);
+            *self
+                .auth_snapshot_cache
+                .write()
+                .expect("auth_snapshot_cache lock") = built.clone();
+            self.event_hub
+                .emit_immediate(EngineEvent::AuthStateChanged { state: next });
+            built
+        };
+        snap
+    }
+
+    pub async fn connect_telegram(&self, cfg: SavedConnectionConfig) -> Result<AuthSnapshot, String> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
+        let prev = self.auth_state();
         let st = self.live.connect_with_config(cfg).await?;
-        self.set_auth_state(st.clone());
-        Ok(st)
+        let changed_identity = match (&prev, &st) {
+            (
+                AuthState::Authorized { user_id: a, .. },
+                AuthState::Authorized { user_id: b, .. },
+            ) => a != b,
+            (AuthState::Authorized { .. }, _) => true,
+            _ => false,
+        };
+        Ok(self.apply_auth_transition(st, changed_identity))
     }
 
-    pub async fn export_or_poll_qr(&self) -> Result<AuthState, String> {
+    pub async fn begin_add_account(&self) -> Result<AuthSnapshot, String> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
+        let st = self.live.begin_add_account().await?;
+        Ok(self.apply_auth_transition(st, true))
+    }
+
+    pub async fn switch_account(&self, user_id: i64) -> Result<(AuthSnapshot, bool), String> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
+        let prev = self.auth_state();
+        let st = self.live.switch_account(user_id).await?;
+        let changed_identity = !matches!(
+            (&prev, &st),
+            (
+                AuthState::Authorized { user_id: a, .. },
+                AuthState::Authorized { user_id: b, .. },
+            ) if a == b
+        );
+        Ok((self.apply_auth_transition(st, changed_identity), changed_identity))
+    }
+
+    pub async fn remove_saved_account(&self, user_id: i64) -> Result<(AuthSnapshot, bool), String> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
+        let (maybe_new_state, logged_out) = self.live.remove_saved_account(user_id).await?;
+        let snap = if let Some(next_st) = maybe_new_state {
+            self.apply_auth_transition(next_st, true)
+        } else {
+            let cur_state = self.auth_state.read().expect("auth lock").clone();
+            let epoch = self
+                .auth_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let built = self.snapshot_for_state(cur_state, epoch);
+            *self
+                .auth_snapshot_cache
+                .write()
+                .expect("auth_snapshot_cache lock") = built.clone();
+            built
+        };
+        Ok((snap, logged_out))
+    }
+
+    pub async fn export_or_poll_qr(&self) -> Result<AuthSnapshot, String> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
         let st = self.live.export_or_poll_qr_login().await?;
-        self.set_auth_state(st.clone());
-        Ok(st)
+        let should_emit = matches!(
+            st,
+            AuthState::Authorized { .. } | AuthState::WaitingTwoFactorPassword { .. }
+        );
+        if should_emit {
+            Ok(self.apply_auth_transition(st, false))
+        } else {
+            let epoch = self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(self.snapshot_for_state(st, epoch))
+        }
     }
 
-    pub async fn send_phone_code(&self, phone: &str) -> Result<AuthState, String> {
+    pub async fn send_phone_code(&self, phone: &str) -> Result<AuthSnapshot, String> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
         let st = self.live.send_phone_code(phone).await?;
-        self.set_auth_state(st.clone());
-        Ok(st)
+        Ok(self.apply_auth_transition(st, false))
     }
 
-    pub async fn verify_phone_code(&self, code: &str) -> Result<AuthState, String> {
+    pub async fn verify_phone_code(&self, code: &str) -> Result<AuthSnapshot, String> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
         let st = self.live.verify_phone_code(code).await?;
-        self.set_auth_state(st.clone());
-        Ok(st)
+        Ok(self.apply_auth_transition(st, false))
     }
 
-    pub async fn verify_2fa_password(&self, password: &str) -> Result<AuthState, String> {
+    pub async fn verify_2fa_password(&self, password: &str) -> Result<AuthSnapshot, String> {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
         let st = self.live.verify_2fa_password(password).await?;
-        self.set_auth_state(st.clone());
-        Ok(st)
+        Ok(self.apply_auth_transition(st, false))
     }
 
-    pub async fn logout_async(&self) -> AuthState {
+    pub async fn logout_async(&self) -> AuthSnapshot {
+        let _auth_guard = self.adapter_auth_lock.lock().await;
         let st = self.live.logout().await;
-        self.set_auth_state(st.clone());
-        st
+        self.apply_auth_transition(st, true)
     }
 
     pub fn set_download_concurrency(&self, max_tasks: usize, workers_per_task: usize) {
@@ -238,23 +391,58 @@ impl TelegramMediaAdapter {
         min_size_bytes: u64,
         keyword: &str,
     ) -> Result<Vec<MediaDescriptor>, PortError> {
+        self.scan_chat_media(chat_id, limit, min_size_bytes, keyword, None)
+            .await
+    }
+
+    pub async fn scan_chat_media(
+        &self,
+        chat_id: i64,
+        limit: usize,
+        min_size_bytes: u64,
+        keyword: &str,
+        media_kind: Option<&str>,
+    ) -> Result<Vec<MediaDescriptor>, PortError> {
+        let start_epoch = self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let raw_items = self
             .live
-            .scan_chat_videos(chat_id, limit, min_size_bytes, keyword)
+            .scan_chat_media(chat_id, limit, min_size_bytes, keyword, media_kind)
             .await?;
         let mut finalized_vec = Vec::with_capacity(raw_items.len());
         {
             let mut guard = self.catalog.write().expect("catalog lock");
+            if self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst) != start_epoch {
+                return Err(PortError::Engine("账号已切换或退出，已取消过期群组扫描结果".into()));
+            }
             for item in raw_items {
                 let finalized = self.attach_stream_url(item);
                 guard.insert(finalized.media_id.clone(), finalized.clone());
                 finalized_vec.push(finalized);
             }
+            if guard.len() > 1024 {
+                guard.retain(|id, _| {
+                    matches!(
+                        id.0.as_str(),
+                        "tg:public_open_cinema_1042" | "tg:protected_209918231_312"
+                    ) || self.live.has_live_document(id)
+                });
+            }
         }
         Ok(finalized_vec)
     }
 
-    fn spawn_stream_prefetch(&self, media_id: &MediaId, next_slab: u64, total_size: u64, slab_size: usize) {
+    pub fn has_live_media(&self, media_id: &MediaId) -> bool {
+        self.live.has_live_document(media_id)
+    }
+
+    fn spawn_stream_prefetch(
+        &self,
+        media_id: &MediaId,
+        next_slab: u64,
+        total_size: u64,
+        slab_size: usize,
+        expected_epoch: u64,
+    ) {
         let total_slabs = total_size.div_ceil(slab_size.max(1) as u64);
         for offset in 1..=2u64 {
             let idx = next_slab + offset;
@@ -264,24 +452,37 @@ impl TelegramMediaAdapter {
             if self.slab_pool.get(media_id, idx).is_some() {
                 continue;
             }
-            let key = (media_id.clone(), idx);
-            {
+            let (start_epoch, key) = {
                 let mut inflight = self.inflight_prefetches.lock().expect("prefetch lock");
-                if !inflight.insert(key.clone()) {
+                if self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst) != expected_epoch {
+                    break;
+                }
+                let k = (expected_epoch, media_id.clone(), idx);
+                if !inflight.insert(k.clone()) {
                     continue;
                 }
-            }
+                (expected_epoch, k)
+            };
             let live = Arc::clone(&self.live);
             let pool = self.slab_pool.clone();
             let inflight_ref = Arc::clone(&self.inflight_prefetches);
+            let epoch_ref = Arc::clone(&self.catalog_epoch);
             let mid = media_id.clone();
             tokio::spawn(async move {
-                if let Ok(bytes) = live.fetch_slab_512k(&mid, idx).await {
-                    if !bytes.is_empty() {
+                let fetched = if epoch_ref.load(std::sync::atomic::Ordering::SeqCst) == start_epoch {
+                    live.fetch_slab_512k(&mid, idx).await.ok()
+                } else {
+                    None
+                };
+                let mut inflight = inflight_ref.lock().expect("prefetch lock");
+                inflight.remove(&key);
+                if let Some(bytes) = fetched {
+                    if !bytes.is_empty()
+                        && epoch_ref.load(std::sync::atomic::Ordering::SeqCst) == start_epoch
+                    {
                         pool.put(&mid, idx, bytes);
                     }
                 }
-                inflight_ref.lock().expect("prefetch lock").remove(&key);
             });
         }
     }
@@ -326,6 +527,15 @@ impl TelegramMediaAdapter {
         {
             let mut guard = self.auth_state.write().expect("auth lock");
             *guard = next.clone();
+            let epoch = self
+                .auth_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let built = self.snapshot_for_state(next.clone(), epoch);
+            *self
+                .auth_snapshot_cache
+                .write()
+                .expect("auth_snapshot_cache lock") = built;
         }
         self.event_hub
             .emit_immediate(EngineEvent::AuthStateChanged { state: next });
@@ -474,21 +684,33 @@ impl MediaResolverPort for TelegramMediaAdapter {
     ) -> Result<Vec<MediaDescriptor>, PortError> {
         let parsed = TelegramLink::parse(raw_input)?;
 
+        let start_epoch = self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst);
         // 若已建立真实 Telegram MTProto 连接（无论是否登录账号），执行真实线上解析！
         if self.live.is_connected().await {
             let live_items = self.live.resolve_link(&parsed, raw_input.trim()).await?;
             let mut finalized_vec = Vec::with_capacity(live_items.len());
             {
                 let mut guard = self.catalog.write().expect("catalog lock");
+                if self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst) != start_epoch {
+                    return Err(PortError::Engine("账号已切换或退出，已取消过期解析结果".into()));
+                }
                 for item in live_items {
                     let finalized = self.attach_stream_url(item);
                     guard.insert(finalized.media_id.clone(), finalized.clone());
                     finalized_vec.push(finalized);
                 }
+                if guard.len() > 1024 {
+                    guard.retain(|id, _| {
+                        matches!(
+                            id.0.as_str(),
+                            "tg:public_open_cinema_1042" | "tg:protected_209918231_312"
+                        ) || self.live.has_live_document(id)
+                    });
+                }
+                self.event_hub.emit_immediate(EngineEvent::MediaResolved {
+                    items: finalized_vec.clone(),
+                });
             }
-            self.event_hub.emit_immediate(EngineEvent::MediaResolved {
-                items: finalized_vec.clone(),
-            });
             return Ok(finalized_vec);
         }
 
@@ -580,11 +802,36 @@ impl StreamSessionPort for TelegramMediaAdapter {
             self.compliance_mode,
         )?;
 
+        if self.live.is_live_photo(media_id) {
+            if length == 0 {
+                return Ok(Bytes::new());
+            }
+            let full = self.live.fetch_photo_full_bytes(media_id).await?;
+            let o = (offset as usize).min(full.len());
+            let end = o.saturating_add(length).min(full.len());
+            return Ok(full.slice(o..end));
+        }
+
         let total_size = desc.video.file_size_bytes;
+        let is_live_doc = self.live.has_live_document(media_id);
+        let is_demo_id = matches!(
+            media_id.0.as_str(),
+            "tg:public_open_cinema_1042" | "tg:protected_209918231_312"
+        );
+        if total_size == 0 && !is_demo_id && !is_live_doc {
+            return Err(PortError::NotFound(format!(
+                "媒体 {} 缓存已释放，请重新解析链接后再试",
+                media_id.0
+            )));
+        }
+        if total_size == 0 && offset == 0 && length > 0 && is_live_doc {
+            return self.live.fetch_slab_512k(media_id, 0).await;
+        }
         if offset >= total_size || length == 0 {
             return Ok(Bytes::new());
         }
 
+        let chunk_epoch = self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst);
         let max_readable = (total_size - offset).min(length as u64) as usize;
         let slab_size = self.slab_pool.slab_size();
         let mut out = BytesMut::with_capacity(max_readable);
@@ -611,10 +858,20 @@ impl StreamSessionPort for TelegramMediaAdapter {
                     if fetched.is_empty() {
                         break;
                     }
-                    self.slab_pool.put(media_id, slab_idx, fetched.clone());
-                    if is_live_doc && !is_demo {
+                    let still_current = {
+                        let _inflight = self.inflight_prefetches.lock().expect("prefetch lock");
+                        if self.catalog_epoch.load(std::sync::atomic::Ordering::SeqCst)
+                            == chunk_epoch
+                        {
+                            self.slab_pool.put(media_id, slab_idx, fetched.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if still_current && is_live_doc && !is_demo {
                         let known_total = self.live.get_media_total_size(media_id).unwrap_or(total_size);
-                        self.spawn_stream_prefetch(media_id, slab_idx, known_total, slab_size);
+                        self.spawn_stream_prefetch(media_id, slab_idx, known_total, slab_size, chunk_epoch);
                     }
                     fetched
                 }

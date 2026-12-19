@@ -23,13 +23,13 @@ type ButtonSize = 'xs' | 'sm' | 'md' | 'lg'
 
 const VARIANTS: Record<ButtonVariant, string> = {
   primary:
-    'text-white bg-[linear-gradient(180deg,#4b97ff_0%,#2f7ff4_100%)] shadow-[inset_0_1px_0_rgb(255_255_255/0.24),0_1px_2px_rgb(0_0_0/0.5),0_0_0_1px_rgb(28_92_196/0.95)] hover:brightness-110 active:brightness-95',
+    'text-[var(--color-accent-ink)] bg-[var(--color-accent-btn)] shadow-[inset_0_1px_0_rgb(255_255_255/0.18),0_2px_10px_-2px_rgb(0_0_0/0.25)] hover:bg-[var(--color-accent-btn-hi)] active:scale-[0.985]',
   secondary:
-    'text-fg bg-raised border border-line-strong shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:bg-hover hover:border-white/15',
-  ghost: 'text-fg-2 hover:text-fg hover:bg-white/[0.06]',
-  subtle: 'text-fg-2 bg-white/[0.05] hover:bg-white/[0.09] hover:text-fg',
+    'text-fg bg-surface border border-line-strong shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] hover:bg-hover hover:border-line-strong',
+  ghost: 'text-fg-2 hover:text-fg hover:bg-tint-2',
+  subtle: 'text-fg-2 bg-tint-1 hover:bg-tint-2 hover:text-fg',
   danger: 'text-bad hover:bg-bad/10',
-  outline: 'text-fg-2 border border-line-strong hover:text-fg hover:bg-white/[0.04]',
+  outline: 'text-fg-2 border border-line-strong hover:text-fg hover:bg-tint-1',
 }
 const SIZES: Record<ButtonSize, string> = {
   xs: 'h-6 px-2 text-micro rounded-md gap-1',
@@ -122,7 +122,7 @@ export function IconButton({
           'inline-flex shrink-0 items-center justify-center transition-[background-color,color,filter] duration-150 disabled:pointer-events-none disabled:opacity-35',
           VARIANTS[variant],
           dim,
-          active && 'bg-white/[0.08] text-fg',
+          active && 'bg-tint-2 text-fg',
           className,
         )}
         {...rest}
@@ -194,7 +194,7 @@ export function Tooltip({
         createPortal(
           <div
             role="tooltip"
-            className="pointer-events-none fixed z-[200] flex max-w-[280px] items-center gap-2 rounded-md border border-white/10 bg-[#1b1e25] px-2 py-1 text-micro font-medium text-fg shadow-[0_8px_24px_rgb(0_0_0/0.5)] animate-fade-in"
+            className="pointer-events-none fixed z-[200] flex max-w-[280px] items-center gap-2 rounded-lg border tp-glass-popover px-2.5 py-1 text-micro font-medium text-fg animate-fade-in"
             style={{ left: pos.x, top: pos.y, transform }}
           >
             <span>{label}</span>
@@ -210,7 +210,7 @@ export function Kbd({ children, className }: { children: ReactNode; className?: 
   return (
     <kbd
       className={cn(
-        'inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] border border-white/10 bg-white/[0.05] px-1 font-mono text-[10.5px] leading-none font-medium text-fg-2 shadow-[inset_0_-1px_0_rgb(255_255_255/0.05)]',
+        'inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[5px] border border-line-strong bg-tint-1 px-1 font-mono text-[10.5px] leading-none font-medium text-fg-2',
         className,
       )}
     >
@@ -223,14 +223,14 @@ export function Kbd({ children, className }: { children: ReactNode; className?: 
 
 export type ChipTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'bad' | 'guard' | 'outline' | 'solid' | 'glass'
 const TONES: Record<ChipTone, string> = {
-  neutral: 'bg-white/[0.06] text-fg-2',
+  neutral: 'bg-tint-2 text-fg-2',
   accent: 'bg-accent/15 text-accent-fg',
   ok: 'bg-ok/12 text-ok',
   warn: 'bg-warn/12 text-warn',
   bad: 'bg-bad/12 text-bad',
   guard: 'bg-guard/12 text-guard',
   outline: 'border border-line-strong text-fg-3',
-  solid: 'bg-accent text-white',
+  solid: 'bg-[var(--color-accent-btn)] text-[var(--color-accent-ink)]',
   glass: 'bg-black/75 text-white/90',
 }
 
@@ -297,7 +297,7 @@ export function Switch({
       className={cn(
         'relative inline-flex shrink-0 items-center rounded-full transition-colors duration-200 disabled:opacity-40',
         sm ? 'h-4 w-7' : 'h-5 w-9',
-        checked ? 'bg-accent shadow-[inset_0_0_0_1px_rgb(255_255_255/0.12)]' : 'bg-white/[0.12]',
+        checked ? 'bg-accent shadow-[inset_0_0_0_1px_rgb(255_255_255/0.15)]' : 'bg-tint-3',
       )}
     >
       <span
@@ -336,7 +336,7 @@ export function Segmented<T extends string | number>({
   return (
     <div
       role="radiogroup"
-      className={cn('inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-line bg-white/[0.035] p-0.5', block && 'flex w-full', className)}
+      className={cn('inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-xl border border-line bg-tint-1 p-0.5', block && 'flex w-full', className)}
     >
       {options.map((o) => {
         const active = o.value === value
@@ -383,10 +383,10 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(function T
   return (
     <div
       className={cn(
-        'flex items-center gap-2 rounded-lg border bg-black/25 px-2.5 transition-[border-color,box-shadow,background-color] duration-150 focus-within:bg-black/35',
+        'flex items-center gap-2 rounded-xl border bg-surface/90 px-2.5 transition-[border-color,box-shadow,background-color] duration-150 focus-within:bg-surface',
         invalid
           ? 'border-bad/60 focus-within:shadow-[0_0_0_3px_rgb(242_112_107/0.16)]'
-          : 'border-line-strong hover:border-white/[0.16] focus-within:border-accent/70 focus-within:shadow-[0_0_0_3px_rgb(61_142_255/0.18)]',
+          : 'border-line-strong hover:border-line-strong focus-within:border-fg/45 focus-within:shadow-[0_0_0_3px_var(--color-tint-2)]',
         inputSize === 'sm' ? 'h-7' : inputSize === 'lg' ? 'h-10' : 'h-9',
         wrapperClassName,
       )}
@@ -440,7 +440,7 @@ export function Checkbox({ checked, onChange, children }: { checked: boolean; on
       <span
         className={cn(
           'flex h-4 w-4 items-center justify-center rounded-[5px] border transition-colors',
-          checked ? 'border-accent bg-accent text-white' : 'border-white/20 bg-black/20 group-hover:border-white/30',
+          checked ? 'border-fg bg-[var(--color-accent-btn)] text-[var(--color-accent-ink)]' : 'border-line-strong bg-surface group-hover:border-fg/50',
         )}
       >
         {checked && (
@@ -457,9 +457,9 @@ export function Checkbox({ checked, onChange, children }: { checked: boolean; on
 /* ——— Progress ——— */
 
 const FILL: Record<TaskStatus, string> = {
-  downloading: 'bg-[linear-gradient(90deg,#2f7cf0,#64aaff)]',
-  queued: 'bg-white/20',
-  paused: 'bg-[#53698d]',
+  downloading: 'bg-[linear-gradient(90deg,var(--color-accent-lo),var(--color-accent-hi))]',
+  queued: 'bg-tint-3',
+  paused: 'bg-fg-3/50',
   done: 'bg-ok',
   failed: 'bg-bad/70',
 }
@@ -480,7 +480,7 @@ export function Progress({
   const h = size === 'xs' ? 'h-1' : size === 'sm' ? 'h-1.5' : 'h-2'
   const ratio = clamp(value, 0, 1)
   return (
-    <div className={cn('relative w-full overflow-hidden rounded-full bg-white/[0.07]', h, className)}>
+    <div className={cn('relative w-full overflow-hidden rounded-full bg-tint-2', h, className)}>
       {status === 'queued' && <div className="absolute inset-0 stripes opacity-30" />}
       <div
         className={cn('h-full w-full origin-left rounded-full transition-transform duration-200 ease-linear', FILL[status])}
@@ -494,6 +494,16 @@ export function Progress({
 }
 
 /* ——— Dropdown (portal, fixed position) ——— */
+
+function getVisibleFocusable(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE_SEL)].filter((el) => {
+    if (el.getAttribute('tabindex') === '-1') return false
+    if (el.closest('[hidden], [aria-hidden="true"], [inert]')) return false
+    const style = window.getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden') return false
+    return el.getClientRects().length > 0
+  })
+}
 
 export function Dropdown({
   trigger,
@@ -513,7 +523,17 @@ export function Dropdown({
   const [open, setOpen] = useState(false)
   const anchor = useRef<HTMLDivElement>(null)
   const menu = useRef<HTMLDivElement>(null)
+  const triggerFocusRef = useRef<HTMLElement | null>(null)
   const [style, setStyle] = useState<CSSProperties>({})
+
+  const closeMenu = (restoreFocus = false) => {
+    setOpen(false)
+    if (restoreFocus) {
+      window.setTimeout(() => {
+        triggerFocusRef.current?.focus?.({ preventScroll: true })
+      }, 0)
+    }
+  }
 
   useLayoutEffect(() => {
     if (!open || !anchor.current) return
@@ -527,17 +547,93 @@ export function Dropdown({
 
   useEffect(() => {
     if (!open) return
+    const layerId = pushOverlay()
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    triggerFocusRef.current = prevFocus
+    const focusTimer = window.setTimeout(() => {
+      const items = menu.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])')
+      items?.[0]?.focus({ preventScroll: true })
+    }, 10)
     const down = (e: MouseEvent) => {
       const t = e.target as Node
       if (!anchor.current?.contains(t) && !menu.current?.contains(t)) setOpen(false)
     }
-    const key = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false)
+    const onFocusOut = () => {
+      window.setTimeout(() => {
+        const ae = document.activeElement
+        if (ae && (anchor.current?.contains(ae) || menu.current?.contains(ae))) return
+        setOpen(false)
+      }, 0)
+    }
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isTopOverlay(layerId)) {
+        e.preventDefault()
+        e.stopPropagation()
+        closeMenu(true)
+        return
+      }
+      if (e.key === 'Tab' && isTopOverlay(layerId)) {
+        const ae = triggerFocusRef.current
+        const trapScope = ae?.closest<HTMLElement>('[role="dialog"], [data-focus-scope="true"]')
+        const scope = trapScope ?? document.body
+        const all = getVisibleFocusable(scope).filter((el) => !menu.current?.contains(el))
+        const curIdx = ae ? all.indexOf(ae) : -1
+        let nextEl: HTMLElement | undefined
+        if (all.length > 0 && curIdx >= 0) {
+          const targetIdx = curIdx + (e.shiftKey ? -1 : 1)
+          if (targetIdx >= 0 && targetIdx < all.length) {
+            nextEl = all[targetIdx]
+          } else if (trapScope) {
+            nextEl = e.shiftKey ? all[all.length - 1] : all[0]
+          }
+        }
+        if (nextEl) {
+          e.preventDefault()
+          closeMenu(false)
+          window.setTimeout(() => {
+            nextEl.focus({ preventScroll: true })
+          }, 0)
+        } else {
+          e.preventDefault()
+          closeMenu(true)
+        }
+        return
+      }
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') && menu.current) {
+        const ae = document.activeElement as HTMLElement | null
+        const insideMenu = !!ae && (menu.current.contains(ae) || anchor.current?.contains(ae))
+        if (!insideMenu) return
+        const items = [...menu.current.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])')]
+        if (!items.length) return
+        e.preventDefault()
+        if (e.key === 'Home') {
+          items[0]?.focus()
+          return
+        }
+        if (e.key === 'End') {
+          items[items.length - 1]?.focus()
+          return
+        }
+        const curIdx = items.indexOf(ae as HTMLElement)
+        const dir = e.key === 'ArrowDown' ? 1 : -1
+        const nextIdx = curIdx < 0 ? 0 : (curIdx + dir + items.length) % items.length
+        items[nextIdx]?.focus()
+      }
+    }
     const close = () => setOpen(false)
+    const menuEl = menu.current
+    const anchorEl = anchor.current
     document.addEventListener('mousedown', down)
+    menuEl?.addEventListener('focusout', onFocusOut)
+    anchorEl?.addEventListener('focusout', onFocusOut)
     window.addEventListener('keydown', key)
     window.addEventListener('resize', close)
     return () => {
+      popOverlay(layerId)
+      window.clearTimeout(focusTimer)
       document.removeEventListener('mousedown', down)
+      menuEl?.removeEventListener('focusout', onFocusOut)
+      anchorEl?.removeEventListener('focusout', onFocusOut)
       window.removeEventListener('keydown', key)
       window.removeEventListener('resize', close)
     }
@@ -553,11 +649,11 @@ export function Dropdown({
             role="menu"
             style={style}
             className={cn(
-              'fixed z-[150] rounded-xl border border-line-strong bg-[#15181e]/98 p-1 shadow-[0_18px_50px_-10px_rgb(0_0_0/0.75),inset_0_1px_0_rgb(255_255_255/0.04)] animate-slide-down',
+              'fixed z-[150] rounded-xl border tp-glass-popover p-1 animate-slide-down',
               className,
             )}
           >
-            {children(() => setOpen(false))}
+            {children(() => closeMenu(true))}
           </div>,
           document.body,
         )}
@@ -592,8 +688,8 @@ export function MenuItem({
       onClick={onClick}
       className={cn(
         'flex min-h-8 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-body transition-colors disabled:pointer-events-none disabled:opacity-40',
-        danger ? 'text-bad hover:bg-bad/10' : 'text-fg-2 hover:bg-white/[0.06] hover:text-fg',
-        active && 'bg-white/[0.05] text-fg',
+        danger ? 'text-bad hover:bg-bad/10' : 'text-fg-2 hover:bg-tint-2 hover:text-fg',
+        active && 'bg-tint-2 text-fg',
       )}
     >
       {Icon && <Icon size={15} className="shrink-0 opacity-80" />}
@@ -613,6 +709,25 @@ export const MenuLabel = ({ children }: { children: ReactNode }) => (
 
 /* ——— Modal ——— */
 
+/* ——— Shared Overlay Stack (topmost Escape closes one layer at a time) ——— */
+
+let overlaySeq = 0
+const overlayStack: number[] = []
+function pushOverlay() {
+  const id = ++overlaySeq
+  overlayStack.push(id)
+  return id
+}
+function popOverlay(id: number) {
+  const idx = overlayStack.indexOf(id)
+  if (idx >= 0) overlayStack.splice(idx, 1)
+}
+function isTopOverlay(id: number) {
+  return overlayStack.length > 0 && overlayStack[overlayStack.length - 1] === id
+}
+
+const FOCUSABLE_SEL = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 export function Modal({
   open,
   onClose,
@@ -628,21 +743,80 @@ export function Modal({
   children: ReactNode
   className?: string
 }) {
+  const panelRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  const dismissibleRef = useRef(dismissible)
+  onCloseRef.current = onClose
+  dismissibleRef.current = dismissible
+
   useEffect(() => {
-    if (!open || !dismissible) return
-    const h = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
+    if (!open) return
+    const layerId = pushOverlay()
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const focusTimer = window.setTimeout(() => {
+      const el = panelRef.current
+      if (!el || el.contains(document.activeElement)) return
+      const first = getVisibleFocusable(el)[0]
+      ;(first ?? el).focus({ preventScroll: true })
+    }, 10)
+    const onFocusIn = (e: FocusEvent) => {
+      if (!isTopOverlay(layerId) || !panelRef.current) return
+      const t = e.target as HTMLElement | null
+      if (!t || panelRef.current.contains(t)) return
+      if (t.closest?.('[role="menu"]')) return
+      const first = getVisibleFocusable(panelRef.current)[0]
+      ;(first ?? panelRef.current).focus({ preventScroll: true })
+    }
+    const h = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && dismissibleRef.current && isTopOverlay(layerId)) {
+        e.preventDefault()
+        onCloseRef.current()
+        return
+      }
+      if (e.key === 'Tab' && panelRef.current && isTopOverlay(layerId)) {
+        const list = getVisibleFocusable(panelRef.current)
+        if (list.length === 0) {
+          e.preventDefault()
+          panelRef.current.focus({ preventScroll: true })
+          return
+        }
+        const first = list[0]
+        const last = list[list.length - 1]
+        const ae = document.activeElement as HTMLElement | null
+        const inside = !!ae && panelRef.current.contains(ae)
+        if (!inside) {
+          e.preventDefault()
+          ;(e.shiftKey ? last : first).focus()
+        } else if (e.shiftKey && (ae === first || ae === panelRef.current)) {
+          e.preventDefault()
+          last.focus()
+        } else if (!e.shiftKey && ae === last) {
+          e.preventDefault()
+          first.focus()
+        }
+      }
+    }
     window.addEventListener('keydown', h)
-    return () => window.removeEventListener('keydown', h)
-  }, [open, dismissible, onClose])
+    document.addEventListener('focusin', onFocusIn)
+    return () => {
+      popOverlay(layerId)
+      window.clearTimeout(focusTimer)
+      window.removeEventListener('keydown', h)
+      document.removeEventListener('focusin', onFocusIn)
+      prevFocus?.focus?.({ preventScroll: true })
+    }
+  }, [open])
   if (!open) return null
   return createPortal(
-    <div className="fixed inset-x-0 top-10 bottom-0 z-[90] flex items-center justify-center p-6">
-      <div className="absolute inset-0 bg-[rgb(4_5_8/0.74)] animate-fade-in" onMouseDown={dismissible ? onClose : undefined} />
+    <div className="fixed inset-x-0 top-11 bottom-0 z-[90] flex items-center justify-center p-6">
+      <div className="absolute inset-0 bg-canvas/75 backdrop-blur-sm animate-fade-in" onMouseDown={dismissible ? onClose : undefined} />
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
+        tabIndex={-1}
         className={cn(
-          'relative flex max-h-full flex-col overflow-hidden rounded-2xl border border-line-strong bg-[#111318] shadow-[0_30px_90px_-12px_rgb(0_0_0/0.85),inset_0_1px_0_rgb(255_255_255/0.05)] animate-pop-in',
+          'relative flex max-h-full flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface shadow-[0_30px_90px_-12px_rgb(0_0_0/0.55)] outline-none animate-pop-in',
           className,
         )}
         style={{ width: `min(${width}px, calc(100vw - 32px))` }}
@@ -678,7 +852,122 @@ export function ModalHeader({
 }
 
 export function ModalFooter({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn('flex shrink-0 items-center gap-2 border-t border-line bg-white/[0.015] px-5 py-3.5', className)}>{children}</div>
+  return <div className={cn('flex shrink-0 items-center gap-2 border-t border-line bg-tint-1 px-5 py-3.5', className)}>{children}</div>
+}
+
+export function GlassDrawer({
+  open,
+  onClose,
+  pinned = false,
+  backdrop = false,
+  width = 380,
+  className,
+  children,
+}: {
+  open: boolean
+  onClose: () => void
+  pinned?: boolean
+  backdrop?: boolean
+  width?: number
+  className?: string
+  children: ReactNode
+}) {
+  const drawerRef = useRef<HTMLElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  useEffect(() => {
+    if (!open || pinned) return
+    const layerId = pushOverlay()
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const focusTimer = window.setTimeout(() => {
+      const el = drawerRef.current
+      if (!el || el.contains(document.activeElement)) return
+      const first = getVisibleFocusable(el)[0]
+      ;(first ?? el).focus({ preventScroll: true })
+    }, 10)
+    const onFocusIn = (e: FocusEvent) => {
+      if (!isTopOverlay(layerId) || !drawerRef.current) return
+      const t = e.target as HTMLElement | null
+      if (!t || drawerRef.current.contains(t)) return
+      if (t.closest?.('[role="menu"]')) return
+      const first = getVisibleFocusable(drawerRef.current)[0]
+      ;(first ?? drawerRef.current).focus({ preventScroll: true })
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isTopOverlay(layerId)) {
+        e.preventDefault()
+        onCloseRef.current()
+        return
+      }
+      if (e.key === 'Tab' && drawerRef.current && isTopOverlay(layerId)) {
+        const list = getVisibleFocusable(drawerRef.current)
+        if (list.length === 0) {
+          e.preventDefault()
+          drawerRef.current.focus({ preventScroll: true })
+          return
+        }
+        const first = list[0]
+        const last = list[list.length - 1]
+        const ae = document.activeElement as HTMLElement | null
+        const inside = !!ae && drawerRef.current.contains(ae)
+        if (!inside) {
+          e.preventDefault()
+          ;(e.shiftKey ? last : first).focus()
+        } else if (e.shiftKey && (ae === first || ae === drawerRef.current)) {
+          e.preventDefault()
+          last.focus()
+        } else if (!e.shiftKey && ae === last) {
+          e.preventDefault()
+          first.focus()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    document.addEventListener('focusin', onFocusIn)
+    return () => {
+      popOverlay(layerId)
+      window.clearTimeout(focusTimer)
+      window.removeEventListener('keydown', onKey)
+      document.removeEventListener('focusin', onFocusIn)
+      prevFocus?.focus?.({ preventScroll: true })
+    }
+  }, [open, pinned])
+
+  if (!open) return null
+  if (pinned) {
+    return (
+      <aside
+        className={cn('flex shrink-0 flex-col border-l border-line bg-panel transition-all duration-200', className)}
+        style={{ width }}
+      >
+        {children}
+      </aside>
+    )
+  }
+
+  return (
+    <>
+      {backdrop && (
+        <div
+          className="fixed inset-x-0 top-11 bottom-0 z-[55] bg-canvas/35 backdrop-blur-[2px] animate-fade-in"
+          onMouseDown={onClose}
+        />
+      )}
+      <aside
+        ref={drawerRef}
+        data-focus-scope="true"
+        tabIndex={-1}
+        className={cn(
+          'fixed top-[56px] right-4 bottom-4 z-[60] flex max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[20px] border outline-none tp-glass-drawer animate-slide-in-right',
+          className,
+        )}
+        style={{ width }}
+      >
+        {children}
+      </aside>
+    </>
+  )
 }
 
 /* ——— Misc ——— */

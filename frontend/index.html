@@ -4,10 +4,26 @@
     <meta charset="UTF-8" />
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
     <meta name="theme-color" content="#08090c" />
     <title>TelePulse</title>
+    <script>
+      (() => {
+        try {
+          const mode = localStorage.getItem('telepulse.theme.v1') || 'dark';
+          const sysLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+          const resolved = mode === 'system' ? (sysLight ? 'light' : 'dark') : (mode === 'light' ? 'light' : 'dark');
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.dataset.themeMode = mode;
+          document.documentElement.style.colorScheme = resolved;
+          const meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', resolved === 'light' ? '#f4f6fa' : '#08090c');
+        } catch (_) {
+          document.documentElement.dataset.theme = 'dark';
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

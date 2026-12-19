@@ -1,7 +1,8 @@
 import { memo, useRef } from 'react'
-import { Check, ClipboardPaste, ShieldCheck, FolderUp, Globe, Users } from 'lucide-react'
+import { Check, ClipboardPaste, Eye, EyeOff, ShieldCheck, FolderUp, Globe, Users } from 'lucide-react'
 import { Avatar, Chip, Dropdown, MenuItem, StatusDot } from '@/components/ui'
 import { LOCALE_OPTIONS, normalizeLocale, useI18n } from '@/lib/i18n'
+import { PRIVACY_DISGUISE_TITLE } from '@/lib/privacy'
 import { useAppStore } from '@/store'
 
 export const MobileTopBar = memo(function MobileTopBar() {
@@ -58,11 +59,13 @@ export const MobileTopBar = memo(function MobileTopBar() {
           />
         </svg>
         <span className="truncate text-[14px] font-semibold tracking-tight text-fg">
-          TelePulse OSS
+          {s.privacyMode ? PRIVACY_DISGUISE_TITLE : 'TelePulse OSS'}
         </span>
-        <Chip tone="accent" size="xs">
-          OSS
-        </Chip>
+        {!s.privacyMode && (
+          <Chip tone="accent" size="xs">
+            OSS
+          </Chip>
+        )}
       </div>
 
       <span className="flex-1" />
@@ -74,7 +77,7 @@ export const MobileTopBar = memo(function MobileTopBar() {
             type="button"
             onClick={toggle}
             aria-label="Language"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-white/[0.04] text-fg-2 active:scale-95"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-tint-1 text-fg-2 active:scale-95"
           >
             <Globe size={14} className="text-fg-2" />
           </button>
@@ -106,7 +109,7 @@ export const MobileTopBar = memo(function MobileTopBar() {
       <button
         type="button"
         onClick={() => s.setQuotaOpen(true)}
-        className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-line-strong bg-white/[0.04] px-2 text-[11px] font-medium text-fg-2 tabular-nums active:scale-95"
+        className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-line-strong bg-tint-1 px-2 text-[11px] font-medium text-fg-2 tabular-nums active:scale-95"
       >
         <ShieldCheck
           size={12}
@@ -115,10 +118,19 @@ export const MobileTopBar = memo(function MobileTopBar() {
         {`${s.quota.daily_remaining}/${s.quota.daily_limit}`}
       </button>
 
+      <button
+        type="button"
+        onClick={() => s.togglePrivacyMode()}
+        aria-label={s.privacyMode ? '退出隐私模式' : '开启隐私模式'}
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-tint-1 text-fg-2 active:scale-95"
+      >
+        {s.privacyMode ? <EyeOff size={14} className="text-ok" /> : <Eye size={14} className="text-fg-2" />}
+      </button>
+
       <input
         ref={fileInputRef}
         type="file"
-        accept="video/*"
+        accept="video/*,image/*"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0]
@@ -130,7 +142,7 @@ export const MobileTopBar = memo(function MobileTopBar() {
       <button
         type="button"
         onClick={() => void handlePasteClipboard()}
-        className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-line-strong bg-white/[0.04] px-2.5 text-xs font-medium text-fg-2 active:scale-95"
+        className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-line-strong bg-tint-1 px-2.5 text-xs font-medium text-fg-2 active:scale-95"
       >
         <ClipboardPaste size={13} className="text-accent-fg" />
         {t('mobile.paste')}
@@ -139,7 +151,7 @@ export const MobileTopBar = memo(function MobileTopBar() {
       <button
         type="button"
         onClick={handleTriggerImport}
-        className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-line-strong bg-white/[0.04] px-2.5 text-xs font-medium text-fg-2 active:scale-95"
+        className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-line-strong bg-tint-1 px-2.5 text-xs font-medium text-fg-2 active:scale-95"
       >
         <FolderUp size={13} className="text-ok" />
         {t('mobile.import')}
@@ -150,7 +162,7 @@ export const MobileTopBar = memo(function MobileTopBar() {
           type="button"
           onClick={s.openChatBrowser}
           title="嗅探群组视频"
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-white/[0.04] text-fg-2 active:scale-95"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-tint-1 text-fg-2 active:scale-95"
         >
           <Users size={14} className="text-accent-fg" />
         </button>
@@ -160,9 +172,9 @@ export const MobileTopBar = memo(function MobileTopBar() {
         <button
           type="button"
           onClick={() => s.openSettings('accounts')}
-          className="flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line bg-white/[0.04] pr-2 pl-1"
+          className="flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line bg-tint-1 pr-2 pl-1"
         >
-          <Avatar initials={s.account.initials} size={22} />
+          <Avatar initials={s.privacyMode ? '••' : s.account.initials} size={22} />
           <StatusDot tone="ok" />
         </button>
       ) : (

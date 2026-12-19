@@ -5,6 +5,7 @@ import { MobileTopBar } from '@/components/MobileTopBar'
 import { Sidebar } from '@/components/Sidebar'
 import { TitleBar } from '@/components/TitleBar'
 import { Toasts } from '@/components/Toasts'
+import { TransferQueueDrawer } from '@/components/TransferQueueDrawer'
 import { Workbench } from '@/features/workbench/Workbench'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
@@ -80,6 +81,7 @@ function Shell() {
           <QuotaModal />
         </Suspense>
       )}
+      {s.queueDrawerOpen && <TransferQueueDrawer />}
       <DialogHost />
       <Toasts />
     </div>

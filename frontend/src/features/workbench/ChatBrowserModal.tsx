@@ -4,7 +4,9 @@ import {
   Bookmark,
   Check,
   Download,
+  Eye,
   GripHorizontal,
+  Image as ImageIcon,
   Loader2,
   Maximize2,
   Megaphone,
@@ -22,6 +24,7 @@ import { Button, Chip, IconButton, Modal, ModalFooter, ModalHeader, Segmented, T
 import { backend, descriptorToMediaItem, type RustMediaDescriptor } from '@/lib/backend'
 import { clampRectToViewport, focusFloatingPanel, getActiveFloatingPanel, useFloatingZ, type FloatingRect } from '@/lib/floating'
 import { formatBytes, formatClock } from '@/lib/format'
+import { isImageMimeOrName, maskPrivacySource, maskPrivacyTitle } from '@/lib/privacy'
 import { cn, isTypingTarget } from '@/lib/utils'
 import { useAppStore } from '@/store'
 import type { JoinedChatSummary } from '@/types'
@@ -81,6 +84,7 @@ export function ChatBrowserModal() {
 
   const [limit, setLimit] = useState(80)
   const [minSizeMb, setMinSizeMb] = useState(0)
+  const [mediaKind, setMediaKind] = useState<'all' | 'video' | 'image'>('all')
   const [keyword, setKeyword] = useState('')
 
   const [scanning, setScanning] = useState(false)
@@ -149,7 +153,7 @@ export function ChatBrowserModal() {
       const firstGroup = list.find((c) => c.chat_id !== 0) ?? list[0]
       if (firstGroup) {
         setActiveChatId(firstGroup.chat_id)
-        void scanChat(firstGroup.chat_id, limit, minSizeMb, keyword)
+        void scanChat(firstGroup.chat_id, limit, minSizeMb, keyword, mediaKind)
       }
     } catch (e) {
       setError(String(e).replace(/^AUTH_REQUIRED::/, ''))
@@ -158,15 +162,22 @@ export function ChatBrowserModal() {
     }
   }
 
-  const scanChat = async (cid: number, lim = limit, minMb = minSizeMb, kw = keyword) => {
+  const scanChat = async (
+    cid: number,
+    lim = limit,
+    minMb = minSizeMb,
+    kw = keyword,
+    kind: 'all' | 'video' | 'image' = mediaKind,
+  ) => {
     setScanning(true)
     setError(null)
     try {
       const list = await backend.scanChatVideos({
         chatId: cid,
         limit: lim,
-        minSizeMb: minMb,
+        minSizeMb: kind === 'image' ? 0 : minMb,
         keyword: kw,
+        mediaKind: kind,
       })
       setVideos(list)
       setSelectedIds(new Set())
@@ -282,7 +293,7 @@ export function ChatBrowserModal() {
   const bodyContent = !s.account ? (
     <>
       <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-8 py-10 text-center">
-        <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-line-strong bg-white/[0.03] text-accent-fg">
+        <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-line-strong bg-tint-1 text-accent-fg">
           <QrCode size={26} />
         </div>
         <h3 className="mt-4 text-title font-semibold text-fg">扫码验证一次即可浏览全部已加入群组</h3>
@@ -356,17 +367,21 @@ export function ChatBrowserModal() {
                     type="button"
                     onClick={() => {
                       setActiveChatId(c.chat_id)
-                      void scanChat(c.chat_id, limit, minSizeMb, keyword)
+                      void scanChat(c.chat_id, limit, minSizeMb, keyword, mediaKind)
                     }}
                     className={cn(
                       'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors',
-                      active ? 'bg-accent/15 text-fg' : 'text-fg-2 hover:bg-white/[0.04] hover:text-fg',
+                      active ? 'bg-accent/15 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
                     )}
                   >
                     <Icon size={14} className={active ? 'shrink-0 text-accent-fg' : 'shrink-0 text-fg-3'} />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium">{c.title}</div>
-                      {c.username && <div className="truncate font-mono text-[10.5px] text-fg-3">@{c.username}</div>}
+                      <div className="truncate font-medium">{maskPrivacySource(c.title, s.privacyMode)}</div>
+                      {c.username && (
+                        <div className="truncate font-mono text-[10.5px] text-fg-3">
+                          @{s.privacyMode ? '•••' : c.username}
+                        </div>
+                      )}
                     </div>
                     {c.is_protected && (
                       <span title="群组开启了禁止保存/转发（TelePulse 仍可直接下载）">
@@ -394,10 +409,23 @@ export function ChatBrowserModal() {
             />
             <Segmented
               size="xs"
+              value={mediaKind}
+              onChange={(kind) => {
+                setMediaKind(kind)
+                void scanChat(activeChatId, limit, minSizeMb, keyword, kind)
+              }}
+              options={[
+                { value: 'all', label: '全部' },
+                { value: 'video', label: '视频' },
+                { value: 'image', label: '图片' },
+              ]}
+            />
+            <Segmented
+              size="xs"
               value={minSizeMb}
               onChange={(v) => {
                 setMinSizeMb(v)
-                void scanChat(activeChatId, limit, v, keyword)
+                void scanChat(activeChatId, limit, v, keyword, mediaKind)
               }}
               options={[
                 { value: 0, label: '全部大小' },
@@ -411,7 +439,7 @@ export function ChatBrowserModal() {
               value={limit}
               onChange={(v) => {
                 setLimit(v)
-                void scanChat(activeChatId, v, minSizeMb, keyword)
+                void scanChat(activeChatId, v, minSizeMb, keyword, mediaKind)
               }}
               options={[
                 { value: 30, label: '30条' },
@@ -425,9 +453,9 @@ export function ChatBrowserModal() {
               variant="secondary"
               icon={RefreshCw}
               loading={scanning}
-              onClick={() => void scanChat(activeChatId, limit, minSizeMb, keyword)}
+              onClick={() => void scanChat(activeChatId, limit, minSizeMb, keyword, mediaKind)}
             >
-              扫描视频
+              扫描媒体
             </Button>
           </div>
 
@@ -451,6 +479,9 @@ export function ChatBrowserModal() {
               <div className="space-y-1">
                 {videos.map((v) => {
                   const checked = selectedIds.has(v.media_id)
+                  const isImg = isImageMimeOrName(v.video.mime_type, v.video.file_name)
+                  const titleText = maskPrivacyTitle(v.title, s.privacyMode, isImg ? 'image' : 'video')
+                  const fileText = maskPrivacyTitle(v.video.file_name, s.privacyMode, isImg ? 'image' : 'video')
                   return (
                     <div
                       key={v.media_id}
@@ -459,27 +490,35 @@ export function ChatBrowserModal() {
                         'flex cursor-pointer items-center gap-3 rounded-xl border px-3 py-2 transition-colors',
                         checked
                           ? 'border-accent/45 bg-accent/[0.08]'
-                          : 'border-transparent bg-white/[0.02] hover:bg-white/[0.05]',
+                          : 'border-transparent bg-tint-1 hover:bg-tint-2',
                       )}
                     >
                       <span
                         className={cn(
                           'flex h-4 w-4 shrink-0 items-center justify-center rounded border',
-                          checked ? 'border-accent bg-accent text-white' : 'border-white/25 bg-black/25',
+                          checked ? 'border-accent bg-accent text-white' : 'border-line-strong bg-surface',
                         )}
                       >
                         {checked && <Check size={11} strokeWidth={2.5} />}
                       </span>
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-body font-medium text-fg">{v.title}</div>
+                        <div className="flex items-center gap-1.5">
+                          {isImg && (
+                            <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-accent/15 px-1 py-0.5 text-[10px] font-medium text-accent-fg">
+                              <ImageIcon size={10} />
+                              图
+                            </span>
+                          )}
+                          <span className="truncate text-body font-medium text-fg">{titleText}</span>
+                        </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-fg-3 tabular-nums">
                           <span>{v.video.width}×{v.video.height}</span>
                           <span>·</span>
-                          <span>{formatClock(v.video.duration_secs)}</span>
+                          <span>{isImg ? '图片' : formatClock(v.video.duration_secs)}</span>
                           <span>·</span>
                           <span>{formatBytes(v.video.file_size_bytes)}</span>
                           <span>·</span>
-                          <span className="truncate">{v.video.file_name}</span>
+                          <span className="truncate">{fileText}</span>
                         </div>
                       </div>
                       {v.protection.chat_has_protected_content && (
@@ -490,7 +529,7 @@ export function ChatBrowserModal() {
                       <Button
                         size="xs"
                         variant="ghost"
-                        icon={Play}
+                        icon={isImg ? Eye : Play}
                         onClick={(e) => {
                           e.stopPropagation()
                           s.importDescriptors([v], false)
@@ -516,8 +555,8 @@ export function ChatBrowserModal() {
         </Button>
         <span className="text-micro text-fg-3 tabular-nums">
           {selectedList.length > 0
-            ? `已选 ${selectedList.length} 个视频 · 共 ${formatBytes(selectedTotalBytes)}`
-            : `共扫描到 ${videos.length} 个视频`}
+            ? `已选 ${selectedList.length} 项 · 共 ${formatBytes(selectedTotalBytes)}`
+            : `共扫描到 ${videos.length} 项`}
         </span>
         <span className="flex-1" />
         <Button size="sm" variant="ghost" onClick={s.closeChatBrowser}>
@@ -574,7 +613,7 @@ export function ChatBrowserModal() {
     <div
       data-floating-panel="chat-browser"
       onPointerDown={() => focusFloatingPanel('chat-browser')}
-      className="fixed flex flex-col overflow-hidden rounded-2xl border border-line-strong bg-[#111318] shadow-[0_24px_72px_-12px_rgb(0_0_0/0.8),inset_0_1px_0_rgb(255_255_255/0.06)] animate-pop-in"
+      className="fixed flex flex-col overflow-hidden rounded-2xl border tp-glass-popover animate-pop-in"
       style={{
         left: rect.x,
         top: rect.y,
@@ -605,7 +644,7 @@ export function ChatBrowserModal() {
           <div className="flex items-center gap-2">
             <h2 className="truncate text-body font-semibold text-fg">Telegram 群组 / 频道视频嗅探器</h2>
             {collapsed && (
-              <span className="shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] text-fg-2 tabular-nums">
+              <span className="shrink-0 rounded-md bg-tint-2 px-1.5 py-0.5 font-mono text-[10.5px] text-fg-2 tabular-nums">
                 {videos.length} 个{selectedList.length > 0 ? ` · 已选 ${selectedList.length}` : ''}
               </span>
             )}

@@ -27,7 +27,7 @@ export function EmptyState() {
         <input
           ref={fileRef}
           type="file"
-          accept="video/*"
+          accept="video/*,image/*"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0]
@@ -50,7 +50,7 @@ export function EmptyState() {
               key={e.url}
               type="button"
               onClick={() => tryLink(e.url)}
-              className="group flex h-8 items-center gap-2 rounded-lg border border-line-strong bg-white/[0.03] px-2.5 text-xs transition-colors hover:border-accent/40 hover:bg-accent/[0.06]"
+              className="group flex h-8 items-center gap-2 rounded-lg border border-line-strong bg-tint-1 px-2.5 text-xs transition-colors hover:border-accent/40 hover:bg-accent/[0.06]"
             >
               <span className="text-fg-3 group-hover:text-accent-fg">{e.label}</span>
               <span className="font-mono text-fg-2">{e.url}</span>
@@ -108,40 +108,42 @@ export function EmptyState() {
 
 function Illustration({ isZh }: { isZh: boolean }) {
   return (
-    <div className="relative h-[156px] w-[340px]" aria-hidden>
-      <div className="absolute top-1/2 left-1/2 h-[160px] w-[320px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent/[0.13] blur-3xl" />
-      <div className="absolute top-9 left-1 flex h-[80px] w-[128px] -rotate-[7deg] flex-col justify-between rounded-xl bg-[linear-gradient(135deg,#192236,#0e1320)] p-2.5 opacity-65 shadow-2xl ring-1 ring-white/10">
-        <PlatformGlyph id="bilibili" size={15} />
-        <div className="space-y-1">
-          <div className="h-1.5 w-16 rounded-full bg-white/20" />
-          <div className="h-1 w-10 rounded-full bg-white/10" />
+    <div className="relative flex h-[156px] w-[360px] max-w-full items-center justify-center" aria-hidden>
+      <div
+        className="relative h-[128px] w-[312px] overflow-hidden rounded-[22px] border border-white/20 shadow-[0_24px_56px_-18px_rgb(15_31_46/0.55)]"
+        style={{ background: 'linear-gradient(105deg, #f1f6f9 0%, #d1e0ea 40%, #264863 64%, #0d1b28 100%)' }}
+      >
+        <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 312 128" fill="none">
+          <path d="M168 -10 C190 42, 190 86, 168 138" stroke="#ffffff" strokeOpacity="0.32" strokeWidth="1" />
+          <path d="M150 -10 C172 42, 172 86, 150 138" stroke="#ffffff" strokeOpacity="0.16" strokeWidth="0.75" />
+          <path d="M132 -10 C154 42, 154 86, 132 138" stroke="#ffffff" strokeOpacity="0.10" strokeWidth="0.75" />
+          <polygon points="84,0 138,0 210,128 156,128" fill="#ffffff" fillOpacity="0.06" />
+        </svg>
+        <div className="absolute inset-x-5 top-4 flex items-center justify-between">
+          <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium tracking-[0.14em] text-[#0b1824] uppercase">
+            <PlatformGlyph id="telegram" size={14} />
+            OSS LITE
+          </span>
+          <span className="font-mono text-[10px] font-medium tracking-[0.1em] text-[#f5f8fb]">
+            1080P MAX
+          </span>
         </div>
-      </div>
-      <div className="absolute top-10 right-1 flex h-[80px] w-[128px] rotate-[7deg] flex-col justify-between rounded-xl bg-[linear-gradient(135deg,#1d1934,#10131e)] p-2.5 opacity-65 shadow-2xl ring-1 ring-white/10">
-        <ArrowDownToLine size={14} className="text-accent-fg" />
-        <div className="flex items-end gap-0.5">
-          {[35, 70, 50, 90, 60, 40, 80, 55].map((h, idx) => (
-            <span key={idx} style={{ height: `${Math.round(h * 0.22)}px` }} className="w-1.5 rounded-sm bg-accent/55" />
-          ))}
-        </div>
-      </div>
-      <div className="absolute top-[46px] left-1/2 h-[108px] w-[188px] -translate-x-1/2 overflow-hidden rounded-2xl bg-[radial-gradient(circle_at_70%_20%,rgb(61_142_255/0.38),#101522_62%,#090b10_100%)] shadow-[0_24px_60px_-12px_rgb(0_0_0/0.9)] ring-1 ring-white/15">
-        <PlatformGlyph id="telegram" size={18} className="absolute top-2.5 left-2.5" />
-        <span className="absolute top-2.5 right-2.5 rounded bg-white/10 px-1.5 py-0.5 font-mono text-[9px] text-white/80">
-          WEB 1080P · OSS
-        </span>
-        <div className="absolute right-2.5 bottom-2.5 left-2.5">
-          <div className="mb-1 flex justify-between font-mono text-[9.5px] text-white/80">
-            <span>MTProto</span>
-            <span>{isZh ? '8~16 线程' : '8–16 Threads'}</span>
+        <div className="absolute inset-x-5 bottom-4 flex items-end justify-between">
+          <div>
+            <div className="text-[18px] leading-6 font-semibold tracking-tight text-[#0b1824]">
+              TelePulse
+            </div>
+            <div className="font-mono text-[10px] font-medium text-[#0f1f2e]/90">
+              {isZh ? '开源免费 · 多账号' : 'Open Source'}
+            </div>
           </div>
-          <div className="h-1.5 overflow-hidden rounded-full bg-white/15">
-            <div className="h-full w-[68%] rounded-full bg-[linear-gradient(90deg,#2f7cf0,#64aaff)]" />
+          <div className="font-mono text-[26px] leading-none font-medium tracking-tight text-[#f5f8fb] tabular-nums">
+            32+
           </div>
         </div>
       </div>
-      <div className="absolute top-0 left-1/2 flex h-8 -translate-x-1/2 items-center gap-2 rounded-full border border-line-strong bg-[#15181e] px-3 font-mono text-micro text-fg-2 shadow-[0_10px_30px_-8px_rgb(0_0_0/0.8)]">
-        <Link2 size={13} className="text-accent-fg" />
+      <div className="absolute -top-1 left-1/2 flex h-7 -translate-x-1/2 items-center gap-2 rounded-full border border-line-strong bg-surface px-3 font-mono text-[11px] text-fg-2 shadow-[0_8px_20px_-8px_rgb(0_0_0/0.25)]">
+        <Link2 size={12} className="text-accent-fg" />
         t.me/Telegram/441
       </div>
     </div>
@@ -165,9 +167,9 @@ function ActionCard({
     <button
       type="button"
       onClick={onClick}
-      className="group flex items-center gap-3 rounded-xl border border-line bg-surface p-3.5 transition-colors hover:border-white/[0.12] hover:bg-raised"
+      className="group flex items-center gap-3 rounded-2xl border border-line bg-surface p-4 tp-card-shadow transition-colors hover:border-line-strong hover:bg-raised"
     >
-      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.05] text-fg-2 transition-colors group-hover:text-accent-fg">
+      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-tint-2 text-fg-2 transition-colors group-hover:text-accent-fg">
         {loading ? <Loader2 size={17} className="animate-spin" /> : <Icon size={17} />}
       </span>
       <span className="min-w-0">

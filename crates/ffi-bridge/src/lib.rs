@@ -10,14 +10,12 @@ use core_stream_bridge::LocalLoopbackBridge;
 use core_telegram::TelegramMediaAdapter;
 pub use core_telegram::{
     build_video_title_and_filename, format_title_stem_with_ellipsis, render_qr_rgba,
-    split_known_video_ext, BackendRunMode, JoinedChatSummary, SavedConnectionConfig,
-    TelegramConfig, MAX_DISPLAY_TITLE_CHARS, MAX_TITLE_STEM_CHARS,
+    split_known_video_ext, AuthSnapshot, BackendRunMode, JoinedChatSummary, SavedConnectionConfig,
+    SavedTelegramAccount, TelegramConfig, MAX_DISPLAY_TITLE_CHARS, MAX_TITLE_STEM_CHARS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -36,7 +34,7 @@ pub struct TelePulseRuntime {
     slab_pool: BoundedSlabPool,
     event_hub: CoalescingEventHub,
     cancel_registry: TaskCancellationRegistry,
-    delete_flags: Arc<Mutex<HashMap<MediaId, Arc<AtomicBool>>>>,
+    restore_warning: Arc<Mutex<Option<(String, String)>>>,
     telegram: Arc<TelegramMediaAdapter>,
     bridge: LocalLoopbackBridge,
 }
@@ -60,28 +58,42 @@ impl TelePulseRuntime {
         let bridge_clone = bridge.clone();
         telegram.bind_loopback_url_builder(move |media_id| bridge_clone.stream_url_for(media_id));
 
+        let restore_warning: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let tg_restore = telegram.clone();
+        let hub_restore = event_hub.clone();
+        let warn_restore = restore_warning.clone();
         tokio::spawn(async move {
-            let _ = tg_restore.restore_saved_session().await;
+            let had_saved = tg_restore.load_saved_config().is_some()
+                && !tg_restore.list_saved_accounts().is_empty();
+            if tg_restore.restore_saved_session().await.is_none() && had_saved {
+                let code = "SESSION_RESTORE_SKIPPED".to_string();
+                let message = "未能自动恢复上次保存的 Telegram 会话，请在需要时重新连接".to_string();
+                if let Ok(mut slot) = warn_restore.lock() {
+                    *slot = Some((code.clone(), message.clone()));
+                }
+                hub_restore.emit_immediate(EngineEvent::ErrorOccurred { code, message });
+            }
         });
 
         Ok(Self {
             slab_pool,
             event_hub,
             cancel_registry,
-            delete_flags: Arc::new(Mutex::new(HashMap::new())),
+            restore_warning,
             telegram,
             bridge,
         })
     }
 
     pub async fn snapshot(&self) -> RuntimeSnapshot {
+        let backend_mode = self.telegram.run_mode().await;
+        let (auth_state, items) = self.telegram.consistent_auth_and_items();
         RuntimeSnapshot {
-            backend_mode: self.telegram.run_mode().await,
-            auth_state: self.telegram.auth_state(),
+            backend_mode,
+            auth_state,
             loopback_bridge_addr: self.bridge.local_addr().to_string(),
             memory: self.slab_pool.telemetry(),
-            items: self.telegram.list_cached_descriptors(),
+            items,
         }
     }
 
@@ -101,12 +113,28 @@ impl TelePulseRuntime {
         self.telegram.load_saved_config()
     }
 
+    pub fn list_saved_accounts(&self) -> Vec<SavedTelegramAccount> {
+        self.telegram.list_saved_accounts()
+    }
+
+    pub fn active_home_dc(&self) -> u8 {
+        self.telegram.active_home_dc()
+    }
+
+    pub fn auth_snapshot(&self) -> AuthSnapshot {
+        self.telegram.auth_snapshot()
+    }
+
     pub fn bridge_addr(&self) -> SocketAddr {
         self.bridge.local_addr()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
         self.event_hub.subscribe()
+    }
+
+    pub fn take_restore_warning(&self) -> Option<(String, String)> {
+        self.restore_warning.lock().ok().and_then(|mut slot| slot.take())
     }
 
     // --- 下载并发队列与多线程控制 ---
@@ -127,28 +155,70 @@ impl TelePulseRuntime {
     }
 
     // --- 真实 Telegram MTProto 连接与登录 ---
-    pub async fn connect_telegram(&self, cfg: SavedConnectionConfig) -> Result<AuthState, String> {
-        self.telegram.connect_telegram(cfg).await
+    pub async fn connect_telegram(&self, cfg: SavedConnectionConfig) -> Result<AuthSnapshot, String> {
+        let prev = self.telegram.auth_state();
+        let snap = self.telegram.connect_telegram(cfg).await?;
+        let changed_identity = match (&prev, &snap.state) {
+            (
+                AuthState::Authorized { user_id: a, .. },
+                AuthState::Authorized { user_id: b, .. },
+            ) => a != b,
+            (AuthState::Authorized { .. }, _) => true,
+            _ => false,
+        };
+        if changed_identity {
+            self.cancel_registry
+                .invalidate_below_auth_epoch(snap.auth_epoch);
+        }
+        Ok(snap)
     }
 
-    pub async fn export_or_poll_qr_login(&self) -> Result<AuthState, String> {
+    pub async fn export_or_poll_qr_login(&self) -> Result<AuthSnapshot, String> {
         self.telegram.export_or_poll_qr().await
     }
 
-    pub async fn send_phone_code(&self, phone: &str) -> Result<AuthState, String> {
+    pub async fn send_phone_code(&self, phone: &str) -> Result<AuthSnapshot, String> {
         self.telegram.send_phone_code(phone).await
     }
 
-    pub async fn verify_phone_code(&self, code: &str) -> Result<AuthState, String> {
+    pub async fn verify_phone_code(&self, code: &str) -> Result<AuthSnapshot, String> {
         self.telegram.verify_phone_code(code).await
     }
 
-    pub async fn verify_2fa_password(&self, password: &str) -> Result<AuthState, String> {
+    pub async fn verify_2fa_password(&self, password: &str) -> Result<AuthSnapshot, String> {
         self.telegram.verify_2fa_password(password).await
     }
 
-    pub async fn logout(&self) -> AuthState {
-        self.telegram.logout_async().await
+    pub async fn logout(&self) -> AuthSnapshot {
+        let snap = self.telegram.logout_async().await;
+        self.cancel_registry
+            .invalidate_below_auth_epoch(snap.auth_epoch);
+        snap
+    }
+
+    pub async fn begin_add_account(&self) -> Result<AuthSnapshot, String> {
+        let snap = self.telegram.begin_add_account().await?;
+        self.cancel_registry
+            .invalidate_below_auth_epoch(snap.auth_epoch);
+        Ok(snap)
+    }
+
+    pub async fn switch_account(&self, user_id: i64) -> Result<AuthSnapshot, String> {
+        let (snap, changed) = self.telegram.switch_account(user_id).await?;
+        if changed {
+            self.cancel_registry
+                .invalidate_below_auth_epoch(snap.auth_epoch);
+        }
+        Ok(snap)
+    }
+
+    pub async fn remove_saved_account(&self, user_id: i64) -> Result<AuthSnapshot, String> {
+        let (snap, logged_out) = self.telegram.remove_saved_account(user_id).await?;
+        if logged_out {
+            self.cancel_registry
+                .invalidate_below_auth_epoch(snap.auth_epoch);
+        }
+        Ok(snap)
     }
 
     // --- 链接解析与断点续传队列控制 ---
@@ -176,40 +246,32 @@ impl TelePulseRuntime {
         custom_out_dir: Option<PathBuf>,
         custom_file_name: Option<String>,
     ) -> Result<PathBuf, PortError> {
-        let (gen_id, token) = self.cancel_registry.register_scoped(media_id.clone());
-        let delete_flag = Arc::new(AtomicBool::new(false));
-        self.delete_flags
-            .lock()
-            .expect("delete_flags poisoned")
-            .insert(media_id.clone(), delete_flag.clone());
+        let start_auth_epoch = self.telegram.current_auth_epoch();
+        let progress_epoch = self.event_hub.current_progress_epoch();
+        let Some((gen_id, token, delete_flag)) = self.cancel_registry.register_for_auth_epoch(
+            media_id.clone(),
+            start_auth_epoch,
+            || self.telegram.current_auth_epoch(),
+        ) else {
+            return Err(PortError::Engine("账号会话已切换，已取消下载任务".into()));
+        };
 
         struct RuntimeDownloadCleanup<'a> {
             cancel_registry: &'a TaskCancellationRegistry,
-            delete_flags: &'a Mutex<HashMap<MediaId, Arc<AtomicBool>>>,
             media_id: MediaId,
             gen_id: u64,
-            delete_flag: Arc<AtomicBool>,
         }
         impl Drop for RuntimeDownloadCleanup<'_> {
             fn drop(&mut self) {
-                self.cancel_registry
+                let _ = self
+                    .cancel_registry
                     .unregister_scoped(&self.media_id, self.gen_id);
-                if let Ok(mut flags) = self.delete_flags.lock() {
-                    if flags
-                        .get(&self.media_id)
-                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.delete_flag))
-                    {
-                        flags.remove(&self.media_id);
-                    }
-                }
             }
         }
         let _cleanup = RuntimeDownloadCleanup {
             cancel_registry: &self.cancel_registry,
-            delete_flags: &self.delete_flags,
             media_id: media_id.clone(),
             gen_id,
-            delete_flag: delete_flag.clone(),
         };
 
         let res = self
@@ -217,7 +279,14 @@ impl TelePulseRuntime {
             .download_to_disk_custom(&media_id, custom_out_dir, custom_file_name, token, delete_flag)
             .await;
         if res.is_err() {
-            self.event_hub.clear_pending_progress(&media_id);
+            let _ = self
+                .cancel_registry
+                .unregister_scoped_and_run_if_active(&media_id, gen_id, || {
+                    self.event_hub
+                        .clear_pending_progress_for_epoch(&media_id, progress_epoch);
+                });
+        } else {
+            let _ = self.cancel_registry.unregister_scoped(&media_id, gen_id);
         }
         res
     }
@@ -238,30 +307,32 @@ impl TelePulseRuntime {
             .await
     }
 
+    pub async fn scan_chat_media(
+        &self,
+        chat_id: i64,
+        limit: usize,
+        min_size_bytes: u64,
+        keyword: &str,
+        media_kind: Option<&str>,
+    ) -> Result<Vec<MediaDescriptor>, PortError> {
+        self.telegram
+            .scan_chat_media(chat_id, limit, min_size_bytes, keyword, media_kind)
+            .await
+    }
+
+    pub fn has_live_media(&self, media_id: &MediaId) -> bool {
+        self.telegram.has_live_media(media_id)
+    }
+
     /// 暂停下载并保留 `.part` 与 `.resume.json` 断点位图（后续点击继续即可秒级续传）
     pub fn pause_download(&self, media_id: &MediaId) {
-        if let Some(flag) = self
-            .delete_flags
-            .lock()
-            .expect("delete_flags poisoned")
-            .get(media_id)
-        {
-            flag.store(false, Ordering::Relaxed);
-        }
-        self.cancel_registry.cancel(media_id);
+        self.cancel_registry
+            .cancel_with_delete_mode(media_id, false);
     }
 
     /// 彻底取消下载任务并删除该任务绑定的 `.part` 与 `.resume.json` 临时文件
     pub fn cancel_and_purge_media(&self, media_id: &MediaId) -> usize {
-        if let Some(flag) = self
-            .delete_flags
-            .lock()
-            .expect("delete_flags poisoned")
-            .get(media_id)
-        {
-            flag.store(true, Ordering::Relaxed);
-        }
-        self.cancel_registry.cancel(media_id);
+        self.cancel_registry.cancel_with_delete_mode(media_id, true);
         self.telegram.purge_partial_files_for(media_id);
         self.slab_pool.purge_media(media_id)
     }

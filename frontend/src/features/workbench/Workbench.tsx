@@ -7,10 +7,12 @@ import {
   Check,
   CheckSquare,
   Download,
+  Eye,
   FolderOpen,
   FolderUp,
   Link2,
   Loader2,
+  PanelRight,
   Pause,
   Play,
   RefreshCw,
@@ -24,6 +26,7 @@ import { StatusBanner } from '@/components/StatusBanner'
 import { Button, Dropdown, IconButton, MenuItem, Segmented } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { detectLinks, PlatformGlyph, platformDisplayName } from '@/lib/platforms'
+import { maskPrivacySource, maskPrivacyTitle } from '@/lib/privacy'
 import { cn, copyText, isTypingTarget } from '@/lib/utils'
 import { filePath, useAppStore } from '@/store'
 import type { MediaItem, PlatformId, ResolvedBatch } from '@/types'
@@ -32,7 +35,7 @@ import { Inspector } from './Inspector'
 import { LinkBar } from './LinkBar'
 import { VirtualMediaGrid } from './VirtualMediaGrid'
 
-type StatusFilter = 'all' | 'local' | 'todo' | 'active' | 'done'
+type StatusFilter = 'all' | 'video' | 'image' | 'local' | 'todo' | 'active' | 'done'
 type Sort = 'recent' | 'date' | 'size' | 'resolution' | 'duration'
 type SortDir = 'desc' | 'asc'
 
@@ -139,6 +142,8 @@ export function Workbench() {
     } else if (s.sourceFilter) list = list.filter((m) => m.source.handle === s.sourceFilter)
     if (status !== 'all') {
       list = list.filter((m) => {
+        if (status === 'image') return m.mediaKind === 'image'
+        if (status === 'video') return m.mediaKind !== 'image'
         const t = s.taskFor(m.id)
         const isLocal = m.platform === 'local' || m.id.startsWith('local:') || (!t && !!m.localPath)
         if (status === 'local') return isLocal
@@ -195,11 +200,11 @@ export function Workbench() {
           aria-hidden
           className="pointer-events-none absolute inset-x-0 top-0 h-72 bg-[radial-gradient(900px_260px_at_50%_-90px,rgb(61_142_255/0.11),transparent_70%)]"
         />
-        <div className="relative px-3.5 pt-3.5 sm:px-6 sm:pt-5">
+        <div className="relative px-3.5 pt-4 sm:px-7 sm:pt-6">
           <LinkBar />
         </div>
         {s.banner && (
-          <div className="relative px-3.5 pt-3 sm:px-6">
+          <div className="relative px-3.5 pt-3 sm:px-7">
             <StatusBanner />
           </div>
         )}
@@ -208,13 +213,15 @@ export function Workbench() {
           <EmptyState />
         ) : (
           <>
-            <div className="relative flex flex-wrap items-center gap-x-2 gap-y-2 px-3.5 pt-4 pb-3 sm:gap-x-3 sm:px-6 sm:pt-5">
+            <div className="relative flex flex-wrap items-center gap-x-2 gap-y-2.5 px-3.5 pt-4 pb-3 sm:gap-x-3 sm:px-7 sm:pt-6 sm:pb-3.5">
               <h2 className="shrink-0 text-title font-semibold text-fg">{t('wb.mediaList')}</h2>
               <span className="shrink-0 text-xs text-fg-3 tabular-nums">{t('wb.videoCount', { count: items.length })}</span>
               {filterLabel && (
                 <span className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent/12 pr-1 pl-2 text-micro font-medium text-accent-fg">
-                  {filterLabel}
-                  <button type="button" aria-label="Clear filter" onClick={() => s.setSourceFilter(null)} className="rounded p-0.5 hover:bg-white/10">
+                  {s.sourceFilter?.startsWith('platform:') || s.sourceFilter === 'saved'
+                    ? filterLabel
+                    : maskPrivacySource(filterLabel, s.privacyMode)}
+                  <button type="button" aria-label="Clear filter" onClick={() => s.setSourceFilter(null)} className="rounded p-0.5 hover:bg-tint-2">
                     <X size={11} />
                   </button>
                 </span>
@@ -222,7 +229,7 @@ export function Workbench() {
               {activeFilterBatch && (
                 <span className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-ok/12 pr-1 pl-2 text-micro font-medium text-ok">
                   {locale.startsWith('zh') ? `合集:${activeFilterBatch.mediaIds.length} 个视频` : `Batch:${activeFilterBatch.mediaIds.length}`}
-                  <button type="button" aria-label="Clear batch filter" onClick={() => s.setBatchFilterId(null)} className="rounded p-0.5 hover:bg-white/10">
+                  <button type="button" aria-label="Clear batch filter" onClick={() => s.setBatchFilterId(null)} className="rounded p-0.5 hover:bg-tint-2">
                     <X size={11} />
                   </button>
                 </span>
@@ -269,6 +276,8 @@ export function Workbench() {
                   onChange={setStatus}
                   options={[
                     { value: 'all', label: t('wb.all') },
+                    { value: 'video', label: locale.startsWith('zh') ? '视频' : 'Video' },
+                    { value: 'image', label: locale.startsWith('zh') ? '图片' : 'Image' },
                     { value: 'local', label: t('wb.local') },
                     { value: 'todo', label: t('wb.todo') },
                     { value: 'active', label: t('wb.active') },
@@ -308,10 +317,21 @@ export function Workbench() {
                     onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
                   />
                 </div>
+                {!s.isMobileLayout && (
+                  <Button
+                    size="sm"
+                    variant={s.inspectorOpen ? 'secondary' : 'ghost'}
+                    icon={PanelRight}
+                    onClick={() => s.setInspectorOpen(!s.inspectorOpen)}
+                    title={s.inspectorOpen ? '收起详情抽屉' : '打开详情抽屉'}
+                  >
+                    {t('inspector.title')}
+                  </Button>
+                )}
               </div>
             </div>
             {shownBatch && shownBatch.mediaIds.length >= 2 && (
-              <div className="relative px-3.5 pb-3 sm:px-6">
+              <div className="relative px-3.5 pb-3 sm:px-7 sm:pb-3.5">
                 <ResolvedBatchBar
                   batch={shownBatch}
                   isZh={locale.startsWith('zh')}
@@ -331,7 +351,7 @@ export function Workbench() {
                 />
               </div>
             )}
-            <div ref={setScrollEl} className="touch-scroll relative flex-1 overflow-y-auto px-3.5 pt-1 pb-6 sm:px-6">
+            <div ref={setScrollEl} className="touch-scroll relative flex-1 overflow-y-auto px-3.5 pt-1 pb-6 sm:px-7 sm:pb-7">
               <VirtualMediaGrid
                 items={items}
                 scrollEl={scrollEl}
@@ -480,12 +500,12 @@ function ResolvedBatchBar({
         <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-fg">
           {isZh ? `本波解析 · 共 ${total} 个视频` : `Latest Batch · ${total} videos`}
         </span>
-        <span className="shrink-0 whitespace-nowrap rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-fg-2 tabular-nums">
+        <span className="shrink-0 whitespace-nowrap rounded-md bg-tint-2 px-1.5 py-0.5 font-mono text-[11px] text-fg-2 tabular-nums">
           {isZh ? `已完成 ${doneCount}/${total}` : `${doneCount}/${total} done`}
           {activeCount > 0 ? (isZh ? ` · 队列中 ${activeCount}` : ` · ${activeCount} active`) : ''}
         </span>
-        <span className="min-w-0 truncate text-xs text-fg-3" title={batch.label}>
-          {batch.label}
+        <span className="min-w-0 truncate text-xs text-fg-3" title={maskPrivacyTitle(batch.label, s.privacyMode)}>
+          {maskPrivacyTitle(batch.label, s.privacyMode)}
         </span>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
@@ -577,15 +597,30 @@ function MediaCardContextMenu({
       role="menu"
       onContextMenu={(e) => e.preventDefault()}
       style={{ left: Math.max(8, left), top: Math.max(8, top) }}
-      className="fixed z-[220] w-[236px] overflow-hidden rounded-xl border border-line-strong bg-[#151820]/98 p-1.5 shadow-[0_18px_50px_rgb(0_0_0/0.8)] backdrop-blur-xl animate-pop-in"
+      className="fixed z-[220] w-[236px] overflow-hidden rounded-xl border tp-glass-popover p-1.5 animate-pop-in"
     >
-      <div className="truncate px-2.5 py-1 text-[10.5px] font-medium text-fg-3" title={media.title}>
-        {media.title}
+      <div
+        className="truncate px-2.5 py-1 text-[10.5px] font-medium text-fg-3"
+        title={maskPrivacyTitle(media.title, s.privacyMode, media.mediaKind === 'image' ? 'image' : 'video')}
+      >
+        {maskPrivacyTitle(media.title, s.privacyMode, media.mediaKind === 'image' ? 'image' : 'video')}
       </div>
       <CtxMenuBtn
-        icon={Play}
-        label={s.settings.default_play_mode === 'external' ? (isZh ? '外部播放器播放' : 'Play Externally') : isZh ? '程序内播放 / 边下边播' : 'Play in App'}
-        onClick={act(() => s.playMedia(media))}
+        icon={media.mediaKind === 'image' ? Eye : Play}
+        label={
+          media.mediaKind === 'image'
+            ? isZh
+              ? '查看大图预览'
+              : 'View Original Image'
+            : s.settings.default_play_mode === 'external'
+              ? isZh
+                ? '外部播放器播放'
+                : 'Play Externally'
+              : isZh
+                ? '程序内播放 / 边下边播'
+                : 'Play in App'
+        }
+        onClick={act(() => s.playMedia(media, media.mediaKind === 'image' ? 'internal' : undefined))}
       />
       {!task && !localTarget && (
         <CtxMenuBtn icon={Download} label={t('card.download')} onClick={act(() => s.enqueue(media.id))} />
@@ -656,33 +691,33 @@ function CtxMenuBtn({
       onClick={onClick}
       className={cn(
         'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors disabled:pointer-events-none disabled:opacity-35',
-        danger ? 'text-bad hover:bg-bad/12' : 'text-fg-2 hover:bg-white/[0.07] hover:text-fg',
+        danger ? 'text-bad hover:bg-bad/12' : 'text-fg-2 hover:bg-tint-2 hover:text-fg',
       )}
     >
       <Icon size={13} className="shrink-0" />
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      {shortcut && <span className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[9.5px] text-fg-3">{shortcut}</span>}
+      {shortcut && <span className="rounded bg-tint-2 px-1 py-0.5 font-mono text-[9.5px] text-fg-3">{shortcut}</span>}
     </button>
   )
 }
 
 function SkeletonCard() {
   return (
-    <div className="overflow-hidden rounded-xl border border-accent/20 bg-surface animate-fade-in">
-      <div className="relative aspect-video bg-white/[0.03]">
+    <div className="overflow-hidden rounded-2xl border border-accent/20 bg-surface tp-card-shadow animate-fade-in">
+      <div className="relative aspect-video bg-tint-1">
         <div className="absolute inset-0 bg-[linear-gradient(100deg,transparent_30%,rgb(255_255_255/0.07)_50%,transparent_70%)] bg-[length:200%_100%] animate-shimmer" />
         <div className="absolute inset-0 flex items-center justify-center">
-          <span className="flex items-center gap-2 rounded-full bg-black/40 px-3 py-1 text-micro text-fg-2">
+          <span className="flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-micro text-white">
             <Loader2 size={12} className="animate-spin text-accent-fg" />
             正在获取媒体信息
           </span>
         </div>
       </div>
-      <div className="space-y-2 p-3">
-        <div className="h-3.5 w-4/5 rounded bg-white/[0.06]" />
-        <div className="h-3.5 w-3/5 rounded bg-white/[0.05]" />
-        <div className="h-3 w-2/5 rounded bg-white/[0.04]" />
-        <div className="mt-3 h-7 rounded-md bg-white/[0.035]" />
+      <div className="space-y-2 p-3.5">
+        <div className="h-3.5 w-4/5 rounded bg-tint-2" />
+        <div className="h-3.5 w-3/5 rounded bg-tint-2" />
+        <div className="h-3 w-2/5 rounded bg-tint-1" />
+        <div className="mt-3 h-7 rounded-md bg-tint-1" />
       </div>
     </div>
   )

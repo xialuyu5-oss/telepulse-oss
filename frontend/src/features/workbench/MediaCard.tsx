@@ -1,17 +1,32 @@
 import { memo, type MouseEvent, type ReactNode } from 'react'
-import { Check, Download, FolderOpen, Loader2, Pause, Play, RotateCw, Shield, Timer, Trash2, X, type LucideIcon } from 'lucide-react'
+import { Check, Download, Eye, FolderOpen, Image as ImageIcon, Info, Loader2, Pause, Play, RotateCw, Shield, Timer, Trash2, X, type LucideIcon } from 'lucide-react'
 import { Button, Chip, IconButton, Progress, Tooltip } from '@/components/ui'
 import { SOURCE_ICON } from '@/components/Sidebar'
 import { formatBytes, formatClock, formatEta, formatSpeed } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import { PlatformGlyph, SOURCE_KIND_LABEL, platformDisplayName } from '@/lib/platforms'
+import { maskPrivacySource, maskPrivacyTitle } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { filePath, useAppStore, useQueuePosition, useTaskFor } from '@/store'
 import type { DownloadTask, MediaItem } from '@/types'
 
 export function resLabel(m: MediaItem) {
+  if (m.mediaKind === 'image') {
+    return m.width > 0 && m.height > 0 ? `${m.width}×${m.height}` : '原图'
+  }
   const base = m.height >= 2160 ? '4K' : m.height >= 1440 ? '2K' : `${m.height}p`
   return m.fps >= 50 ? `${base}${m.fps}` : base
+}
+
+const cardLightRaf = new WeakMap<HTMLElement, { raf: number; clientX: number; clientY: number }>()
+
+function canUseCardLight(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return (
+    window.matchMedia('(hover: hover) and (pointer: fine)').matches &&
+    window.matchMedia('(prefers-reduced-motion: no-preference)').matches &&
+    !window.matchMedia('(prefers-reduced-transparency: reduce)').matches
+  )
 }
 
 const stop = (fn: () => void) => (e: MouseEvent) => {
@@ -39,6 +54,15 @@ export const MediaCard = memo(function MediaCard({
   const selected = s.selectedId === media.id
   const fresh = s.fresh.includes(media.id)
   const SrcIcon = SOURCE_ICON[media.source.kind]
+  const isImage = media.mediaKind === 'image'
+  const rawSourceName =
+    media.platform === 'telegram'
+      ? media.source.kind === 'saved'
+        ? isZh
+          ? '我的收藏夹'
+          : 'Saved Messages'
+        : media.source.handle
+      : media.source.name
 
   return (
     <article
@@ -57,14 +81,43 @@ export const MediaCard = memo(function MediaCard({
         onContextMenu(e, media)
       }}
       onDoubleClick={() => !selectMode && s.playMedia(media)}
+      onPointerMove={(e) => {
+        if (!canUseCardLight()) return
+        const el = e.currentTarget
+        const existing = cardLightRaf.get(el)
+        if (existing) {
+          existing.clientX = e.clientX
+          existing.clientY = e.clientY
+          return
+        }
+        const entry = { raf: 0, clientX: e.clientX, clientY: e.clientY }
+        entry.raf = window.requestAnimationFrame(() => {
+          cardLightRaf.delete(el)
+          const r = el.getBoundingClientRect()
+          el.style.setProperty('--light-x', `${Math.round(entry.clientX - r.left)}px`)
+          el.style.setProperty('--light-y', `${Math.round(entry.clientY - r.top)}px`)
+          el.setAttribute('data-card-lit', '')
+        })
+        cardLightRaf.set(el, entry)
+      }}
+      onPointerLeave={(e) => {
+        const el = e.currentTarget
+        const existing = cardLightRaf.get(el)
+        if (existing) {
+          window.cancelAnimationFrame(existing.raf)
+          cardLightRaf.delete(el)
+        }
+        el.removeAttribute('data-card-lit')
+      }}
       className={cn(
-        'group relative flex flex-col overflow-hidden rounded-xl border bg-surface [content-visibility:auto] [contain-intrinsic-size:272px] transition-[border-color,box-shadow,background-color] duration-200',
+        'group relative flex flex-col overflow-hidden rounded-2xl border bg-surface tp-card-shadow [content-visibility:auto] [contain-intrinsic-size:280px] transition-[border-color,box-shadow,background-color] duration-200',
         batchChecked || selected
-          ? 'border-accent/70 shadow-[0_0_0_1px_rgb(61_142_255/0.65),0_18px_40px_-20px_rgb(61_142_255/0.5)]'
-          : 'border-line hover:border-white/[0.13] hover:bg-raised',
+          ? 'border-fg/80 shadow-[0_0_0_1px_var(--color-fg),var(--tp-card-shadow)]'
+          : 'border-line hover:border-line-strong hover:bg-raised',
         fresh && 'animate-pop-in',
       )}
     >
+      <span className="ql-card-light" aria-hidden />
       <div className="relative aspect-video overflow-hidden bg-black">
         <img
           src={media.thumb}
@@ -73,8 +126,10 @@ export const MediaCard = memo(function MediaCard({
           decoding="async"
           draggable={false}
           className={cn(
-            'h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]',
+            'h-full w-full object-cover transition-[transform,filter] duration-200 ease-out group-hover:scale-[1.03]',
             media.selfDestruct && 'scale-110 blur-lg brightness-75 group-hover:scale-110',
+            s.privacyMode && 'scale-110 blur-xl brightness-90',
+            s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none group-hover:brightness-100',
           )}
         />
         <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,rgb(0_0_0/0.4)_0%,transparent_32%,transparent_56%,rgb(0_0_0/0.72)_100%)]" />
@@ -84,7 +139,7 @@ export const MediaCard = memo(function MediaCard({
             <span
               className={cn(
                 'flex h-5 w-5 items-center justify-center rounded-md border',
-                batchChecked ? 'border-accent bg-accent text-white' : 'border-white/35 bg-black/75',
+                batchChecked ? 'border-fg bg-[var(--color-accent-btn)] text-[var(--color-accent-ink)]' : 'border-white/35 bg-black/75',
               )}
             >
               {batchChecked && <Check size={12} strokeWidth={2.8} />}
@@ -121,9 +176,16 @@ export const MediaCard = memo(function MediaCard({
           )}
         </div>
         <span className="absolute bottom-2 left-2 rounded-[4px] bg-white/90 px-1 text-[10px] leading-4 font-bold text-black/85">{resLabel(media)}</span>
-        <span className="absolute right-2 bottom-2 rounded-[4px] bg-black/75 px-1.5 font-mono text-[11px] leading-[18px] text-white/90">
-          {formatClock(media.duration)}
-        </span>
+        {isImage ? (
+          <span className="absolute right-2 bottom-2 flex items-center gap-1 rounded-[4px] bg-black/75 px-1.5 font-mono text-[10.5px] leading-[18px] text-white/90">
+            <ImageIcon size={10} />
+            IMG
+          </span>
+        ) : (
+          <span className="absolute right-2 bottom-2 rounded-[4px] bg-black/75 px-1.5 font-mono text-[11px] leading-[18px] text-white/90">
+            {formatClock(media.duration)}
+          </span>
+        )}
 
         {media.selfDestruct && (
           <div className="absolute inset-0 flex items-center justify-center transition-opacity group-hover:opacity-0">
@@ -135,28 +197,35 @@ export const MediaCard = memo(function MediaCard({
         )}
         <div className="absolute inset-0 flex items-center justify-center gap-2 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
           <HoverAction
-            icon={Play}
+            icon={isImage ? Eye : Play}
             label={
-              s.settings.default_play_mode === 'external'
+              isImage
                 ? isZh
-                  ? '外部播放器边下边播'
-                  : 'Stream in External Player'
-                : isZh
-                  ? '程序内边下边播'
-                  : 'Stream in Built-in Player'
+                  ? '查看大图预览'
+                  : 'Preview Image'
+                : s.settings.default_play_mode === 'external'
+                  ? isZh
+                    ? '外部播放器边下边播'
+                    : 'Stream in External Player'
+                  : isZh
+                    ? '程序内边下边播'
+                    : 'Stream in Built-in Player'
             }
-            onClick={() => s.playMedia(media)}
+            onClick={() => s.playMedia(media, isImage ? 'internal' : undefined)}
           />
+          {!s.isMobileLayout && (
+            <HoverAction icon={Info} label={isZh ? '查看详情抽屉' : 'Inspect Details'} onClick={() => s.openInspector(media.id)} />
+          )}
         </div>
       </div>
 
-      <div className="flex flex-1 flex-col p-3 pb-2.5">
-        <h3 className="line-clamp-2 min-h-[38px] text-body leading-[19px] font-medium text-fg">{media.title}</h3>
+      <div className="flex flex-1 flex-col p-3.5 pb-3">
+        <h3 className="line-clamp-2 min-h-[38px] text-body leading-[19px] font-medium text-fg">
+          {maskPrivacyTitle(media.title, s.privacyMode, isImage ? 'image' : 'video')}
+        </h3>
         <div className="mt-1.5 flex items-center gap-1.5 text-xs text-fg-3">
           <SrcIcon size={12} className="shrink-0" />
-          <span className="truncate">
-            {media.platform === 'telegram' ? (media.source.kind === 'saved' ? (isZh ? '我的收藏夹' : 'Saved Messages') : media.source.handle) : media.source.name}
-          </span>
+          <span className="truncate">{maskPrivacySource(rawSourceName, s.privacyMode)}</span>
           <span className="text-fg-4">·</span>
           <span className="shrink-0 tabular-nums">{formatBytes(media.sizeBytes)}</span>
         </div>
@@ -177,7 +246,7 @@ function HoverAction({ icon: Icon, label, onClick, disabled }: { icon: LucideIco
         disabled={disabled}
         onClick={stop(onClick)}
         onDoubleClick={(e) => e.stopPropagation()}
-        className="flex h-9 w-9 items-center justify-center rounded-full bg-black/70 text-white ring-1 ring-white/20 transition-colors hover:bg-accent hover:ring-accent disabled:opacity-40 disabled:hover:bg-black/70 disabled:hover:ring-white/20"
+        className="flex h-9 w-9 items-center justify-center rounded-full bg-black/70 text-white ring-1 ring-white/20 transition-colors hover:bg-white hover:text-black hover:ring-white disabled:opacity-40 disabled:hover:bg-black/70 disabled:hover:text-white disabled:hover:ring-white/20"
       >
         <Icon size={16} />
       </button>
@@ -192,15 +261,16 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
   const qPos = useQueuePosition(task?.status === 'queued' ? task.id : undefined)
   if (!task && (media.localPath || media.platform === 'local')) {
     const localTarget = media.localPath || filePath(media, s.downloadDir)
+    const isImage = media.mediaKind === 'image'
     return (
       <div className="flex h-7 items-center justify-between gap-2">
         <span className="flex items-center gap-1.5 text-micro font-medium text-accent-fg">
           <span className="h-1.5 w-1.5 rounded-full bg-accent" />
-          {t('card.localVideo')}
+          {isImage ? (isZh ? '本地图片' : 'Local Image') : t('card.localVideo')}
         </span>
         <div className="flex items-center gap-0.5">
-          <Button size="xs" variant="subtle" icon={Play} onClick={stop(() => s.playMedia(media))}>
-            {isZh ? '播放' : 'Play'}
+          <Button size="xs" variant="subtle" icon={isImage ? Eye : Play} onClick={stop(() => s.playMedia(media, isImage ? 'internal' : undefined))}>
+            {isImage ? (isZh ? '查看' : 'View') : isZh ? '播放' : 'Play'}
           </Button>
           <IconButton
             size="xs"
@@ -236,8 +306,8 @@ function CardFooter({ media, task }: { media: MediaItem; task?: DownloadTask }) 
             className="text-fg-3 hover:!bg-bad/12 hover:!text-bad"
             onClick={stop(() => s.removeMedia(media.id))}
           />
-          <Button size="sm" variant="subtle" icon={Download} onClick={stop(() => s.enqueue(media.id))} className="hover:!bg-accent hover:!text-white">
-            {t('card.download')}
+          <Button size="sm" variant="subtle" icon={Download} onClick={stop(() => s.enqueue(media.id))} className="hover:!bg-[var(--color-accent-btn)] hover:!text-[var(--color-accent-ink)]">
+            {media.mediaKind === 'image' ? (isZh ? '保存' : 'Save') : t('card.download')}
           </Button>
         </div>
       </div>

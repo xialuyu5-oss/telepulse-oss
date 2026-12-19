@@ -18,6 +18,8 @@ export type PlatformId =
   | 'instagram'
   | 'reddit'
   | 'twitch'
+  | 'kick'
+  | 'tumblr'
   | 'vimeo'
   | 'facebook'
   | 'pinterest'
@@ -44,6 +46,8 @@ export interface MultiPlatformStatus {
   detected_browsers: string[]
 }
 
+export type MediaKind = 'video' | 'image'
+
 export interface MediaSource {
   kind: SourceKind
   handle: string
@@ -52,6 +56,7 @@ export interface MediaSource {
 
 export interface MediaItem {
   id: string
+  mediaKind?: MediaKind
   platform: PlatformId
   title: string
   fileName: string
@@ -118,6 +123,15 @@ export interface Account {
   phone?: string
   dc: number
   initials: string
+}
+
+export interface SavedTelegramAccount {
+  user_id: number
+  display_name: string
+  username: string | null
+  home_dc: number
+  session_file: string
+  last_active_unix: number
 }
 
 export interface Segment {

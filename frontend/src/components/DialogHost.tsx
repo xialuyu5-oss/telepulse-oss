@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Check, ChevronRight, CircleAlert, Copy, X } from 'lucide-react'
 import { Button, IconButton, Modal, ModalFooter } from '@/components/ui'
 import { useFlag } from '@/lib/hooks'
+import { scrubPrivacyDiagnostic } from '@/lib/privacy'
 import { cn, copyText } from '@/lib/utils'
 import { useAppStore } from '@/store'
 
@@ -20,8 +21,8 @@ export function DialogHost() {
             </span>
             <div className="min-w-0 flex-1">
               <h2 className="text-title font-semibold text-fg">{d.title}</h2>
-              <p className="mt-1 text-body text-fg-2">{d.message}</p>
-              {d.code && <div className="mt-2.5 inline-flex rounded-md bg-white/[0.05] px-2 py-1 font-mono text-micro text-fg-3 select-text">{d.code}</div>}
+              <p className="mt-1 text-body text-fg-2">{scrubPrivacyDiagnostic(d.message, s.privacyMode)}</p>
+              {d.code && <div className="mt-2.5 inline-flex rounded-md bg-tint-2 px-2 py-1 font-mono text-micro text-fg-3 select-text">{d.code}</div>}
             </div>
             <IconButton icon={X} label="关闭" onClick={s.closeDialog} className="-mt-1 -mr-1" />
           </div>
@@ -31,7 +32,7 @@ export function DialogHost() {
               <ul className="mt-2 space-y-2">
                 {d.suggestions.map((t, i) => (
                   <li key={t} className="flex gap-2.5 text-xs text-fg-2">
-                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-white/[0.07] text-[10px] text-fg-3">{i + 1}</span>
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-tint-2 text-[10px] text-fg-3">{i + 1}</span>
                     {t}
                   </li>
                 ))}
@@ -45,8 +46,8 @@ export function DialogHost() {
                 技术详情
               </button>
               {showLog && (
-                <pre className="mt-2 max-h-36 overflow-auto rounded-lg border border-line bg-black/40 p-3 font-mono text-[11px] leading-5 text-fg-3 select-text animate-slide-down">
-                  {d.log}
+                <pre className="mt-2 max-h-36 overflow-auto rounded-lg border border-line bg-tint-1 p-3 font-mono text-[11px] leading-5 text-fg-3 select-text animate-slide-down">
+                  {scrubPrivacyDiagnostic(d.log, s.privacyMode)}
                 </pre>
               )}
             </div>
@@ -57,7 +58,16 @@ export function DialogHost() {
               size="sm"
               icon={copied ? Check : Copy}
               onClick={() => {
-                copyText([d.title, d.message, d.code, d.log].filter(Boolean).join('\n'))
+                copyText(
+                  [
+                    d.title,
+                    scrubPrivacyDiagnostic(d.message, s.privacyMode),
+                    d.code,
+                    d.log ? scrubPrivacyDiagnostic(d.log, s.privacyMode) : undefined,
+                  ]
+                    .filter(Boolean)
+                    .join('\n'),
+                )
                 flag()
               }}
             >

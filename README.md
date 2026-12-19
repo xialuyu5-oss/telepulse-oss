@@ -30,7 +30,7 @@ Batch import and sort by duration or size. Online extraction is limited to two d
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/04-welcome.png" alt="Obsidian Studio Welcome & Quick Start" /><br />
-      <sub><b>Quick Start</b> — auto link detection for Telegram MTProto, Bilibili, YouTube, X, TikTok &amp; 27+ sites</sub>
+      <sub><b>Quick Start</b> — auto link detection for Telegram MTProto, Bilibili, YouTube, X, TikTok &amp; 32+ sites</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/images/telepulse-map.jpg" alt="TelePulse OSS Architecture Map" /><br />
@@ -79,6 +79,8 @@ Compared with the commercial edition, this build removes paid membership, redeem
 
 ## Recent updates
 
+- **UI 2.5 Quiet Luxury & dual theme (`Silver Noir` / `Paper Zinc`).** Introduced dual-theme design tokens with the `Silver Noir` dark shell, `Paper Zinc` light shell, system theme tracking, `Nordic Fjord` & `Obsidian Pine` mineral accents, ink-inverted primary CTAs, floating Liquid Glass `TransferQueueDrawer`, pointer-tracked specular card rims (with reduced-motion / reduced-transparency guards and rAF throttling), and privacy mode + boss hotkey (`Alt+Q`).
+- **Encrypted multi-account Telegram vault & per-platform cookie isolation.** Added DPAPI-protected multi-account session slots with one-click switching, epoch-isolated cache/cancel/progress guards, sanitized browser profile support (`--cookies-from-browser BROWSER:PROFILE`), fail-closed per-platform `cookies.txt` isolation, and expanded **32+** video/image site coverage (strictly capped at 1080p web format and 2 distinct videos/day).
 - **Floating group sniffer & aspect-ratio PiP preview.** Redesigned the group video sniffer (`ChatBrowserModal`) and inline player (`StreamPlayer`) into non-blocking, freely draggable, resizable floating panels with focus layering, collapse/close controls, true video aspect-ratio viewport fitting, and an always-visible seek bar.
 - **Telegram `?comment=` links, MTProto auto-recovery & resolver diagnostics.** Added `?comment=` / `?single` thread resolution, automatic `SenderPoolRunner` recovery, offline local slab playback, strict resume manifest/chunk validation, and bounded async redacted diagnostic logs (`diag_log`).
 - **Batch Download All & complete media deletion UX.** Added one-click batch downloading for resolved video sets, right-click context menus, visible delete actions across cards/inspector/batch bar, and `Delete` shortcut cleanup that cancels linked background tasks.

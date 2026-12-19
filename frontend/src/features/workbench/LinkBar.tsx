@@ -1,8 +1,9 @@
-import { useMemo, useRef } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Bookmark, CircleCheck, CircleHelp, Link2, TriangleAlert, X, Zap } from 'lucide-react'
 import { Button, IconButton, Kbd } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { detectLinks, platformById, PlatformGlyph, type DetectedLink } from '@/lib/platforms'
+import { maskPrivacyUrl } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { useAppStore } from '@/store'
 import type { PlatformId } from '@/types'
@@ -11,20 +12,26 @@ export function LinkBar() {
   const s = useAppStore()
   const { t } = useI18n()
   const inputRef = useRef<HTMLInputElement>(null)
+  const [focused, setFocused] = useState(false)
   const links = useMemo(() => detectLinks(s.linkText), [s.linkText])
   const ok = links.filter((l) => l.supported)
   const busy = !!s.parsing
+  const maskedInput = s.privacyMode && !focused && !!s.linkText.trim()
   const submit = () => {
     if (ok.length && !busy) s.parse(s.linkText)
   }
 
   return (
     <div className="@container">
-      <div className="flex items-center gap-1.5 rounded-2xl border border-line-strong bg-surface/98 p-1.5 pl-2 shadow-[0_10px_30px_-14px_rgb(0_0_0/0.7),inset_0_1px_0_rgb(255_255_255/0.04)] transition-[border-color,box-shadow] duration-200 focus-within:border-accent/55 focus-within:shadow-[0_0_0_4px_rgb(61_142_255/0.12),0_10px_30px_-14px_rgb(0_0_0/0.7)] sm:gap-2">
+      <div className="flex items-center gap-1.5 rounded-2xl border border-line bg-surface p-1.5 pl-2 transition-[border-color,box-shadow] duration-200 focus-within:border-fg/45 focus-within:shadow-[0_0_0_3px_var(--color-tint-2)] sm:gap-2 sm:p-2 sm:pl-2.5">
         {(!s.isMobileLayout || links.length > 0) && <DetectChip links={links} />}
         <input
           ref={inputRef}
-          value={s.linkText}
+          type="text"
+          readOnly={maskedInput}
+          value={maskedInput ? maskPrivacyUrl(s.linkText, true) : s.linkText}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
           onChange={(e) => s.setLinkText(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && submit()}
           onPaste={(e) => {
@@ -89,7 +96,7 @@ function DetectChip({ links }: { links: DetectedLink[] }) {
   const base = 'flex h-8 shrink-0 items-center gap-2 rounded-lg pr-2.5 text-xs font-medium'
   if (!links.length) {
     return (
-      <span className={cn(base, 'gap-1.5 bg-white/[0.04] pl-2.5 font-normal text-fg-3')}>
+      <span className={cn(base, 'gap-1.5 bg-tint-2 pl-2.5 font-normal text-fg-3')}>
         <Link2 size={14} />
         {t('linkbar.autoDetect')}
       </span>
@@ -120,7 +127,7 @@ function DetectChip({ links }: { links: DetectedLink[] }) {
   const p = platformById(l.platform)
   const soon = p.status === 'soon'
   return (
-    <span className={cn(base, 'pl-1.5', soon ? 'bg-white/[0.05] text-fg-2' : l.supported ? 'bg-[#2AABEE]/[0.14] text-[#86d3fb]' : 'bg-warn/10 text-warn')}>
+    <span className={cn(base, 'pl-1.5', soon ? 'bg-tint-2 text-fg-2' : l.supported ? 'bg-accent/15 text-accent-fg' : 'bg-warn/10 text-warn')}>
       <PlatformGlyph id={p.id} size={18} muted={soon} />
       {p.name}
       {soon && <span className="rounded border border-line-strong px-1 text-[10px] leading-4 font-normal text-fg-3">{isZh ? '即将支持' : 'Soon'}</span>}

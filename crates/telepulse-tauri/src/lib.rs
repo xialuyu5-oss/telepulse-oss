@@ -24,8 +24,8 @@ use core_ports::{
 use daily_quota::{canonical_video_key, DailyQuotaSnapshot, DailyQuotaVault};
 use ffi_bridge::{
     format_title_stem_with_ellipsis, split_known_video_ext, JoinedChatSummary,
-    SavedConnectionConfig, TelePulseRuntime, TelegramConfig, MAX_DISPLAY_TITLE_CHARS,
-    MAX_TITLE_STEM_CHARS,
+    SavedConnectionConfig, SavedTelegramAccount, TelePulseRuntime, TelegramConfig,
+    MAX_DISPLAY_TITLE_CHARS, MAX_TITLE_STEM_CHARS,
 };
 use local_media::{media_bucket_key, LocalMediaServer};
 use multi_platform::{ExternalDownloadManager, MultiPlatformStatus};
@@ -37,12 +37,14 @@ use state::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use system_ops::{
     check_local_files_meta, detect_local_proxies, detect_players, get_disk_free_bytes,
-    launch_player, open_external_url, read_home_dc, read_resume_bitmap, reveal_in_explorer,
-    test_proxy_connection, trash_local_file, DetectedPlayer, DetectedProxy, LocalFileMeta,
-    ProxyTestResult, ResumeBitmapInfo,
+    is_image_path, launch_player, open_external_url, open_with_os_default, probe_image_dimensions,
+    read_resume_bitmap, reveal_in_explorer, test_proxy_connection, trash_local_file,
+    BossHotkeyController, DetectedPlayer, DetectedProxy, LocalFileMeta, ProxyTestResult,
+    ResumeBitmapInfo, LOCAL_IMAGE_EXTS,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio_util::sync::CancellationToken;
@@ -242,6 +244,8 @@ struct AppState {
     /// Telegram 恢复/引用刷新解析阶段的共享取消令牌（覆盖 resolve 到下载启动全链路，修复 P1 #5 / P1-09）
     tg_pre_download_cancels: Mutex<HashMap<String, (u64, CancellationToken)>>,
     thumb_sem: Arc<tokio::sync::Semaphore>,
+    boss_hotkey: BossHotkeyController,
+    is_boss_hidden: AtomicBool,
 }
 
 fn ensure_authorized_local_path(state: &AppState, raw_path: &str) -> Result<PathBuf, String> {
@@ -329,6 +333,8 @@ async fn resolve_effective_proxy(state: &AppState) -> Option<String> {
 struct AuthEventPayload {
     state: AuthState,
     home_dc: u8,
+    saved_accounts: Vec<SavedTelegramAccount>,
+    auth_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -340,6 +346,8 @@ struct BootstrapPayload {
     owned_media_seq: u64,
     auth_state: AuthState,
     home_dc: u8,
+    saved_accounts: Vec<SavedTelegramAccount>,
+    auth_epoch: u64,
     saved_config: Option<SavedConnectionConfig>,
     bridge_addr: String,
     local_media_addr: String,
@@ -477,6 +485,108 @@ fn win_is_maximized() -> Result<bool, String> {
     Ok(false)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn show_and_focus_main_window(app: &AppHandle) {
+    if let Some(st) = app.try_state::<Arc<AppState>>() {
+        st.is_boss_hidden.store(false, Ordering::SeqCst);
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    let _ = app.emit("telepulse://boss-hide", false);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn toggle_boss_hide_window(app: &AppHandle) -> bool {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(st) = app.try_state::<Arc<AppState>>() {
+            st.is_boss_hidden.store(false, Ordering::SeqCst);
+        }
+        let _ = app.emit("telepulse://boss-hide", true);
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.minimize();
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let currently_hidden = app
+            .try_state::<Arc<AppState>>()
+            .map(|s| s.is_boss_hidden.load(Ordering::SeqCst))
+            .unwrap_or_else(|| {
+                app.get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .map(|v| !v)
+                    .unwrap_or(false)
+            });
+        if currently_hidden {
+            show_and_focus_main_window(app);
+            false
+        } else {
+            if let Some(st) = app.try_state::<Arc<AppState>>() {
+                st.is_boss_hidden.store(true, Ordering::SeqCst);
+            }
+            let _ = app.emit("telepulse://boss-hide", true);
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.hide();
+            }
+            true
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+fn win_boss_hide(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        state.is_boss_hidden.store(false, Ordering::SeqCst);
+        let _ = app.emit("telepulse://boss-hide", true);
+        if let Some(win) = app.get_webview_window("main") {
+            win.minimize().map_err(|e| e.to_string())?;
+        }
+        Ok(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        state.is_boss_hidden.store(true, Ordering::SeqCst);
+        let _ = app.emit("telepulse://boss-hide", true);
+        if let Some(win) = app.get_webview_window("main") {
+            win.hide().map_err(|e| e.to_string())?;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+fn win_boss_hide() -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+fn win_set_privacy_title(
+    window: tauri::WebviewWindow,
+    private_mode: bool,
+) -> Result<(), String> {
+    let title = if private_mode {
+        "Workspace Notes"
+    } else {
+        "TelePulse OSS"
+    };
+    window.set_title(title).map_err(|e| e.to_string())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+fn win_set_privacy_title(_private_mode: bool) -> Result<(), String> {
+    Ok(())
+}
+
 /* ——— 初始化、配置与磁盘信息 ——— */
 
 /// 读取 MTProto 原生完成台账中记录的已验证文件路径集合（用于旧版安全迁移，绝不将整个共享下载目录整体授权，修复 P1-07）。
@@ -562,8 +672,11 @@ fn migrate_legacy_ui_state_into_owned_media(
 
 #[tauri::command]
 async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
-    let auth_state = state.runtime.auth_state_now();
-    let home_dc = read_home_dc(&state.data_dir);
+    let auth_snap = state.runtime.auth_snapshot();
+    let auth_state = auth_snap.state;
+    let home_dc = auth_snap.home_dc;
+    let saved_accounts = auth_snap.saved_accounts;
+    let auth_epoch = auth_snap.auth_epoch;
     let mut saved_config = state.runtime.load_saved_config();
     let download_dir = saved_config
         .as_ref()
@@ -647,6 +760,8 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
         owned_media_seq,
         auth_state,
         home_dc,
+        saved_accounts,
+        auth_epoch,
         saved_config,
         bridge_addr: state.runtime.bridge_addr().to_string(),
         local_media_addr: state.media_server.addr().to_string(),
@@ -724,12 +839,14 @@ fn save_app_settings(
     settings.web_video_quality = clamp_oss_quality(&settings.web_video_quality).to_string();
     let max_tasks = settings.max_concurrent_tasks.clamp(1, 5);
     let workers = settings.workers_per_task.clamp(1, 16);
+    let hotkey_spec = settings.boss_hotkey.clone();
     let mut guard = state.settings.lock().expect("settings lock");
     save_settings(&state.data_dir, &settings)?;
     *guard = settings.clone();
     drop(guard);
     state.runtime.set_download_concurrency(max_tasks, workers);
     state.ext_downloads.set_concurrency(max_tasks, workers);
+    state.boss_hotkey.update_hotkey(&hotkey_spec);
     Ok(settings)
 }
 
@@ -853,8 +970,9 @@ async fn pick_local_videos_cmd(
     initial: Option<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<String>, String> {
-    let mut dialog = rfd::AsyncFileDialog::new()
-        .add_filter("视频文件", &["mp4", "mkv", "mov", "webm", "m4v", "avi", "ts", "flv"]);
+    let mut exts = vec!["mp4", "mkv", "mov", "webm", "m4v", "avi", "ts", "flv"];
+    exts.extend_from_slice(LOCAL_IMAGE_EXTS);
+    let mut dialog = rfd::AsyncFileDialog::new().add_filter("视频与图片", &exts);
     if let Some(dir) = initial {
         let p = Path::new(&dir);
         if p.exists() {
@@ -895,8 +1013,9 @@ async fn pick_local_video_cmd(
     initial: Option<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<String>, String> {
-    let mut dialog = rfd::AsyncFileDialog::new()
-        .add_filter("视频文件", &["mp4", "mkv", "mov", "webm", "m4v", "avi"]);
+    let mut exts = vec!["mp4", "mkv", "mov", "webm", "m4v", "avi"];
+    exts.extend_from_slice(LOCAL_IMAGE_EXTS);
+    let mut dialog = rfd::AsyncFileDialog::new().add_filter("视频与图片", &exts);
     if let Some(dir) = initial {
         let p = Path::new(&dir);
         if p.exists() {
@@ -927,30 +1046,39 @@ async fn build_imported_local_payload(
     path: &Path,
 ) -> Result<ImportedLocalMediaPayload, String> {
     if !path.is_file() {
-        return Err(format!("未找到本地视频文件: {}", path.display()));
+        return Err(format!("未找到本地媒体文件: {}", path.display()));
     }
     let meta = tokio::fs::metadata(path)
         .await
-        .map_err(|e| format!("无法读取视频文件信息: {e}"))?;
+        .map_err(|e| format!("无法读取媒体文件信息: {e}"))?;
     let size_bytes = meta.len();
+    let is_image = is_image_path(path);
     let raw_name = path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("local_video.mp4");
-    let (raw_stem, ext) = split_known_video_ext(raw_name, ".mp4");
+        .unwrap_or(if is_image { "local_image.jpg" } else { "local_video.mp4" });
+    let (raw_stem, ext) = split_known_video_ext(raw_name, if is_image { ".jpg" } else { ".mp4" });
     let title = if raw_stem.chars().count() > MAX_DISPLAY_TITLE_CHARS {
         let cut: String = raw_stem.chars().take(MAX_DISPLAY_TITLE_CHARS).collect();
         format!("{}…", cut.trim_end())
     } else if raw_stem.trim().is_empty() {
-        "本地导入视频".to_string()
+        if is_image { "本地导入图片".to_string() } else { "本地导入视频".to_string() }
     } else {
         raw_stem.trim().to_string()
     };
     let clean_stem = format_title_stem_with_ellipsis(&title, MAX_TITLE_STEM_CHARS);
-    let mime_type = match ext.as_str() {
+    let mime_type = match ext.to_ascii_lowercase().as_str() {
         ".mkv" => "video/x-matroska",
         ".mov" => "video/quicktime",
         ".webm" => "video/webm",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".png" => "image/png",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".bmp" => "image/bmp",
+        ".avif" => "image/avif",
+        ".heic" | ".heif" => "image/heic",
+        _ if is_image => "image/jpeg",
         _ => "video/mp4",
     };
 
@@ -958,6 +1086,46 @@ async fn build_imported_local_payload(
     let key_hash = media_bucket_key(&path_str);
     let media_id = format!("local:{}", &key_hash[..key_hash.len().min(16)]);
     let playback_url = state.media_server.register_video(path.to_path_buf());
+
+    if is_image {
+        let (w, h) = probe_image_dimensions(path).unwrap_or((0, 0));
+        let codec_label = ext.trim_start_matches('.').to_ascii_uppercase();
+        let desc = MediaDescriptor {
+            media_id: MediaId(media_id),
+            tdlib_file_id: 0,
+            chat_id: 0,
+            message_id: 0,
+            title,
+            source_label: "本地导入".into(),
+            original_link: String::new(),
+            video: VideoStreamMeta {
+                file_name: format!("{clean_stem}{ext}"),
+                mime_type: mime_type.into(),
+                file_size_bytes: size_bytes,
+                duration_secs: 0,
+                width: w,
+                height: h,
+                video_codec: if codec_label.is_empty() { "IMAGE".into() } else { codec_label },
+                audio_codec: String::new(),
+                supports_streaming: false,
+                dc_id: 0,
+            },
+            protection: ProtectionPolicy {
+                user_has_view_permission: true,
+                can_be_saved: true,
+                chat_has_protected_content: false,
+                is_self_destructing: false,
+            },
+            media_album_id: None,
+            loopback_stream_url: Some(playback_url.clone()),
+        };
+        return Ok(ImportedLocalMediaPayload {
+            descriptor: desc,
+            local_path: path_str,
+            cover_url: Some(playback_url),
+            owned_media_seq: state.owned_media.current_seq(),
+        });
+    }
 
     let bucket = media_bucket_key(&media_id);
     let cache_dir = state.media_server.thumb_root().join(&bucket);
@@ -1403,10 +1571,12 @@ async fn connect_telegram_cmd(
         proxy_url: req.proxy_url,
         download_dir: req.download_dir,
     };
-    let auth = state.runtime.connect_telegram(cfg).await?;
+    let snap = state.runtime.connect_telegram(cfg).await?;
     Ok(AuthEventPayload {
-        state: auth,
-        home_dc: read_home_dc(&state.data_dir),
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
     })
 }
 
@@ -1414,10 +1584,12 @@ async fn connect_telegram_cmd(
 async fn export_or_poll_qr_login_cmd(
     state: State<'_, Arc<AppState>>,
 ) -> Result<AuthEventPayload, String> {
-    let auth = state.runtime.export_or_poll_qr_login().await?;
+    let snap = state.runtime.export_or_poll_qr_login().await?;
     Ok(AuthEventPayload {
-        state: auth,
-        home_dc: read_home_dc(&state.data_dir),
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
     })
 }
 
@@ -1426,10 +1598,12 @@ async fn send_phone_code_cmd(
     phone: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AuthEventPayload, String> {
-    let auth = state.runtime.send_phone_code(&phone).await?;
+    let snap = state.runtime.send_phone_code(&phone).await?;
     Ok(AuthEventPayload {
-        state: auth,
-        home_dc: read_home_dc(&state.data_dir),
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
     })
 }
 
@@ -1438,10 +1612,12 @@ async fn verify_phone_code_cmd(
     code: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AuthEventPayload, String> {
-    let auth = state.runtime.verify_phone_code(&code).await?;
+    let snap = state.runtime.verify_phone_code(&code).await?;
     Ok(AuthEventPayload {
-        state: auth,
-        home_dc: read_home_dc(&state.data_dir),
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
     })
 }
 
@@ -1450,19 +1626,71 @@ async fn verify_2fa_password_cmd(
     password: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AuthEventPayload, String> {
-    let auth = state.runtime.verify_2fa_password(&password).await?;
+    let snap = state.runtime.verify_2fa_password(&password).await?;
     Ok(AuthEventPayload {
-        state: auth,
-        home_dc: read_home_dc(&state.data_dir),
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
     })
 }
 
 #[tauri::command]
 async fn logout_telegram_cmd(state: State<'_, Arc<AppState>>) -> Result<AuthEventPayload, String> {
-    let auth = state.runtime.logout().await;
+    let snap = state.runtime.logout().await;
     Ok(AuthEventPayload {
-        state: auth,
-        home_dc: read_home_dc(&state.data_dir),
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
+    })
+}
+
+#[tauri::command]
+fn list_saved_telegram_accounts_cmd(
+    state: State<'_, Arc<AppState>>,
+) -> Vec<SavedTelegramAccount> {
+    state.runtime.list_saved_accounts()
+}
+
+#[tauri::command]
+async fn begin_add_telegram_account_cmd(
+    state: State<'_, Arc<AppState>>,
+) -> Result<AuthEventPayload, String> {
+    let snap = state.runtime.begin_add_account().await?;
+    Ok(AuthEventPayload {
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
+    })
+}
+
+#[tauri::command]
+async fn switch_telegram_account_cmd(
+    user_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AuthEventPayload, String> {
+    let snap = state.runtime.switch_account(user_id).await?;
+    Ok(AuthEventPayload {
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
+    })
+}
+
+#[tauri::command]
+async fn remove_saved_telegram_account_cmd(
+    user_id: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AuthEventPayload, String> {
+    let snap = state.runtime.remove_saved_account(user_id).await?;
+    Ok(AuthEventPayload {
+        state: snap.state,
+        home_dc: snap.home_dc,
+        saved_accounts: snap.saved_accounts,
+        auth_epoch: snap.auth_epoch,
     })
 }
 
@@ -1518,6 +1746,106 @@ fn record_video_key_mapping(
     }
 }
 
+fn is_image_descriptor(desc: &MediaDescriptor) -> bool {
+    desc.video.mime_type.starts_with("image/") || is_image_path(Path::new(&desc.video.file_name))
+}
+
+fn is_quota_exempt_image(
+    state: &AppState,
+    media_id: &str,
+    file_name: &str,
+    original_link: &str,
+) -> bool {
+    media_id.starts_with("tg:photo_")
+        || media_id.starts_with("ext:img:")
+        || media_id.starts_with("ext:tgweb_img:")
+        || media_id.starts_with("ext:x:img")
+        || is_image_path(Path::new(file_name))
+        || multi_platform::detect_direct_image_ext(original_link).is_some()
+        || state
+            .runtime
+            .items_now()
+            .into_iter()
+            .any(|d| d.media_id.0 == media_id && is_image_descriptor(&d))
+}
+
+fn url_is_strictly_video_only_platform(raw_url: &str) -> bool {
+    if multi_platform::detect_direct_image_ext(raw_url).is_some() {
+        return false;
+    }
+    let lower = raw_url.trim().to_ascii_lowercase();
+    lower.contains("youtube.com/")
+        || lower.contains("youtu.be/")
+        || lower.contains("bilibili.com/video/")
+        || lower.contains("b23.tv/")
+        || lower.contains("vimeo.com/")
+        || lower.contains("twitch.tv/")
+        || lower.contains("ixigua.com/")
+        || lower.contains("acfun.cn/")
+}
+
+fn filter_resolved_items_with_video_quota<F>(
+    vault: &DailyQuotaVault,
+    raw_url: &str,
+    items: Vec<MediaDescriptor>,
+    mut on_video_mapped: F,
+) -> Result<Vec<MediaDescriptor>, String>
+where
+    F: FnMut(&str, &str, bool),
+{
+    if items.is_empty() {
+        return Ok(items);
+    }
+    let single_item = items.len() == 1;
+    let mut kept = Vec::with_capacity(items.len());
+    let mut alias_keys = Vec::new();
+    let mut first_err: Option<String> = None;
+    for desc in items {
+        if is_image_descriptor(&desc) {
+            kept.push(desc);
+            continue;
+        }
+        let link_ref = if desc.original_link.trim().is_empty() {
+            raw_url
+        } else {
+            desc.original_link.as_str()
+        };
+        let key = canonical_video_key(Some(&desc.media_id.0), link_ref);
+        match vault.check_can_consume_video(&key) {
+            Ok(true) => {
+                on_video_mapped(&desc.media_id.0, &key, single_item);
+                alias_keys.push(key);
+                kept.push(desc);
+            }
+            Ok(false) => {
+                if let Err(err) = vault.record_video_consumption(&key) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+                on_video_mapped(&desc.media_id.0, &key, single_item);
+                alias_keys.push(key);
+                kept.push(desc);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if kept.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+    if !alias_keys.is_empty() {
+        vault.record_url_aliases(raw_url, &alias_keys);
+    }
+    Ok(kept)
+}
+
 fn consume_and_emit_video_quota(
     app: &AppHandle,
     state: &AppState,
@@ -1534,45 +1862,11 @@ fn apply_oss_quota_to_resolved_items(
     raw_url: &str,
     items: Vec<MediaDescriptor>,
 ) -> Result<Vec<MediaDescriptor>, String> {
-    if items.is_empty() {
-        return Ok(items);
-    }
-    let single_item = items.len() == 1;
-    let mut kept = Vec::with_capacity(items.len());
-    let mut alias_keys = Vec::new();
-    for desc in items {
-        let link_ref = if desc.original_link.trim().is_empty() {
-            raw_url
-        } else {
-            desc.original_link.as_str()
-        };
-        let key = canonical_video_key(Some(&desc.media_id.0), link_ref);
-        match state.daily_quota.check_can_consume_video(&key) {
-            Ok(true) => {
-                record_video_key_mapping(state, &desc.media_id.0, raw_url, &key, single_item);
-                alias_keys.push(key);
-                kept.push(desc);
-            }
-            Ok(false) => {
-                state.daily_quota.record_video_consumption(&key)?;
-                record_video_key_mapping(state, &desc.media_id.0, raw_url, &key, single_item);
-                alias_keys.push(key);
-                kept.push(desc);
-            }
-            Err(err) => {
-                if kept.is_empty() {
-                    let _ = app.emit("telepulse://quota-updated", state.daily_quota.snapshot());
-                    return Err(err);
-                }
-                break;
-            }
-        }
-    }
-    if !alias_keys.is_empty() {
-        state.daily_quota.record_url_aliases(raw_url, &alias_keys);
-    }
+    let res = filter_resolved_items_with_video_quota(&state.daily_quota, raw_url, items, |mid, k, single| {
+        record_video_key_mapping(state, mid, raw_url, k, single);
+    });
     let _ = app.emit("telepulse://quota-updated", state.daily_quota.snapshot());
-    Ok(kept)
+    res
 }
 
 #[tauri::command]
@@ -1593,7 +1887,7 @@ async fn resolve_link_cmd(
     };
     let is_saved_messages = matches!(&parsed_tg, Some(Ok(TelegramLink::SavedMessages { .. })));
 
-    if !is_saved_messages {
+    if !is_saved_messages && url_is_strictly_video_only_platform(raw_url.trim()) {
         let pre_key = lookup_or_compute_video_key(&state, None, raw_url.trim());
         state
             .daily_quota
@@ -1674,7 +1968,7 @@ async fn resolve_link_cmd(
                 ));
             }
             Ok(TelegramLink::PublicPost { .. }) => {
-                match multi_platform::resolve_external_url(
+                if let Ok(items) = multi_platform::resolve_external_url(
                     &raw_url,
                     &state.data_dir,
                     &settings,
@@ -1682,7 +1976,7 @@ async fn resolve_link_cmd(
                 )
                 .await
                 {
-                    Ok(items) if !items.is_empty() => {
+                    if !items.is_empty() {
                         state.ext_downloads.cache_resolved_thumbs(&items);
                         let descs: Vec<MediaDescriptor> =
                             items.into_iter().map(|r| r.descriptor).collect();
@@ -1691,10 +1985,24 @@ async fn resolve_link_cmd(
                         spawn_thumbnail_fetches(app, Arc::clone(&*state), &allowed);
                         return Ok(allowed);
                     }
-                    _ => {
-                        return Err("AUTH_REQUIRED::该公开频道视频可能较大或受网页预览限制；连接 Telegram 账号即可免填 API 下载原片".into());
+                }
+                if let Ok(img_items) = multi_platform::resolve_telegram_public_web_images(
+                    &raw_url,
+                    effective_proxy.as_deref(),
+                )
+                .await
+                {
+                    if !img_items.is_empty() {
+                        state.ext_downloads.cache_resolved_thumbs(&img_items);
+                        let descs: Vec<MediaDescriptor> =
+                            img_items.into_iter().map(|r| r.descriptor).collect();
+                        let allowed =
+                            apply_oss_quota_to_resolved_items(&app, &state, &raw_url, descs)?;
+                        spawn_thumbnail_fetches(app, Arc::clone(&*state), &allowed);
+                        return Ok(allowed);
                     }
                 }
+                return Err("AUTH_REQUIRED::该公开频道媒体可能较大或受网页预览限制；连接 Telegram 账号即可免填 API 下载原片".into());
             }
             Ok(TelegramLink::PrivatePost { .. }) | Ok(TelegramLink::SavedMessages { .. }) => {
                 return Err("AUTH_REQUIRED::私密群组 (t.me/c/...) 与个人收藏夹需要验证群成员身份；请先连接 Telegram 账号".into());
@@ -1736,16 +2044,18 @@ async fn scan_chat_videos_cmd(
     limit: usize,
     min_size_mb: u64,
     keyword: String,
+    media_kind: Option<String>,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<MediaDescriptor>, String> {
     let items = state
         .runtime
-        .scan_chat_videos(
+        .scan_chat_media(
             chat_id,
             limit,
             min_size_mb.saturating_mul(1024 * 1024),
             &keyword,
+            media_kind.as_deref(),
         )
         .await
         .map_err(format_port_error)?;
@@ -1902,6 +2212,7 @@ async fn clear_app_cache_cmd(
             move |p| try_claim_in_locked_cache_clear(&state_live, &prot_for_claim, p),
         )?;
         res.removed_files = res.removed_files.saturating_add(staged_removed);
+        state_arc.media_server.unregister_missing_files();
         Ok(res)
     })
     .await
@@ -1931,6 +2242,7 @@ async fn remove_media_cache_cmd(
                 removed += 1;
             }
         }
+        state_arc.media_server.unregister_missing_files();
         Ok(removed)
     })
     .await
@@ -2077,7 +2389,9 @@ async fn start_download_cmd(
     let state_arc = Arc::clone(&*state);
     let src_label = source_label.unwrap_or_default();
     let item_title = title.unwrap_or_default();
-    if !media_id.starts_with("local:") {
+    if !media_id.starts_with("local:")
+        && !is_quota_exempt_image(&state_arc, &media_id, &file_name, &original_link)
+    {
         let vkey = lookup_or_compute_video_key(&state_arc, Some(&media_id), &original_link);
         consume_and_emit_video_quota(&app, &state_arc, &vkey)?;
     }
@@ -2142,20 +2456,25 @@ async fn start_download_cmd(
                         .register_media(&media_id, &path, false)
                         .unwrap_or_else(|_| state_arc.owned_media.current_seq());
                     let size_bytes = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
-                    let bucket = media_bucket_key(&media_id);
-                    let cache_dir = state_arc.media_server.thumb_root().join(&bucket);
-                    let thumb_url = match local_media::extract_cover_frame(&path, &cache_dir).await {
-                        Ok(cover_file) => {
-                            let stamp = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0);
-                            Some(format!(
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let thumb_url = if is_image_path(&path) {
+                        Some(format!(
+                            "{}?v={stamp}",
+                            state_arc.media_server.register_video(path.clone())
+                        ))
+                    } else {
+                        let bucket = media_bucket_key(&media_id);
+                        let cache_dir = state_arc.media_server.thumb_root().join(&bucket);
+                        match local_media::extract_cover_frame(&path, &cache_dir).await {
+                            Ok(cover_file) => Some(format!(
                                 "{}?v={stamp}",
                                 state_arc.media_server.thumb_url(&bucket, &cover_file)
-                            ))
+                            )),
+                            Err(_) => None,
                         }
-                        Err(_) => None,
                     };
                     // 封面抽取完成后、发出终态事件前再次原子核验 run_id，杜绝迟到终态覆盖新运行（修复 P1-09）
                     if !finish_download_run_if_current(&state_arc, &media_id, run_id) {
@@ -2215,13 +2534,8 @@ async fn start_download_cmd(
             original_link.clone()
         };
 
-        // 若是重启后从本地记录恢复的任务，内存 live_docs 中暂无 Document 引用：
-        // 自动用原始链接 / 收藏夹重新向 Telegram 解析一次，并受 `pre_cancel` 约束，严格分层匹配身份（修复 P1 #5）。
-        let has_in_catalog = state_arc
-            .runtime
-            .items_now()
-            .into_iter()
-            .any(|d| d.media_id.0 == media_id && !is_builtin_demo(&d));
+        // 若是重启后从本地记录恢复的任务或 LRU 缓存已淘汰，自动重新解析一次并受 `pre_cancel` 约束（修复 P1 #5 & P1-1）。
+        let has_in_catalog = state_arc.runtime.has_live_media(&target_id);
 
         if !has_in_catalog {
             let resolved_res = tokio::select! {
@@ -2357,21 +2671,26 @@ async fn start_download_cmd(
                             detail: format!("path={}", path.display()),
                         },
                     );
-                    // 完成落盘后在后台顺便提取单帧清晰封面（-ss 关键帧快跳约 0.15s，不解码整部视频）
-                    let bucket = media_bucket_key(&media_id);
-                    let cache_dir = state_arc.media_server.thumb_root().join(&bucket);
-                    let thumb_url = match local_media::extract_cover_frame(&path, &cache_dir).await {
-                        Ok(cover_file) => {
-                            let stamp = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0);
-                            Some(format!(
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let thumb_url = if is_image_path(&path) {
+                        Some(format!(
+                            "{}?v={stamp}",
+                            state_arc.media_server.register_video(path.clone())
+                        ))
+                    } else {
+                        // 完成落盘后在后台顺便提取单帧清晰封面（-ss 关键帧快跳约 0.15s，不解码整部视频）
+                        let bucket = media_bucket_key(&media_id);
+                        let cache_dir = state_arc.media_server.thumb_root().join(&bucket);
+                        match local_media::extract_cover_frame(&path, &cache_dir).await {
+                            Ok(cover_file) => Some(format!(
                                 "{}?v={stamp}",
                                 state_arc.media_server.thumb_url(&bucket, &cover_file)
-                            ))
+                            )),
+                            Err(_) => None,
                         }
-                        Err(_) => None,
                     };
                     if !finish_download_run_if_current(&state_arc, &media_id, run_id) {
                         return;
@@ -2665,7 +2984,12 @@ fn trash_local_file_cmd(
         .filter(|s| !s.is_empty())
         .map(|s| ensure_authorized_local_path(&state, s).map(|p| p.to_string_lossy().to_string()))
         .transpose()?;
-    trash_local_file(&canon.to_string_lossy(), canon_out.as_deref())
+    trash_local_file(&canon.to_string_lossy(), canon_out.as_deref())?;
+    state.media_server.unregister_path(&canon);
+    if let Some(ref out_s) = canon_out {
+        state.media_server.unregister_path(Path::new(out_s));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2673,6 +2997,9 @@ fn open_local_file_cmd(path: String, state: State<'_, Arc<AppState>>) -> Result<
     let canon = ensure_authorized_local_path(&state, &path)?;
     if !canon.exists() {
         return Err(format!("本地文件不存在: {path}"));
+    }
+    if is_image_path(&canon) {
+        return open_with_os_default(&canon.to_string_lossy());
     }
     let settings = state.settings.lock().expect("settings lock").clone();
     let custom = settings.custom_player_paths.get(&settings.player).cloned();
@@ -2689,8 +3016,12 @@ async fn prepare_stream_playback_cmd(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<StreamPlaybackPayload, String> {
-    if let Some(lp) = local_path {
-        let p = PathBuf::from(&lp);
+    if let Some(trimmed) = local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(*s).exists())
+    {
+        let p = ensure_authorized_local_path(&state, trimmed)?;
         if p.is_file() {
             return Ok(StreamPlaybackPayload {
                 stream_url: state.media_server.register_video(p),
@@ -2700,12 +3031,36 @@ async fn prepare_stream_playback_cmd(
         }
     }
 
-    if !media_id.starts_with("local:") {
+    if !media_id.starts_with("local:")
+        && !is_quota_exempt_image(&state, &media_id, &file_name, &original_link)
+    {
         let vkey = lookup_or_compute_video_key(&state, Some(&media_id), &original_link);
         consume_and_emit_video_quota(&app, &state, &vkey)?;
     }
 
     if is_external_media_id(&media_id) {
+        if media_id.starts_with("ext:img:")
+            || media_id.starts_with("ext:tgweb_img:")
+            || media_id.starts_with("ext:x:img_")
+            || multi_platform::detect_direct_image_ext(&original_link).is_some()
+        {
+            let effective_proxy = resolve_effective_proxy(&state).await;
+            let ext = multi_platform::detect_direct_image_ext(&original_link).unwrap_or("jpg");
+            let entry = local_media::RemoteProxyEntry {
+                url: original_link.clone(),
+                referer: original_link.clone(),
+                user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into(),
+                proxy_url: effective_proxy,
+                content_length: None,
+                mime_type: multi_platform::image_mime_for_ext(ext).into(),
+            };
+            let url = state.media_server.register_remote_stream(&media_id, entry);
+            return Ok(StreamPlaybackPayload {
+                stream_url: url,
+                mode: "proxy".into(),
+                local_ready: false,
+            });
+        }
         if (media_id.starts_with("direct:") || media_id.starts_with("hls:"))
             && (is_mobile_os() || media_id.starts_with("hls:"))
             && original_link.starts_with("http")
@@ -2734,12 +3089,9 @@ async fn prepare_stream_playback_cmd(
     }
 
     // Telegram MTProto 边下边播（内置环回 206 桥，优先零拷贝直读已落盘 .part 分片 + 后续分片预取）
-    if let Some(found) = state
-        .runtime
-        .items_now()
-        .into_iter()
-        .find(|d| d.media_id.0 == media_id && !is_builtin_demo(d))
-    {
+    if let Some(found) = state.runtime.items_now().into_iter().find(|d| {
+        d.media_id.0 == media_id && !is_builtin_demo(d) && state.runtime.has_live_media(&d.media_id)
+    }) {
         if let Some(u) = found.loopback_stream_url {
             return Ok(StreamPlaybackPayload {
                 stream_url: u,
@@ -2886,9 +3238,16 @@ async fn ensure_media_thumbnail_cmd(
         return Ok(Some(url));
     }
 
-    if let Some(lp) = local_path {
-        let path = PathBuf::from(lp);
+    if let Some(trimmed) = local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(*s).exists())
+    {
+        let path = ensure_authorized_local_path(&state, trimmed)?;
         if path.is_file() {
+            if is_image_path(&path) {
+                return Ok(Some(state.media_server.register_video(path)));
+            }
             if let Ok(cover_file) = local_media::extract_cover_frame(&path, &cache_dir).await {
                 return Ok(Some(state.media_server.thumb_url(&bucket, &cover_file)));
             }
@@ -2934,8 +3293,33 @@ pub fn run() {
         )
         .try_init();
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let wake_app: Arc<Mutex<Option<AppHandle>>> = Arc::new(Mutex::new(None));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let _single_instance_guard = {
+        let wake_app_cb = Arc::clone(&wake_app);
+        let guard = system_ops::acquire_single_instance_or_wake(
+            "Local\\TelePulse_Wake_Oss",
+            move || {
+                if let Ok(g) = wake_app_cb.lock() {
+                    if let Some(ref app) = *g {
+                        show_and_focus_main_window(app);
+                    }
+                }
+            },
+        );
+        if guard.is_none() {
+            return;
+        }
+        guard
+    };
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Ok(mut g) = wake_app.lock() {
+                *g = Some(app.handle().clone());
+            }
             let data_dir = if is_mobile_os() {
                 app.path()
                     .app_data_dir()
@@ -2995,7 +3379,7 @@ pub fn run() {
             // 启动后台领域事件到 Tauri WebView 事件通道的转发器
             let mut rx = runtime.subscribe_events();
             let app_handle = app.handle().clone();
-            let data_dir_evt = data_dir.clone();
+            let runtime_evt = runtime.clone();
             tauri::async_runtime::spawn(async move {
                 let mut pending_progress: HashMap<MediaId, TransferProgress> = HashMap::new();
                 let mut last_phases: HashMap<MediaId, DownloadPhase> = HashMap::new();
@@ -3006,12 +3390,15 @@ pub fn run() {
                     tokio::select! {
                         ev = rx.recv() => {
                             match ev {
-                                Ok(EngineEvent::AuthStateChanged { state }) => {
+                                Ok(EngineEvent::AuthStateChanged { state: _ }) => {
+                                    let snap = runtime_evt.auth_snapshot();
                                     let _ = app_handle.emit(
                                         "telepulse://auth-changed",
                                         AuthEventPayload {
-                                            state,
-                                            home_dc: read_home_dc(&data_dir_evt),
+                                            state: snap.state,
+                                            home_dc: snap.home_dc,
+                                            saved_accounts: snap.saved_accounts,
+                                            auth_epoch: snap.auth_epoch,
                                         },
                                     );
                                 }
@@ -3059,6 +3446,15 @@ pub fn run() {
             let daily_quota =
                 Arc::new(DailyQuotaVault::open_default().map_err(std::io::Error::other)?);
             let owned_media = Arc::new(OwnedMediaRegistry::load(&data_dir));
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let boss_hotkey = {
+                let boss_app = app.handle().clone();
+                BossHotkeyController::spawn(&settings.boss_hotkey, move || {
+                    toggle_boss_hide_window(&boss_app);
+                })
+            };
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let boss_hotkey = BossHotkeyController::spawn("", || {});
             let state = Arc::new(AppState {
                 runtime,
                 media_server,
@@ -3079,6 +3475,8 @@ pub fn run() {
                 active_download_runs: Mutex::new(HashMap::new()),
                 tg_pre_download_cancels: Mutex::new(HashMap::new()),
                 thumb_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+                boss_hotkey,
+                is_boss_hidden: AtomicBool::new(false),
             });
             app.manage(state);
             Ok(())
@@ -3088,6 +3486,8 @@ pub fn run() {
             win_toggle_maximize,
             win_close,
             win_is_maximized,
+            win_boss_hide,
+            win_set_privacy_title,
             get_bootstrap_state,
             get_quota_status_cmd,
             get_multi_platform_status_cmd,
@@ -3118,6 +3518,10 @@ pub fn run() {
             verify_phone_code_cmd,
             verify_2fa_password_cmd,
             logout_telegram_cmd,
+            list_saved_telegram_accounts_cmd,
+            begin_add_telegram_account_cmd,
+            switch_telegram_account_cmd,
+            remove_saved_telegram_account_cmd,
             resolve_link_cmd,
             list_joined_chats_cmd,
             scan_chat_videos_cmd,
@@ -3205,5 +3609,50 @@ mod tests {
         let swapped = mk_desc("tg:live_100_22_888", 100, 22, "swapped.mp4");
         let err_swapped = match_telegram_resume_candidate(vec![swapped], "tg:live_100_22_999", 22);
         assert!(err_swapped.is_err());
+    }
+
+    #[test]
+    fn images_do_not_consume_daily_video_quota_while_third_video_blocks() {
+        let vault_dir = std::env::temp_dir().join(format!("tp_oss_quota_img_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&vault_dir);
+        let vault = DailyQuotaVault::open_at(vault_dir.clone()).unwrap();
+
+        let mut img_items = Vec::new();
+        for i in 0..10 {
+            let mut d = mk_desc(&format!("tg:photo_1_{i}"), 1, i, &format!("pic_{i}.jpg"));
+            d.video.mime_type = "image/jpeg".into();
+            d.original_link = format!("https://t.me/chan/{i}");
+            img_items.push(d);
+        }
+        let kept_imgs = filter_resolved_items_with_video_quota(
+            &vault,
+            "https://t.me/chan/album",
+            img_items,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(kept_imgs.len(), 10);
+        assert_eq!(vault.snapshot().daily_used, 0);
+
+        let mut v1 = mk_desc("tg:live_1_101", 1, 101, "v1.mp4");
+        v1.original_link = "https://t.me/chan/101".into();
+        let mut v2 = mk_desc("tg:live_1_102", 1, 102, "v2.mp4");
+        v2.original_link = "https://t.me/chan/102".into();
+        let mut v3 = mk_desc("tg:live_1_103", 1, 103, "v3.mp4");
+        v3.original_link = "https://t.me/chan/103".into();
+
+        filter_resolved_items_with_video_quota(&vault, "https://t.me/chan/101", vec![v1], |_, _, _| {}).unwrap();
+        filter_resolved_items_with_video_quota(&vault, "https://t.me/chan/102", vec![v2], |_, _, _| {}).unwrap();
+        assert_eq!(vault.snapshot().daily_used, 2);
+
+        let third_err = filter_resolved_items_with_video_quota(&vault, "https://t.me/chan/103", vec![v3], |_, _, _| {});
+        assert!(third_err.is_err());
+
+        let mut img_11 = mk_desc("tg:photo_1_11", 1, 111, "pic_11.heif");
+        img_11.video.mime_type = "image/heic".into();
+        img_11.original_link = "https://t.me/chan/111".into();
+        assert!(filter_resolved_items_with_video_quota(&vault, "https://t.me/chan/111", vec![img_11], |_, _, _| {}).is_ok());
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
     }
 }

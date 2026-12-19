@@ -36,7 +36,7 @@ export const MobileTabBar = memo(function MobileTabBar() {
   return (
     <nav
       aria-label="主导航"
-      className="pb-safe grid shrink-0 grid-cols-3 border-t border-line bg-panel/98 select-none"
+      className="pb-safe grid shrink-0 grid-cols-3 border-t border-line tp-glass-bar select-none"
     >
       {tabs.map(({ id, label, icon: Icon, badge, onClick }) => {
         const active = s.view === id
@@ -46,14 +46,14 @@ export const MobileTabBar = memo(function MobileTabBar() {
             type="button"
             onClick={onClick}
             className={cn(
-              'relative flex h-[54px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors active:bg-white/[0.04]',
+              'relative flex h-[54px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors active:bg-tint-1',
               active ? 'text-accent-fg' : 'text-fg-3',
             )}
           >
             <span className="relative flex h-6 w-6 items-center justify-center">
               <Icon size={19} strokeWidth={active ? 2.1 : 1.75} />
               {badge > 0 && (
-                <span className="absolute -top-1 -right-2.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-accent px-1 font-mono text-[10px] font-semibold text-white tabular-nums">
+                <span className="absolute -top-1 -right-2.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--color-accent-btn)] px-1 font-mono text-[10px] font-semibold text-[var(--color-accent-ink)] tabular-nums">
                   {badge > 99 ? '99+' : badge}
                 </span>
               )}

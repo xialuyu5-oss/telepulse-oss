@@ -30,7 +30,7 @@
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/04-welcome.png" alt="Obsidian Studio ウェルカム画面" /><br />
-      <sub><b>クイックスタート</b> — Telegram MTProto や Bilibili / YouTube / X / TikTok 等 27+ サイトを自動認識</sub>
+      <sub><b>クイックスタート</b> — Telegram MTProto や Bilibili / YouTube / X / TikTok 等 32+ サイトを自動認識</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/images/telepulse-map.jpg" alt="TelePulse OSS 概要図" /><br />
@@ -79,6 +79,8 @@
 
 ## 最近の更新
 
+- **UI 2.5 Quiet Luxury ＆ デュアルテーマ（`Silver Noir` / `Paper Zinc`）。** `Silver Noir` ダークシェル、`Paper Zinc` ライトシェル、システムテーマ追従、`Nordic Fjord` / `Obsidian Pine` ミネラルアクセント、高コントラスト反転 CTA、リキッドガラス `TransferQueueDrawer`、ポインター追従スペキュラ縁（モーション低減／透明度低減対応・rAF 制御）、プライバシーモード＆ボスキー（`Alt+Q`）を搭載しました。
+- **暗号化マルチアカウント Telegram 保管庫とプラットフォーム別 Cookies 分離。** DPAPI 保護のマルチアカウントスロットとワンクリック切替、エポック単位のキャッシュ／キャンセル／進捗分離、サニタイズ済みブラウザ Profile 対応（`--cookies-from-browser BROWSER:PROFILE`）、fail-closed なプラットフォーム別 `cookies.txt` 分離、**32+** サイト対応を追加しました（Web 形式は上限 1080p・1 日異なる動画 2 本の制限を維持）。
 - **ドラッグ移動対応のスニッファーとアスペクト比追従フローティング再生。** グループ動画スニッファー（`ChatBrowserModal`）と内蔵プレーヤー（`StreamPlayer`）を非ブロッキングの自由移動・リサイズ可能な浮動ウィンドウへ刷新し、動画本来の縦横比に合わせた自動リサイズ、常時表示シークバー、確実な閉じる／折りたたみ操作に対応しました。
 - **Telegram `?comment=` 解析・MTProto 自動復旧・非同期マスク済み診断ログ。** `?comment=` / `?single` スレッド解析、`SenderPoolRunner` 切断時の自動再接続、オフライン時のローカルスラブ再生、厳格な再開マニフェスト検証、および秘匿情報を自動マスクする有界非同期診断ログ（`diag_log`）を実装しました。
 - **解決済みセットの一括ダウンロードとメディア削除 UX。** 複数解決結果の一括ダウンロードを追加し、カード・インスペクター・バッチバーに右クリックメニュー、削除ボタン、`Delete` キー削除（関連タスクのキャンセルと後処理付き）を実装しました。

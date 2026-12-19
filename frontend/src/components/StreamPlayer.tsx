@@ -16,12 +16,15 @@ import {
   Volume2,
   VolumeX,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react'
 import { Button, Chip, IconButton, Tooltip } from '@/components/ui'
 import { backend } from '@/lib/backend'
 import { clampRectToViewport, focusFloatingPanel, getActiveFloatingPanel, useFloatingZ } from '@/lib/floating'
 import { formatBytes, formatClock, formatSpeed } from '@/lib/format'
-import { PlatformGlyph, platformById } from '@/lib/platforms'
+import { PlatformGlyph } from '@/lib/platforms'
+import { maskPrivacyTitle } from '@/lib/privacy'
 import { clamp, cn, isTypingTarget } from '@/lib/utils'
 import { filePath, useAppStore, useTaskFor } from '@/store'
 import type { MediaItem } from '@/types'
@@ -112,6 +115,7 @@ function StreamPlayerInner({
   const task = useTaskFor(media.id)
   const localFile = task?.localPath || media.localPath
   const isLocalReady = task?.status === 'done' || !!media.localPath
+  const isImage = media.mediaKind === 'image'
   const floatingZ = useFloatingZ('stream-pip')
 
   const [viewport, setViewport] = useState(() => ({
@@ -137,6 +141,13 @@ function StreamPlayerInner({
   const [rate, setRate] = useState(1)
   const [seeking, setSeeking] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
+
+  const [imgZoom, setImgZoom] = useState(1)
+  const [imgRotate, setImgRotate] = useState(0)
+  const [imgPan, setImgPan] = useState({ x: 0, y: 0 })
+  const [imgHover, setImgHover] = useState(false)
+  const imgPanDragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null)
+  const imgStageRef = useRef<HTMLDivElement>(null)
 
   const videoRef = useRef<HTMLVideoElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
@@ -197,15 +208,50 @@ function StreamPlayerInner({
   }, [media.id, retrySeq])
 
   useEffect(() => {
+    const el = imgStageRef.current
+    if (!el || !isImage) return
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const delta = e.deltaY < 0 ? 0.15 : -0.15
+      setImgZoom((z) => {
+        const next = clamp(Number((z + delta).toFixed(2)), 0.25, 5)
+        if (next <= 1) setImgPan({ x: 0, y: 0 })
+        return next
+      })
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [isImage, loading, errorMsg])
+
+  useEffect(() => {
     const v = videoRef.current
-    if (!v || !streamUrl) return
+    if (!v || !streamUrl || isImage) return
     v.src = streamUrl
     v.volume = volume
     v.muted = muted
     v.playbackRate = rate
     void v.play().catch(() => {})
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [streamUrl])
+  }, [streamUrl, isImage])
+
+  useEffect(() => {
+    const onBossHide = () => {
+      const v = videoRef.current
+      if (v) {
+        try {
+          v.pause()
+          v.muted = true
+        } catch {}
+      }
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {})
+      }
+      setMuted(true)
+      setPlaying(false)
+    }
+    window.addEventListener('telepulse:boss-hide', onBossHide)
+    return () => window.removeEventListener('telepulse:boss-hide', onBossHide)
+  }, [])
 
   useEffect(() => {
     const v = videoRef.current
@@ -240,6 +286,30 @@ function StreamPlayerInner({
     }
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return
+      if (isImage) {
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault()
+          setImgZoom((z) => clamp(Number((z + 0.2).toFixed(2)), 0.25, 5))
+        } else if (e.key === '-') {
+          e.preventDefault()
+          setImgZoom((z) => clamp(Number((z - 0.2).toFixed(2)), 0.25, 5))
+        } else if (e.key === '0') {
+          e.preventDefault()
+          setImgZoom(1)
+          setImgPan({ x: 0, y: 0 })
+        } else if (e.key === 'r' || e.key === 'R') {
+          setImgRotate((r) => (r + 90) % 360)
+        } else if (e.key === 'f' || e.key === 'F') {
+          void toggleFullscreen()
+        } else if (e.key === 'Escape') {
+          if (document.fullscreenElement) {
+            void document.exitFullscreen()
+          } else {
+            s.closeStream()
+          }
+        }
+        return
+      }
       if (e.code === 'Space') {
         e.preventDefault()
         togglePlay()
@@ -337,6 +407,11 @@ function StreamPlayerInner({
   )
 
   const isDesktopPip = pip && !s.isMobileLayout
+  const isHeif = /\.(heic|heif)$/i.test(media.fileName) || /^heic|heif$/i.test(media.codec || '')
+  const imgBlurred = s.privacyMode && !(s.privacyHoverPeek && imgHover)
+  const rotatedRightAngle = imgRotate % 180 !== 0
+  const effectiveStageH = fullscreen ? Math.max(240, viewport.vh - 140) : pip ? pipStageH : cinemaStageH
+  const effectiveStageW = fullscreen ? Math.max(320, viewport.vw - 48) : pip ? clampedPip.w - 16 : cinemaBoxW - 16
 
   const beginPipInteraction = (mode: 'drag' | 'resize', e: ReactPointerEvent<HTMLElement>) => {
     if (!isDesktopPip || e.button !== 0) return
@@ -397,7 +472,7 @@ function StreamPlayerInner({
           ? s.isMobileLayout
             ? 'fixed right-3 left-3 bottom-[calc(64px+env(safe-area-inset-bottom,0px))] z-[140] animate-pop-in'
             : 'fixed animate-pop-in'
-          : 'fixed inset-x-0 top-10 bottom-0 z-[140] flex items-center justify-center bg-black/82 p-3 sm:p-4 animate-fade-in',
+          : 'fixed inset-x-0 top-11 bottom-0 z-[140] flex items-center justify-center bg-black/82 p-3 sm:p-4 animate-fade-in',
       )}
       style={
         isDesktopPip
@@ -411,7 +486,7 @@ function StreamPlayerInner({
       <div
         ref={boxRef}
         className={cn(
-          'relative flex max-h-full flex-col overflow-hidden border border-line-strong bg-[#0e1015] shadow-[0_28px_80px_rgb(0_0_0/0.85)]',
+          'relative flex max-h-full flex-col overflow-hidden border border-line-strong bg-surface shadow-[0_28px_80px_rgb(0_0_0/0.55)]',
           pip ? 'w-full rounded-xl' : 'rounded-2xl',
         )}
         style={!pip && !fullscreen ? { width: cinemaBoxW, maxHeight: '100%' } : undefined}
@@ -436,11 +511,11 @@ function StreamPlayerInner({
           {isDesktopPip && <GripHorizontal size={14} className="shrink-0 text-fg-3" />}
           <PlatformGlyph id={media.platform} size={pip ? 14 : 16} />
           <span className={cn('min-w-0 flex-1 truncate font-medium text-fg', pip ? 'text-xs' : 'text-body')}>
-            {media.title}
+            {maskPrivacyTitle(media.title, s.privacyMode, isImage ? 'image' : 'video')}
           </span>
           {!pip && (
             <Chip tone={isLocalReady ? 'ok' : 'accent'} size="xs">
-              {modeBadge}
+              {isImage ? (isLocalReady ? '本地原图' : '高清原图预览') : modeBadge}
             </Chip>
           )}
           {!pip && task?.status === 'downloading' && (
@@ -450,11 +525,11 @@ function StreamPlayerInner({
           )}
           <div className="flex shrink-0 items-center gap-1" onPointerDown={(e) => e.stopPropagation()}>
             {!pip && (
-              <Tooltip label="用外部播放器打开">
+              <Tooltip label={isImage ? '用系统查看器/浏览器打开' : '用外部播放器打开'}>
                 <IconButton
                   size="sm"
                   icon={MonitorPlay}
-                  label="用外部播放器打开"
+                  label={isImage ? '用系统查看器/浏览器打开' : '用外部播放器打开'}
                   onClick={() => s.playMedia(media, 'external')}
                 />
               </Tooltip>
@@ -470,12 +545,200 @@ function StreamPlayerInner({
             <IconButton
               size="sm"
               icon={X}
-              label="关闭播放器 (Esc)"
+              label="关闭预览 (Esc)"
               onClick={s.closeStream}
               className="text-fg-2 hover:!bg-bad/20 hover:!text-bad"
             />
           </div>
         </div>
+
+        {isImage ? (
+          <>
+            <div
+              ref={imgStageRef}
+              onMouseEnter={() => setImgHover(true)}
+              onMouseLeave={() => setImgHover(false)}
+              className={cn(
+                'relative w-full overflow-hidden bg-[#090a0d] select-none',
+                fullscreen ? 'min-h-0 flex-1' : 'shrink-0',
+                imgZoom > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in',
+              )}
+              style={fullscreen ? undefined : { height: pip ? pipStageH : cinemaStageH }}
+              onDoubleClick={() => {
+                if (imgZoom !== 1) {
+                  setImgZoom(1)
+                  setImgPan({ x: 0, y: 0 })
+                } else {
+                  setImgZoom(2)
+                }
+              }}
+              onPointerDown={(e) => {
+                if (e.button !== 0 || imgZoom <= 1) return
+                e.currentTarget.setPointerCapture(e.pointerId)
+                imgPanDragRef.current = {
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  baseX: imgPan.x,
+                  baseY: imgPan.y,
+                }
+              }}
+              onPointerMove={(e) => {
+                const drag = imgPanDragRef.current
+                if (!drag) return
+                setImgPan({
+                  x: drag.baseX + (e.clientX - drag.startX),
+                  y: drag.baseY + (e.clientY - drag.startY),
+                })
+              }}
+              onPointerUp={(e) => {
+                imgPanDragRef.current = null
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId)
+                }
+              }}
+              onPointerCancel={() => {
+                imgPanDragRef.current = null
+              }}
+            >
+              <div className="flex h-full w-full items-center justify-center p-2">
+                <img
+                  src={streamUrl || media.loopbackStreamUrl || media.thumb}
+                  alt={maskPrivacyTitle(media.title, s.privacyMode, 'image')}
+                  draggable={false}
+                  onLoad={(e) => {
+                    const im = e.currentTarget
+                    if (im.naturalWidth > 0 && im.naturalHeight > 0) {
+                      setVideoAspect(clamp(im.naturalWidth / im.naturalHeight, 0.42, 2.6))
+                    }
+                  }}
+                  onError={() => {
+                    if (streamUrl) {
+                      setErrorMsg(
+                        isHeif
+                          ? 'WebView2 暂未安装 HEVC/HEIF 系统解码扩展，暂无法直接在内置窗口渲染，可用系统默认看图工具打开。'
+                          : '原图流加载受限，可尝试重试或下载原图到本地查看。',
+                      )
+                    }
+                  }}
+                  style={{
+                    transform: `translate(${imgPan.x}px, ${imgPan.y}px) scale(${imgZoom}) rotate(${imgRotate}deg)`,
+                    ...(rotatedRightAngle
+                      ? {
+                          maxWidth: `${Math.max(120, effectiveStageH - 16)}px`,
+                          maxHeight: `${Math.max(120, effectiveStageW - 16)}px`,
+                        }
+                      : {}),
+                  }}
+                  className={cn(
+                    'max-h-full max-w-full object-contain transition-[transform,filter] duration-100 ease-out',
+                    imgBlurred && 'blur-2xl brightness-90',
+                  )}
+                />
+              </div>
+
+              {loading && (
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/55 text-fg-2">
+                  <Loader2 size={22} className="animate-spin text-accent-fg" />
+                  <span className="text-xs">正在加载高清原图…</span>
+                </div>
+              )}
+
+              {errorMsg && (
+                <div
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/80 px-6 text-center"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="max-w-[440px] text-body font-medium text-white">{errorMsg}</div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button size="sm" variant="secondary" icon={RotateCw} onClick={() => setRetrySeq((x) => x + 1)}>
+                      重试加载
+                    </Button>
+                    {(localFile || isHeif) && (
+                      <Button
+                        size="sm"
+                        variant={isHeif && localFile ? 'primary' : 'secondary'}
+                        icon={ExternalLink}
+                        onClick={() => (localFile ? s.openFile(media, localFile) : s.playMedia(media, 'external'))}
+                      >
+                        用系统应用打开
+                      </Button>
+                    )}
+                    {!task && (
+                      <Button size="sm" variant="primary" icon={Download} onClick={() => s.enqueue(media.id)}>
+                        保存原图
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className={cn('flex shrink-0 flex-wrap items-center gap-1.5 border-t border-line bg-panel', pip ? 'px-3 py-2' : 'px-4 py-2.5')}>
+              <IconButton
+                size="sm"
+                icon={ZoomOut}
+                label="缩小 (-)"
+                onClick={() =>
+                  setImgZoom((z) => {
+                    const next = clamp(Number((z - 0.25).toFixed(2)), 0.25, 5)
+                    if (next <= 1) setImgPan({ x: 0, y: 0 })
+                    return next
+                  })
+                }
+              />
+              <span className="w-11 text-center font-mono text-micro text-fg-2 tabular-nums">
+                {Math.round(imgZoom * 100)}%
+              </span>
+              <IconButton
+                size="sm"
+                icon={ZoomIn}
+                label="放大 (+)"
+                onClick={() => setImgZoom((z) => clamp(Number((z + 0.25).toFixed(2)), 0.25, 5))}
+              />
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setImgZoom(1)
+                  setImgRotate(0)
+                  setImgPan({ x: 0, y: 0 })
+                }}
+              >
+                适应
+              </Button>
+              <IconButton
+                size="sm"
+                icon={RotateCw}
+                label="旋转 90° (R)"
+                onClick={() => setImgRotate((r) => (r + 90) % 360)}
+              />
+              <span className="flex-1" />
+              {!task && !isLocalReady && (
+                <Button size="xs" variant="primary" icon={Download} onClick={() => s.enqueue(media.id)}>
+                  保存原图
+                </Button>
+              )}
+              {(task?.localPath || media.localPath) && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => s.reveal(task?.localPath || media.localPath || filePath(media, s.downloadDir))}
+                >
+                  文件夹
+                </Button>
+              )}
+              {!pip && (
+                <IconButton
+                  size="sm"
+                  icon={fullscreen ? Minimize2 : Maximize2}
+                  label="全屏 (F)"
+                  onClick={() => void toggleFullscreen()}
+                />
+              )}
+            </div>
+          </>
+        ) : (
+          <>
 
         {/* Video Stage (exact aspect ratio, never clips top/bottom controls) */}
         <div
@@ -729,6 +992,8 @@ function StreamPlayerInner({
             )}
           </div>
         </div>
+          </>
+        )}
 
         {isDesktopPip && (
           <div

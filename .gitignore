@@ -1,10 +1,13 @@
 # Rust build artifacts
 /target/
+/TelePulse-OSS.exe
 
 # Local Telegram & encrypted runtime data (NEVER commit)
 .telepulse_data/
 **/mtproto_session.json
 **/credentials.json
+**/.mtproto_session.json.sec.*
+**/.credentials.json.sec.*
 .tp_oss_vault/
 
 # Frontend dependencies and bundles

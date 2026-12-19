@@ -11,7 +11,7 @@ use axum::{
     Router,
 };
 use core_ports::proc_guard::{self, ChildTreeGuard};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
+use std::time::UNIX_EPOCH;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
@@ -33,10 +34,27 @@ pub struct RemoteProxyEntry {
     pub mime_type: String,
 }
 
+const MAX_REGISTERED_LOCAL_FILES: usize = 2048;
+
+#[derive(Clone, Debug)]
+struct RegisteredLocalFile {
+    path: PathBuf,
+    size_bytes: u64,
+    modified_ns: u128,
+}
+
+fn file_modified_ns(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
 #[derive(Clone)]
 struct LocalMediaState {
     token: String,
-    videos: Arc<RwLock<HashMap<String, PathBuf>>>,
+    videos: Arc<RwLock<HashMap<String, RegisteredLocalFile>>>,
     remotes: Arc<RwLock<HashMap<String, RemoteProxyEntry>>>,
     thumb_root: PathBuf,
 }
@@ -45,8 +63,9 @@ struct LocalMediaState {
 pub struct LocalMediaServer {
     addr: SocketAddr,
     token: String,
-    videos: Arc<RwLock<HashMap<String, PathBuf>>>,
+    videos: Arc<RwLock<HashMap<String, RegisteredLocalFile>>>,
     path_to_key: Arc<RwLock<HashMap<PathBuf, String>>>,
+    videos_order: Arc<RwLock<VecDeque<String>>>,
     remotes: Arc<RwLock<HashMap<String, RemoteProxyEntry>>>,
     thumb_root: PathBuf,
 }
@@ -57,6 +76,7 @@ impl LocalMediaServer {
         let token = generate_token()?;
         let videos = Arc::new(RwLock::new(HashMap::new()));
         let path_to_key = Arc::new(RwLock::new(HashMap::new()));
+        let videos_order = Arc::new(RwLock::new(VecDeque::new()));
         let remotes = Arc::new(RwLock::new(HashMap::new()));
 
         let state = LocalMediaState {
@@ -101,6 +121,7 @@ impl LocalMediaServer {
             token,
             videos,
             path_to_key,
+            videos_order,
             remotes,
             thumb_root,
         })
@@ -116,22 +137,90 @@ impl LocalMediaServer {
 
     /// 注册本地视频文件路径并返回仅本机进程内有效的 HTTP 206 流地址
     pub fn register_video(&self, path: PathBuf) -> String {
-        {
+        let meta = std::fs::metadata(&path).ok();
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_ns = meta.as_ref().map(file_modified_ns).unwrap_or(0);
+
+        let key = {
             let guard = self.path_to_key.read().expect("path_to_key lock");
-            if let Some(existing) = guard.get(&path) {
-                return format!("http://{}/local/{}/{}", self.addr, self.token, existing);
+            guard.get(&path).cloned()
+        }
+        .unwrap_or_else(|| format!("v_{}", stable_hash_hex(&path.to_string_lossy())));
+
+        {
+            let mut vids = self.videos.write().expect("videos lock");
+            vids.insert(
+                key.clone(),
+                RegisteredLocalFile {
+                    path: path.clone(),
+                    size_bytes,
+                    modified_ns,
+                },
+            );
+            let mut p2k = self.path_to_key.write().expect("path_to_key lock");
+            p2k.insert(path, key.clone());
+            let mut order = self.videos_order.write().expect("videos_order lock");
+            order.retain(|k| k != &key);
+            order.push_back(key.clone());
+            while order.len() > MAX_REGISTERED_LOCAL_FILES {
+                if let Some(evict_key) = order.pop_front() {
+                    if let Some(removed) = vids.remove(&evict_key) {
+                        p2k.remove(&removed.path);
+                    }
+                }
             }
         }
-        let key = format!("v_{}", stable_hash_hex(&path.to_string_lossy()));
-        self.videos
-            .write()
-            .expect("videos lock")
-            .insert(key.clone(), path.clone());
-        self.path_to_key
-            .write()
-            .expect("path_to_key lock")
-            .insert(path, key.clone());
         format!("http://{}/local/{}/{}", self.addr, self.token, key)
+    }
+
+    pub fn unregister_path(&self, path: &Path) {
+        let needle_canon = std::fs::canonicalize(path).ok();
+        let mut keys_to_remove = Vec::new();
+        {
+            let mut p2k = self.path_to_key.write().expect("path_to_key lock");
+            p2k.retain(|p, k| {
+                let is_match = p == path
+                    || needle_canon
+                        .as_ref()
+                        .is_some_and(|nc| p == nc || std::fs::canonicalize(p).ok().as_ref() == Some(nc));
+                if is_match {
+                    keys_to_remove.push(k.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !keys_to_remove.is_empty() {
+            let mut vids = self.videos.write().expect("videos lock");
+            let mut order = self.videos_order.write().expect("videos_order lock");
+            for k in &keys_to_remove {
+                vids.remove(k);
+                order.retain(|item| item != k);
+            }
+        }
+    }
+
+    pub fn unregister_missing_files(&self) {
+        let mut remove_keys = Vec::new();
+        {
+            let mut vids = self.videos.write().expect("videos lock");
+            let mut p2k = self.path_to_key.write().expect("path_to_key lock");
+            vids.retain(|k, reg| {
+                let valid = std::fs::metadata(&reg.path)
+                    .map(|m| m.is_file() && m.len() == reg.size_bytes && file_modified_ns(&m) == reg.modified_ns)
+                    .unwrap_or(false);
+                if !valid {
+                    p2k.remove(&reg.path);
+                    remove_keys.push(k.clone());
+                }
+                valid
+            });
+        }
+        if !remove_keys.is_empty() {
+            let mut order = self.videos_order.write().expect("videos_order lock");
+            order.retain(|k| !remove_keys.contains(k));
+        }
     }
 
     pub fn thumb_url(&self, bucket: &str, file_name: &str) -> String {
@@ -199,6 +288,11 @@ fn detect_mime(path: &Path) -> &'static str {
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
         Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        Some("avif") => "image/avif",
+        Some("heic") | Some("heif") => "image/heic",
+        Some("svg") => "image/svg+xml",
         _ => "application/octet-stream",
     }
 }
@@ -284,7 +378,7 @@ async fn handle_local_head(
             .body(Body::empty())
             .unwrap();
     }
-    let Some(path) = state
+    let Some(reg) = state
         .videos
         .read()
         .expect("videos lock")
@@ -293,15 +387,24 @@ async fn handle_local_head(
     else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .body(Body::empty())
             .unwrap();
     };
-    let Ok(meta) = tokio::fs::metadata(&path).await else {
+    let Ok(meta) = tokio::fs::metadata(&reg.path).await else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .body(Body::empty())
             .unwrap();
     };
+    if !meta.is_file() || meta.len() != reg.size_bytes || file_modified_ns(&meta) != reg.modified_ns {
+        return Response::builder()
+            .status(StatusCode::GONE)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::empty())
+            .unwrap();
+    }
 
     Response::builder()
         .status(StatusCode::OK)
@@ -310,7 +413,7 @@ async fn handle_local_head(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             "Content-Range, Accept-Ranges, Content-Length",
         )
-        .header(header::CONTENT_TYPE, detect_mime(&path))
+        .header(header::CONTENT_TYPE, detect_mime(&reg.path))
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, meta.len().to_string())
         .body(Body::empty())
@@ -328,7 +431,7 @@ async fn handle_local_get(
             .body(Body::empty())
             .unwrap();
     }
-    let Some(path) = state
+    let Some(reg) = state
         .videos
         .read()
         .expect("videos lock")
@@ -337,12 +440,14 @@ async fn handle_local_get(
     else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .body(Body::empty())
             .unwrap();
     };
-    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+    let Ok(mut file) = tokio::fs::File::open(&reg.path).await else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .body(Body::empty())
             .unwrap();
     };
@@ -352,8 +457,15 @@ async fn handle_local_get(
             .body(Body::empty())
             .unwrap();
     };
+    if !meta.is_file() || meta.len() != reg.size_bytes || file_modified_ns(&meta) != reg.modified_ns {
+        return Response::builder()
+            .status(StatusCode::GONE)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::empty())
+            .unwrap();
+    }
     let total = meta.len();
-    let mime = detect_mime(&path);
+    let mime = detect_mime(&reg.path);
 
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     if let Some(raw_range) = range_hdr {
@@ -1008,7 +1120,7 @@ pub async fn extract_cover_frame(input_path: &Path, cache_dir: &Path) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{cap_open_ended_local_range, parse_range, parse_range_with_kind};
+    use super::*;
 
     #[test]
     fn open_ended_local_range_is_capped_at_8mb_for_fast_deep_seeks() {
@@ -1030,7 +1142,6 @@ mod tests {
 
     #[test]
     fn upstream_proxy_range_verification_rejects_mismatched_206_and_downgrades_ignored_range() {
-        use axum::http::StatusCode;
         let (p, tot) = super::reconcile_upstream_proxy_response(
             Some((1024, 2047, 5000)),
             Some(5000),
@@ -1074,5 +1185,39 @@ mod tests {
             ),
             Err(StatusCode::RANGE_NOT_SATISFIABLE)
         );
+    }
+
+    #[tokio::test]
+    async fn local_server_rejects_replaced_file_and_supports_unregister() {
+        let dir = std::env::temp_dir().join(format!("tp_oss_local_media_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("sample.mp4");
+        std::fs::write(&f, b"0123456789").unwrap();
+
+        let srv = LocalMediaServer::spawn(dir.join("thumbs")).await.unwrap();
+        let url = srv.register_video(f.clone());
+        let key = url.rsplit('/').next().unwrap().to_string();
+
+        std::fs::write(&f, b"0123456789abcdef").unwrap();
+        let state = LocalMediaState {
+            token: srv.token.clone(),
+            videos: srv.videos.clone(),
+            remotes: srv.remotes.clone(),
+            thumb_root: srv.thumb_root.clone(),
+        };
+        let resp = handle_local_get(
+            AxumPath((srv.token.clone(), key.clone())),
+            HeaderMap::new(),
+            State(state.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::GONE);
+
+        srv.unregister_path(&f);
+        let resp2 = handle_local_head(AxumPath((srv.token.clone(), key)), State(state)).await;
+        assert_eq!(resp2.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

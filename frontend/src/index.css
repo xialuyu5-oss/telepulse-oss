@@ -12,41 +12,48 @@
   --text-title: 15px;
   --text-title--line-height: 22px;
 
-  /* Obsidian surfaces, darkest to lightest */
-  --color-canvas: #08090c;
-  --color-panel: #0d0f13;
-  --color-surface: #121419;
-  --color-raised: #181b21;
-  --color-hover: #1e2128;
-  --color-press: #262a33;
-  --color-line: rgb(255 255 255 / 0.065);
-  --color-line-strong: rgb(255 255 255 / 0.11);
+  /* Silver Noir (achromatic stone-zinc shell, darkest to lightest) */
+  --color-canvas: #0b0b0c;
+  --color-panel: #111113;
+  --color-surface: #161618;
+  --color-raised: #1c1c1f;
+  --color-hover: #222226;
+  --color-press: #2a2a2f;
+  --color-sunken: #070708;
+  --color-tint-1: rgb(250 250 250 / 0.035);
+  --color-tint-2: rgb(250 250 250 / 0.065);
+  --color-tint-3: rgb(250 250 250 / 0.11);
+  --color-line: rgb(250 250 250 / 0.085);
+  --color-line-strong: rgb(250 250 250 / 0.17);
 
   /* Text */
-  --color-fg: #eceef2;
-  --color-fg-2: #a6acb8;
-  --color-fg-3: #6e7480;
-  --color-fg-4: #474c56;
+  --color-fg: #f5f5f3;
+  --color-fg-2: #c4c5c1;
+  --color-fg-3: #8e9096;
+  --color-fg-4: #76787e;
 
-  /* Brand accent: Pulse Azure (single accent for every primary action) */
-  --color-accent: #3d8eff;
-  --color-accent-hi: #5ea2ff;
-  --color-accent-lo: #2a74e0;
-  --color-accent-fg: #8dbdff;
+  /* Quiet Luxury accents: Nordic Fjord mineral + ink-inverted primary CTA */
+  --color-accent: #6c96b4;
+  --color-accent-hi: #89afc9;
+  --color-accent-lo: #3a617e;
+  --color-accent-fg: #a3bed0;
+  --color-accent-btn: #f5f5f3;
+  --color-accent-btn-hi: #ffffff;
+  --color-accent-ink: #0b0b0c;
 
-  /* Semantic */
-  --color-ok: #3ccf91;
-  --color-warn: #f2b441;
-  --color-bad: #f2706b;
-  --color-guard: #ad97ff;
-  --color-proto: #d98bff;
+  /* Mineral semantics (Quiet Luxury 4-stop family) */
+  --color-ok: #78b39a;
+  --color-warn: #d8af72;
+  --color-bad: #d48279;
+  --color-guard: #b3a4c8;
+  --color-proto: #c59aa8;
 
   --animate-shimmer: shimmer 1.8s ease-in-out infinite;
   --animate-fade-in: fade-in 180ms ease-out both;
-  --animate-pop-in: pop-in 240ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
-  --animate-slide-up: slide-up 320ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
-  --animate-slide-down: slide-down 220ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
-  --animate-slide-in-right: slide-in-right 320ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
+  --animate-pop-in: pop-in 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-slide-up: slide-up 340ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-slide-down: slide-down 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-slide-in-right: slide-in-right 340ms cubic-bezier(0.16, 1, 0.3, 1) both;
   --animate-stripes: stripes 900ms linear infinite;
   --animate-sheen: sheen 2.4s ease-in-out infinite;
   --animate-breathe: breathe 1.6s ease-in-out infinite;
@@ -106,6 +113,80 @@
 }
 
 @layer base {
+  :root {
+    --ql-ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --ql-card-light: rgb(255 255 255 / 0.075);
+    --ql-card-edge: rgb(255 255 255 / 0.23);
+    --ql-grad-fjord: linear-gradient(110deg, #edf3f7 0%, #a3bed0 36%, #3a617e 68%, #0f1f2e 100%);
+    --ql-grad-sand: linear-gradient(110deg, #f6f1e9 0%, #dfd1bf 36%, #9d8c7a 68%, #2f2721 100%);
+    --ql-grad-pine: linear-gradient(110deg, #e8efea 0%, #8fa89b 36%, #1e4d45 68%, #0b1f1c 100%);
+    --ql-grad-amber: linear-gradient(110deg, #faf2e2 0%, #e4be82 36%, #a66332 68%, #2c170c 100%);
+    --ql-grad-silver: linear-gradient(110deg, #f5f5f3 0%, #c4c5c1 36%, #5a5c60 68%, #131416 100%);
+
+    --tp-glass-bar: #0b0b0c;
+    --tp-glass-drawer: rgb(17 17 19 / 0.88);
+    --tp-glass-popover: rgb(22 22 24 / 0.92);
+    --tp-glass-rim: rgb(255 255 255 / 0.11);
+    --tp-glass-border: rgb(255 255 255 / 0.09);
+    --tp-glass-shadow: -14px 18px 48px -12px rgb(0 0 0 / 0.52);
+    --tp-bar-shadow: none;
+    --tp-card-shadow: 0 10px 28px -14px rgb(0 0 0 / 0.45);
+    --tp-scrollbar: rgb(255 255 255 / 0.12);
+    --tp-dot-grid: rgb(255 255 255 / 0.045);
+    --tp-hatch: rgb(255 255 255 / 0.065);
+    --tp-range-track: rgb(255 255 255 / 0.12);
+  }
+
+  :root[data-theme='light'] {
+    --color-canvas: #fafafa;
+    --color-panel: #f3f3f4;
+    --color-surface: #ffffff;
+    --color-raised: #f7f7f8;
+    --color-hover: #ededef;
+    --color-press: #e4e4e7;
+    --color-sunken: #ebebee;
+    --color-tint-1: rgb(24 24 27 / 0.035);
+    --color-tint-2: rgb(24 24 27 / 0.065);
+    --color-tint-3: rgb(24 24 27 / 0.11);
+    --color-line: rgb(24 24 27 / 0.085);
+    --color-line-strong: rgb(24 24 27 / 0.17);
+
+    --color-fg: #18181b;
+    --color-fg-2: #45454b;
+    --color-fg-3: #6b6b72;
+    --color-fg-4: #71717a;
+
+    --color-accent: #3a617e;
+    --color-accent-hi: #487393;
+    --color-accent-lo: #27475f;
+    --color-accent-fg: #27475f;
+    --color-accent-btn: #18181b;
+    --color-accent-btn-hi: #27272a;
+    --color-accent-ink: #fafafa;
+
+    --color-ok: #1e4d45;
+    --color-warn: #8a5024;
+    --color-bad: #8f392c;
+    --color-guard: #5a486b;
+    --color-proto: #7e3546;
+
+    --ql-card-light: rgb(24 24 27 / 0.055);
+    --ql-card-edge: rgb(24 24 27 / 0.2);
+
+    --tp-glass-bar: #fafafa;
+    --tp-glass-drawer: rgb(255 255 255 / 0.90);
+    --tp-glass-popover: rgb(255 255 255 / 0.95);
+    --tp-glass-rim: rgb(255 255 255 / 0.94);
+    --tp-glass-border: rgb(24 24 27 / 0.09);
+    --tp-glass-shadow: -12px 18px 44px -12px rgb(34 38 81 / 0.16);
+    --tp-bar-shadow: none;
+    --tp-card-shadow: 0 12px 28px -16px rgb(34 38 81 / 0.18);
+    --tp-scrollbar: rgb(24 24 27 / 0.16);
+    --tp-dot-grid: rgb(24 24 27 / 0.05);
+    --tp-hatch: rgb(24 24 27 / 0.075);
+    --tp-range-track: rgb(24 24 27 / 0.12);
+  }
+
   html,
   body,
   #root {
@@ -119,33 +200,30 @@
     line-height: 20px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    transition: background-color 180ms ease, color 180ms ease;
   }
   ::selection {
-    background: rgb(61 142 255 / 0.35);
-    color: #fff;
+    background: rgb(163 190 208 / 0.28);
+    color: var(--color-fg);
   }
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgb(255 255 255 / 0.12) transparent;
+    scrollbar-color: var(--tp-scrollbar) transparent;
   }
   :focus-visible {
-    outline: 2px solid rgb(61 142 255 / 0.85);
+    outline: 1.5px solid var(--color-fg);
     outline-offset: 2px;
-  }
-  input:focus-visible,
-  textarea:focus-visible {
-    outline: none;
   }
   img {
     -webkit-user-drag: none;
   }
 }
 
-/* Diagonal hatch used for "cut" regions and removed duration */
+/* Diagonal hatch decorative background pattern */
 @utility hatch {
   background-image: repeating-linear-gradient(
     135deg,
-    rgb(255 255 255 / 0.065) 0 1.5px,
+    var(--tp-hatch) 0 1.5px,
     transparent 1.5px 7px
   );
 }
@@ -182,8 +260,84 @@
 }
 
 @utility dot-grid {
-  background-image: radial-gradient(rgb(255 255 255 / 0.06) 1px, transparent 1px);
+  background-image: radial-gradient(var(--tp-dot-grid) 1px, transparent 1px);
   background-size: 18px 18px;
+}
+
+/* Static top bars stay crisp & unblurred (True Liquid Glass rule: only floating layers blur) */
+@utility tp-glass-bar {
+  background: var(--tp-glass-bar);
+  border-color: var(--color-line);
+}
+
+@utility tp-glass-drawer {
+  background: var(--tp-glass-drawer);
+  border-color: var(--tp-glass-border);
+  backdrop-filter: blur(26px) saturate(145%);
+  -webkit-backdrop-filter: blur(26px) saturate(145%);
+  box-shadow:
+    inset 1px 1px 0 var(--tp-glass-rim),
+    var(--tp-glass-shadow);
+}
+
+@utility tp-glass-popover {
+  background: var(--tp-glass-popover);
+  border-color: var(--tp-glass-border);
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  box-shadow:
+    inset 1px 1px 0 var(--tp-glass-rim),
+    0 18px 44px -12px rgb(0 0 0 / 0.35);
+}
+
+@utility ql-card-light {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .ql-card-light {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    pointer-events: none;
+    border-radius: inherit;
+    opacity: 0;
+    transition: opacity 190ms var(--ql-ease);
+  }
+  .ql-card-light::before,
+  .ql-card-light::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+  }
+  .ql-card-light::before {
+    background: radial-gradient(
+      120px circle at var(--light-x, 50%) var(--light-y, 50%),
+      var(--ql-card-light),
+      transparent
+    );
+  }
+  .ql-card-light::after {
+    padding: 1px;
+    background: radial-gradient(
+      100px circle at var(--light-x, 50%) var(--light-y, 50%),
+      var(--ql-card-edge),
+      transparent
+    );
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    -webkit-mask-composite: xor;
+  }
+  [data-card-lit] > .ql-card-light {
+    opacity: 1;
+  }
+}
+
+@utility tp-card-shadow {
+  box-shadow: var(--tp-card-shadow);
 }
 
 @utility pt-safe {
@@ -208,28 +362,55 @@
       to right,
       var(--color-accent) 0,
       var(--color-accent) var(--p, 0%),
-      rgb(255 255 255 / 0.1) var(--p, 0%)
+      var(--tp-range-track) var(--p, 0%)
     );
     outline: none;
+  }
+  .range:focus-visible {
+    outline: 1.5px solid var(--color-fg);
+    outline-offset: 4px;
   }
   .range::-webkit-slider-thumb {
     appearance: none;
     width: 12px;
     height: 12px;
     border-radius: 999px;
-    background: #fff;
+    background: var(--color-fg);
     box-shadow:
-      0 0 0 3px rgb(61 142 255 / 0.35),
-      0 1px 3px rgb(0 0 0 / 0.5);
+      0 0 0 3px var(--color-tint-2),
+      0 1px 3px rgb(0 0 0 / 0.4);
   }
   .range::-moz-range-thumb {
     width: 12px;
     height: 12px;
     border: none;
     border-radius: 999px;
-    background: #fff;
+    background: var(--color-fg);
     box-shadow:
-      0 0 0 3px rgb(61 142 255 / 0.35),
-      0 1px 3px rgb(0 0 0 / 0.5);
+      0 0 0 3px var(--color-tint-2),
+      0 1px 3px rgb(0 0 0 / 0.4);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .ql-card-light {
+    display: none !important;
+  }
+  .tp-glass-bar,
+  .tp-glass-drawer,
+  .tp-glass-popover {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--color-surface) !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }
