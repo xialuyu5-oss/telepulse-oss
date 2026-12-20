@@ -601,6 +601,8 @@ pub struct LocalFileMeta {
     pub exists: bool,
     pub size_bytes: u64,
     pub modified_ms: u64,
+    #[serde(default)]
+    pub missing_confirmed: bool,
 }
 
 /// 批量检查本地文件是否存在及其大小/修改时间，供前端媒体列表同步与按大小/日期排序使用
@@ -608,18 +610,20 @@ pub fn check_local_files_meta(paths: &[String]) -> Vec<LocalFileMeta> {
     paths
         .iter()
         .map(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            #[cfg(target_os = "windows")]
+            let raw = raw.trim();
+            if raw.is_empty() {
                 return LocalFileMeta {
                     exists: false,
                     size_bytes: 0,
                     modified_ms: 0,
+                    missing_confirmed: true,
                 };
             }
             #[cfg(target_os = "windows")]
-            let path = normalize_windows_path(trimmed);
+            let path = normalize_windows_path(raw);
             #[cfg(not(target_os = "windows"))]
-            let path = PathBuf::from(trimmed);
+            let path = PathBuf::from(raw);
 
             match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
@@ -633,12 +637,26 @@ pub fn check_local_files_meta(paths: &[String]) -> Vec<LocalFileMeta> {
                         exists: true,
                         size_bytes: meta.len(),
                         modified_ms,
+                        missing_confirmed: false,
                     }
                 }
-                _ => LocalFileMeta {
+                Ok(_) => LocalFileMeta {
                     exists: false,
                     size_bytes: 0,
                     modified_ms: 0,
+                    missing_confirmed: true,
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocalFileMeta {
+                    exists: false,
+                    size_bytes: 0,
+                    modified_ms: 0,
+                    missing_confirmed: true,
+                },
+                Err(_) => LocalFileMeta {
+                    exists: false,
+                    size_bytes: 0,
+                    modified_ms: 0,
+                    missing_confirmed: false,
                 },
             }
         })
@@ -1354,6 +1372,9 @@ mod tests {
             "telepulse_next_meta_probe_{}.mp4",
             std::process::id()
         ));
+        // POSIX 文件名末尾的空格是路径的一部分。
+        #[cfg(not(target_os = "windows"))]
+        let tmp = tmp.with_extension("mp4 ");
         std::fs::write(&tmp, b"hello-video").unwrap();
         let tmp_str = tmp.to_string_lossy().to_string();
         let res1 = check_local_files_meta(&[
@@ -1363,14 +1384,18 @@ mod tests {
         ]);
         assert_eq!(res1.len(), 3);
         assert!(res1[0].exists);
+        assert!(!res1[0].missing_confirmed);
         assert_eq!(res1[0].size_bytes, 11);
         assert!(res1[0].modified_ms > 0);
         assert!(!res1[1].exists);
+        assert!(res1[1].missing_confirmed);
         assert!(!res1[2].exists);
+        assert!(res1[2].missing_confirmed);
 
         let _ = std::fs::remove_file(&tmp);
         let res2 = check_local_files_meta(&[tmp_str]);
         assert!(!res2[0].exists);
+        assert!(res2[0].missing_confirmed);
     }
 
     #[test]

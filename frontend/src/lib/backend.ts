@@ -113,6 +113,7 @@ export interface ImportedLocalMediaPayload {
   local_path: string
   cover_url: string | null
   owned_media_seq?: number
+  managed_copy?: boolean
 }
 
 export interface PersistedTask {
@@ -143,6 +144,7 @@ export interface BootstrapPayload {
   is_mobile: boolean
   ui_session_epoch?: number
   owned_media_seq?: number
+  managed_copy_ids?: string[]
   auth_state: RustAuthState
   home_dc: number
   saved_accounts?: SavedTelegramAccount[]
@@ -167,6 +169,17 @@ export interface LocalFileMeta {
   exists: boolean
   size_bytes: number
   modified_ms: number
+  /** When exists is false, only true confirms absence. Older backends may omit this flag. */
+  missing_confirmed?: boolean
+}
+
+export const isConfirmedMissing = (info?: LocalFileMeta) =>
+  info?.exists === false && info.missing_confirmed === true
+
+export interface RemoveMediaCacheOutcome {
+  /** Files and cache directories removed, not the number of successful media IDs. */
+  removed_count: number
+  failed_media_ids: string[]
 }
 
 export interface ProxyTestResult {
@@ -303,6 +316,7 @@ export function makeCoverDataUri(opts: {
 function inferPlatformId(d: RustMediaDescriptor): PlatformId {
   if (d.media_id.startsWith('local:')) return 'local'
   if (d.media_id.startsWith('direct:') || d.media_id.startsWith('hls:')) return 'direct'
+  if (d.media_id.startsWith('ext:tgweb_img:')) return 'telegram'
   if (d.media_id.startsWith('ext:')) {
     const seg = d.media_id.split(':')[1] as PlatformId | undefined
     if (seg) return seg
@@ -438,10 +452,10 @@ export const backend = {
   pickCookiesFile: (initial?: string) => invoke<string | null>('pick_cookies_file', { initial: initial ?? null }),
   pickLocalVideo: (initial?: string) => invoke<string | null>('pick_local_video_cmd', { initial: initial ?? null }),
   pickLocalVideos: (initial?: string) => invoke<string[]>('pick_local_videos_cmd', { initial: initial ?? null }),
-  checkLocalFilesMeta: (paths: string[]) =>
+  checkLocalFilesMeta: (paths: string[]): Promise<LocalFileMeta[]> =>
     isTauriEnv()
       ? invoke<LocalFileMeta[]>('check_local_files_meta_cmd', { paths })
-      : Promise.resolve(paths.map(() => ({ exists: true, size_bytes: 0, modified_ms: 0 }))),
+      : Promise.resolve(paths.map(() => ({ exists: true, size_bytes: 0, modified_ms: 0, missing_confirmed: false }))),
   importLocalVideoPath: (path: string) => invoke<ImportedLocalMediaPayload>('import_local_video_path_cmd', { path }),
   importLocalVideoBytes: (fileName: string, bytes: number[]) =>
     invoke<ImportedLocalMediaPayload>('import_local_video_bytes_cmd', { fileName, bytes }),
@@ -570,8 +584,8 @@ export const backend = {
   getCacheStats: () => invoke<CacheStatsPayload>('get_cache_stats_cmd'),
   clearAppCache: (includeIncompleteParts = true) =>
     invoke<CacheClearResult>('clear_app_cache_cmd', { includeIncompleteParts }),
-  removeMediaCache: (mediaIds: string[]) =>
-    invoke<number>('remove_media_cache_cmd', { mediaIds }),
+  removeMediaCache: (mediaIds: string[], deleteManagedCopies = false, forgetMissingManaged = false) =>
+    invoke<RemoveMediaCacheOutcome>('remove_media_cache_cmd', { mediaIds, deleteManagedCopies, forgetMissingManaged }),
   exportToPublicMedia: (path: string) =>
     invoke<string>('export_to_public_media_cmd', { path }),
 

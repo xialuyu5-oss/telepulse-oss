@@ -301,6 +301,8 @@ struct ImportedLocalMediaPayload {
     local_path: String,
     cover_url: Option<String>,
     owned_media_seq: u64,
+    #[serde(default)]
+    managed_copy: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -344,6 +346,8 @@ struct BootstrapPayload {
     is_mobile: bool,
     ui_session_epoch: u64,
     owned_media_seq: u64,
+    #[serde(default)]
+    managed_copy_ids: Vec<String>,
     auth_state: AuthState,
     home_dc: u8,
     saved_accounts: Vec<SavedTelegramAccount>,
@@ -751,6 +755,7 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
     let quota = state.daily_quota.snapshot();
 
     let owned_media_seq = state.owned_media.current_seq();
+    let managed_copy_ids = state.owned_media.managed_copy_media_ids();
 
     Ok(BootstrapPayload {
         edition: APP_EDITION.to_string(),
@@ -758,6 +763,7 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
         is_mobile: is_mobile_os(),
         ui_session_epoch,
         owned_media_seq,
+        managed_copy_ids,
         auth_state,
         home_dc,
         saved_accounts,
@@ -1124,6 +1130,7 @@ async fn build_imported_local_payload(
             local_path: path_str,
             cover_url: Some(playback_url),
             owned_media_seq: state.owned_media.current_seq(),
+            managed_copy: false,
         });
     }
 
@@ -1170,6 +1177,7 @@ async fn build_imported_local_payload(
         local_path: path_str,
         cover_url,
         owned_media_seq: state.owned_media.current_seq(),
+        managed_copy: false,
     })
 }
 
@@ -1271,6 +1279,9 @@ async fn import_local_video_bytes_cmd(
     match build_imported_local_payload(&state, &final_dest).await {
         Ok(mut payload) => {
             payload.owned_media_seq = seq;
+            payload.managed_copy = state
+                .owned_media
+                .is_managed_copy(payload.descriptor.media_id.as_str());
             Ok(payload)
         }
         Err(e) => {
@@ -1493,6 +1504,9 @@ async fn finish_import_local_video_cmd(
     match build_imported_local_payload(&state, &final_dest).await {
         Ok(mut payload) => {
             payload.owned_media_seq = seq;
+            payload.managed_copy = state
+                .owned_media
+                .is_managed_copy(payload.descriptor.media_id.as_str());
             Ok(payload)
         }
         Err(e) => {
@@ -2222,28 +2236,50 @@ async fn clear_app_cache_cmd(
 #[tauri::command]
 async fn remove_media_cache_cmd(
     media_ids: Vec<String>,
+    delete_managed_copies: Option<bool>,
+    forget_missing_managed: Option<bool>,
     state: State<'_, Arc<AppState>>,
-) -> Result<usize, String> {
-    let thumb_root = state.media_server.thumb_root().to_path_buf();
+) -> Result<state::RemoveMediaCacheOutcome, String> {
+    let allow_managed = delete_managed_copies.unwrap_or(false);
     let state_arc = Arc::clone(&*state);
-    tokio::task::spawn_blocking(move || -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || -> Result<state::RemoveMediaCacheOutcome, String> {
         let _lifecycle = state_arc
             .file_lifecycle_lock
             .lock()
             .expect("file_lifecycle_lock");
         let _os_lifecycle = acquire_file_lifecycle_lock(&state_arc.data_dir)?;
 
-        // Fail-Closed：先凭跨进程锁更新 `owned_media.json` 并按规则删除受管副本，写盘/锁失败绝不悄然删文件（修复 R7 P1 #3 / N01）
-        let mut removed = state_arc.owned_media.remove_by_media_ids(&media_ids)?;
+        // 默认不删除受管副本，仅显式永久删除才尝试 remove_file，失败项保留登记供重试。
+        let forget_missing = forget_missing_managed.unwrap_or(false);
+        let mut outcome = state_arc.owned_media.remove_by_media_ids_detailed(
+            &media_ids,
+            allow_managed,
+            forget_missing,
+        )?;
+        if forget_missing {
+            return Ok(outcome);
+        }
+        let thumb_root = state_arc.media_server.thumb_root();
+        let failed_set: HashSet<&str> = outcome
+            .failed_media_ids
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
         for id in &media_ids {
+            if failed_set.contains(id.as_str()) {
+                continue;
+            }
+            if !allow_managed && state_arc.owned_media.is_managed_copy(id) {
+                continue;
+            }
             let bucket = media_bucket_key(id);
             let dir = thumb_root.join(bucket);
             if dir.is_dir() && std::fs::remove_dir_all(&dir).is_ok() {
-                removed += 1;
+                outcome.removed_count += 1;
             }
         }
         state_arc.media_server.unregister_missing_files();
-        Ok(removed)
+        Ok(outcome)
     })
     .await
     .map_err(|e| e.to_string())?

@@ -150,6 +150,12 @@ pub struct OwnedMediaRegistry {
     load_failed: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoveMediaCacheOutcome {
+    pub removed_count: usize,
+    pub failed_media_ids: Vec<String>,
+}
+
 impl OwnedMediaRegistry {
     pub fn load(data_dir: &Path) -> Self {
         let imports_dir = data_dir.join("imports");
@@ -374,47 +380,126 @@ impl OwnedMediaRegistry {
         false
     }
 
-    /// 按 `media_id` 安全移除条目（Fail-Closed，修复 R7 P1 #3 / N01）：
-    /// 若启动加载异常、获取文件锁超时、读取/写盘 `owned_media.json` 失败，一律立即返回 `Err(...)`，
-    /// 绝不跳过锁或在账本写盘前删除任何本地文件；仅在更新账本写盘成功后才删除 `app_managed_copy == true`
-    /// 且组件级父目录精确等于 `data_dir/imports` 的受管副本。
+    pub fn managed_copy_media_ids(&self) -> Vec<String> {
+        let guard = self.inner.lock().expect("owned_media lock");
+        guard
+            .entries
+            .iter()
+            .filter(|(_, r)| r.app_managed_copy)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn is_managed_copy(&self, media_id: &str) -> bool {
+        let guard = self.inner.lock().expect("owned_media lock");
+        guard
+            .entries
+            .get(media_id)
+            .is_some_and(|r| r.app_managed_copy)
+    }
+
+    /// 持锁读取账本后，仅在受管副本删除成功或确认已缺失时移除其登记，批量写盘一次。
     pub fn remove_by_media_ids(&self, media_ids: &[String]) -> Result<usize, String> {
+        self.remove_by_media_ids_with_policy(media_ids, true)
+    }
+
+    pub fn remove_by_media_ids_with_policy(
+        &self,
+        media_ids: &[String],
+        delete_managed_copies: bool,
+    ) -> Result<usize, String> {
+        self.remove_by_media_ids_detailed(media_ids, delete_managed_copies, false)
+            .map(|o| o.removed_count)
+    }
+
+    pub fn remove_by_media_ids_detailed(
+        &self,
+        media_ids: &[String],
+        delete_managed_copies: bool,
+        forget_missing_managed: bool,
+    ) -> Result<RemoveMediaCacheOutcome, String> {
         if self.load_failed {
             return Err("owned_media.json 启动加载失败，已拒绝破坏性删除媒体文件".into());
         }
         let mut guard = self.inner.lock().expect("owned_media lock");
         let _flock = lock_file_exclusive(&self.lock_path, Duration::from_secs(10))?;
-        let mut staged = load_ledger_json::<PersistedOwnedMedia>(&self.file_path)?
-            .unwrap_or_else(|| guard.clone());
+        let mut staged = match load_ledger_json::<PersistedOwnedMedia>(&self.file_path)? {
+            Some(disk) => disk,
+            None if guard.entries.is_empty() => PersistedOwnedMedia::default(),
+            None => {
+                return Err(
+                    "owned_media.json 磁盘账本缺失且内存非空，已拒绝破坏性删除受管媒体副本".into(),
+                );
+            }
+        };
+        let disk_max = staged
+            .entries
+            .values()
+            .map(|r| r.registered_at_seq)
+            .max()
+            .unwrap_or(0);
+        let mut seen = HashSet::new();
         let mut mutated = false;
-        let mut paths_to_delete = Vec::new();
+        let mut removed_count = 0usize;
+        let mut failed_media_ids = Vec::new();
 
         for id in media_ids {
-            if let Some(rec) = staged.entries.remove(id) {
-                mutated = true;
-                if rec.app_managed_copy {
-                    let p = PathBuf::from(&rec.path);
-                    if is_direct_file_in_dir(&p, &self.imports_dir) {
-                        paths_to_delete.push(p);
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(rec) = staged.entries.get(id) else {
+                continue;
+            };
+            if forget_missing_managed && !rec.app_managed_copy {
+                // 前端会移除所有未列为失败的记录，刷新时必须保留非受管项。
+                failed_media_ids.push(id.clone());
+                continue;
+            }
+            if rec.app_managed_copy {
+                if !delete_managed_copies && !forget_missing_managed {
+                    continue;
+                }
+                let p = PathBuf::from(&rec.path);
+                // 刷新只复核缺失，即使文件重新出现也不能删除。
+                if !forget_missing_managed && is_direct_file_in_dir(&p, &self.imports_dir) {
+                    match std::fs::remove_file(&p) {
+                        Ok(()) => removed_count += 1,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            failed_media_ids.push(id.clone());
+                            continue;
+                        }
+                    }
+                } else {
+                    let missing = p.parent() == Some(self.imports_dir.as_path())
+                        && !p.components().any(|c| c == std::path::Component::ParentDir)
+                        && matches!(
+                            std::fs::symlink_metadata(&p),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                        );
+                    if !missing {
+                        failed_media_ids.push(id.clone());
+                        continue;
                     }
                 }
             }
+            staged.entries.remove(id);
+            mutated = true;
         }
 
         if mutated {
             atomic_write_ledger_json(&self.file_path, &staged)?;
+            let next_seq = self.current_seq().max(disk_max).saturating_add(1);
+            self.seq.fetch_max(next_seq, Ordering::SeqCst);
         }
         *guard = staged;
         drop(_flock);
         drop(guard);
 
-        let mut removed_files = 0usize;
-        for p in paths_to_delete {
-            if std::fs::remove_file(&p).is_ok() {
-                removed_files += 1;
-            }
-        }
-        Ok(removed_files)
+        Ok(RemoveMediaCacheOutcome {
+            removed_count,
+            failed_media_ids,
+        })
     }
 
     #[allow(dead_code)]
@@ -909,6 +994,65 @@ mod tests {
     }
 
     #[test]
+    fn managed_removal_keeps_invalid_paths_and_forgets_only_confirmed_deletions() {
+        let dir = std::env::temp_dir().join(format!("tp_owned_remove_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let imports = dir.join("imports");
+        std::fs::create_dir(&imports).unwrap();
+        let present = imports.join("present.mp4");
+        std::fs::write(&present, b"copy").unwrap();
+        std::fs::create_dir(imports.join("directory")).unwrap();
+
+        // 模拟已登记后路径失效或账本中的路径越界。
+        let mut ledger = PersistedOwnedMedia::default();
+        for (id, path) in [
+            ("present", present.clone()),
+            ("missing", imports.join("missing.mp4")),
+            ("refresh", imports.join("refresh.mp4")),
+            ("outside", dir.join("missing.mp4")),
+            ("directory", imports.join("directory")),
+        ] {
+            ledger.entries.insert(
+                id.into(),
+                OwnedMediaRecord {
+                    media_id: id.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    app_managed_copy: true,
+                    active_in_library: true,
+                    created_at: 0,
+                    registered_at_seq: 1,
+                },
+            );
+        }
+        atomic_write_ledger_json(&dir.join("owned_media.json"), &ledger).unwrap();
+        let reg = OwnedMediaRegistry::load(&dir);
+        assert!(reg.is_managed_copy("missing"));
+        let refresh = ["present", "outside", "directory", "refresh"].map(String::from);
+        let outcome = reg
+            .remove_by_media_ids_detailed(&refresh, false, true)
+            .unwrap();
+        assert_eq!(outcome.removed_count, 0);
+        assert_eq!(outcome.failed_media_ids, ["present", "outside", "directory"]);
+        assert!(present.exists() && reg.is_managed_copy("present"));
+        assert!(!OwnedMediaRegistry::load(&dir).is_managed_copy("refresh"));
+
+        let ids = ["outside", "present", "directory", "outside", "missing"].map(String::from);
+        let outcome = reg.remove_by_media_ids_detailed(&ids, true, false).unwrap();
+        assert_eq!(outcome.removed_count, 1);
+        assert_eq!(outcome.failed_media_ids, ["outside", "directory"]);
+        assert!(!present.exists());
+        assert_eq!(reg.current_seq(), 3);
+        let reloaded = OwnedMediaRegistry::load(&dir);
+        for registry in [&reg, &reloaded] {
+            assert!(registry.is_managed_copy("outside"));
+            assert!(registry.is_managed_copy("directory"));
+            assert!(!registry.is_managed_copy("missing"));
+            assert!(!registry.is_managed_copy("present"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn exclusive_import_and_owned_registry_protect_user_originals_and_concurrent_copies() {
         let dir = std::env::temp_dir().join(format!("tp_owned_reg_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -937,6 +1081,21 @@ mod tests {
         reg.register_media("local:copy_a", &p1, true).unwrap();
         reg.register_media("local:orig_u", &user_orig, false).unwrap();
 
+        let preserved_removed = reg
+            .remove_by_media_ids_with_policy(
+                &["local:copy_a".to_string(), "local:orig_u".to_string()],
+                false,
+            )
+            .unwrap();
+        assert_eq!(preserved_removed, 0);
+        assert!(p1.exists(), "managed copy MUST survive when delete_managed_copies=false");
+        assert!(
+            reg.managed_copy_media_ids().contains(&"local:copy_a".to_string()),
+            "managed copy entry MUST remain registered when delete_managed_copies=false"
+        );
+        assert!(user_orig.exists(), "user original MUST survive");
+
+        reg.register_media("local:orig_u", &user_orig, false).unwrap();
         let removed = reg
             .remove_by_media_ids(&["local:copy_a".to_string(), "local:orig_u".to_string()])
             .unwrap();

@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react'
 import { DialogHost } from '@/components/DialogHost'
+import { HistoryDrawer } from '@/components/HistoryDrawer'
 import { MobileTabBar } from '@/components/MobileTabBar'
 import { MobileTopBar } from '@/components/MobileTopBar'
 import { Sidebar } from '@/components/Sidebar'
@@ -82,6 +83,7 @@ function Shell() {
         </Suspense>
       )}
       {s.queueDrawerOpen && <TransferQueueDrawer />}
+      {s.historyDrawerOpen && <HistoryDrawer />}
       <DialogHost />
       <Toasts />
     </div>

@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from 'react'
-import { ArrowDownToLine, Check, ChevronDown, Eye, EyeOff, Globe, LogOut, Minus, Monitor, Moon, Network, Plus, RefreshCw, Shield, ShieldCheck, ShieldOff, Square, Sun, UserRound, X } from 'lucide-react'
+import { ArrowDownToLine, Check, ChevronDown, Eye, EyeOff, Globe, History, LogOut, Minus, Monitor, Moon, Network, Plus, RefreshCw, Shield, ShieldCheck, ShieldOff, Square, Sun, UserRound, X } from 'lucide-react'
 import { Avatar, Dropdown, MenuItem, MenuLabel, MenuSeparator, StatusDot } from '@/components/ui'
 import { backend, proxyConfigToUrl } from '@/lib/backend'
 import { LOCALE_OPTIONS, normalizeLocale, useI18n } from '@/lib/i18n'
@@ -10,7 +10,10 @@ import { useActiveTaskCount, useAppStore } from '@/store'
 
 export const TitleBar = memo(function TitleBar() {
   const s = useAppStore()
+  const { t } = useI18n()
   const activeCount = useActiveTaskCount()
+  const showHistoryCount = !s.privacyMode && (s.historyDrawerOpen || (s.view === 'workbench' && s.workbenchScope === 'history'))
+  const historyCount = showHistoryCount ? s.historyMediaIds.length : 0
   const rawHotkey = (s.settings.boss_hotkey || '').trim()
   const hotkeyHint = !rawHotkey || rawHotkey === 'none' ? '点击立即隐藏' : rawHotkey
   const isWindows = !s.platformOs || s.platformOs === 'windows'
@@ -60,6 +63,24 @@ export const TitleBar = memo(function TitleBar() {
         >
           <ShieldOff size={13} />
           <span className="hidden sm:inline">隐藏</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => s.setHistoryDrawerOpen(!s.historyDrawerOpen)}
+          title={t('titlebar.historyTooltip')}
+          aria-pressed={s.historyDrawerOpen}
+          className={cn(
+            'flex h-7 shrink-0 items-center gap-1 rounded-lg border px-1.5 text-micro whitespace-nowrap transition-colors',
+            s.historyDrawerOpen
+              ? 'border-line-strong bg-tint-2 text-fg'
+              : 'border-transparent text-fg-3 hover:bg-tint-2 hover:text-fg',
+          )}
+        >
+          <History size={13} />
+          <span className="hidden md:inline">{t('titlebar.history')}</span>
+          {historyCount > 0 && (
+            <span className="font-mono text-[10px] text-fg-3 tabular-nums">{historyCount}</span>
+          )}
         </button>
         <button
           type="button"

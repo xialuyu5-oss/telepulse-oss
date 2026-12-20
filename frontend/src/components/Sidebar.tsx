@@ -1,9 +1,19 @@
-import { memo, useMemo, type ReactNode } from 'react'
-import { ArrowDownToLine, Bookmark, LayoutGrid, Megaphone, MessageCircle, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Settings, Users, type LucideIcon } from 'lucide-react'
+import { memo, useMemo, useState, type ReactNode } from 'react'
+import { ArrowDownToLine, Bookmark, ChevronDown, ChevronRight, Globe, LayoutGrid, Megaphone, MessageCircle, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Settings, Users, Wifi, type LucideIcon } from 'lucide-react'
 import { IconButton, Progress, SectionLabel, Sparkline, StatusDot, Tooltip } from '@/components/ui'
 import { useMedia } from '@/lib/hooks'
 import { useI18n } from '@/lib/i18n'
-import { LIVE_PLATFORMS, PlatformGlyph, platformDisplayName } from '@/lib/platforms'
+import {
+  DOMESTIC_EXTERNAL_LIVE,
+  FEATURED_DOMESTIC_IDS,
+  FEATURED_OVERSEAS_IDS,
+  isDomesticExternalPlatform,
+  isOverseasExternalPlatform,
+  LIVE_PLATFORMS,
+  OVERSEAS_EXTERNAL_LIVE,
+  PlatformGlyph,
+  platformDisplayName,
+} from '@/lib/platforms'
 import { maskPrivacySource } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { useActiveTaskCount, useAppStore, useTasks } from '@/store'
@@ -23,18 +33,23 @@ export const Sidebar = memo(function Sidebar() {
   const mediaWide = useMedia('(min-width: 1180px)')
   const wide = mediaWide && !s.sidebarCollapsed
   const badge = useActiveTaskCount()
+  const [domesticCollapsed, setDomesticCollapsed] = useState(false)
+  const [overseasCollapsed, setOverseasCollapsed] = useState(false)
+
+  const activeScopeIds = s.workbenchScope === 'history' ? s.historyMediaIds : s.currentMediaIds
+  const showCounts = s.workbenchScope !== 'history' || !s.privacyMode
 
   const savedCount = useMemo(
     () =>
-      s.mediaIds.reduce((n, id) => {
+      activeScopeIds.reduce((n, id) => {
         const m = s.mediaById[id]
         return m && m.platform === 'telegram' && m.source.kind === 'saved' ? n + 1 : n
       }, 0),
-    [s.mediaIds, s.mediaById],
+    [activeScopeIds, s.mediaById],
   )
   const sources = useMemo(() => {
     const map = new Map<string, { handle: string; name: string; kind: SourceKind; count: number }>()
-    for (const id of s.mediaIds) {
+    for (const id of activeScopeIds) {
       const m = s.mediaById[id]
       if (!m || m.platform !== 'telegram' || m.source.kind === 'saved') continue
       const cur = map.get(m.source.handle)
@@ -42,24 +57,38 @@ export const Sidebar = memo(function Sidebar() {
       else map.set(m.source.handle, { ...m.source, count: 1 })
     }
     return [...map.values()]
-  }, [s.mediaIds, s.mediaById])
+  }, [activeScopeIds, s.mediaById])
 
   const externalCounts = useMemo(() => {
     const map = new Map<PlatformId, number>()
-    for (const id of s.mediaIds) {
+    for (const id of activeScopeIds) {
       const m = s.mediaById[id]
       if (!m || m.platform === 'telegram') continue
       map.set(m.platform, (map.get(m.platform) ?? 0) + 1)
     }
     return map
-  }, [s.mediaIds, s.mediaById])
+  }, [activeScopeIds, s.mediaById])
 
-  const featuredExternal = LIVE_PLATFORMS.filter(
-    (p) =>
-      p.id !== 'telegram' &&
-      p.id !== 'web' &&
-      (externalCounts.has(p.id) || ['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'x', 'tiktok'].includes(p.id)),
+  const domesticPlatforms = useMemo(
+    () =>
+      DOMESTIC_EXTERNAL_LIVE.filter(
+        (p) => externalCounts.has(p.id) || FEATURED_DOMESTIC_IDS.includes(p.id),
+      ),
+    [externalCounts],
   )
+  const overseasPlatforms = useMemo(
+    () =>
+      OVERSEAS_EXTERNAL_LIVE.filter(
+        (p) => externalCounts.has(p.id) || FEATURED_OVERSEAS_IDS.includes(p.id),
+      ),
+    [externalCounts],
+  )
+  let domesticTotal = 0
+  let overseasTotal = 0
+  for (const [platform, count] of externalCounts) {
+    if (isDomesticExternalPlatform(platform)) domesticTotal += count
+    if (isOverseasExternalPlatform(platform)) overseasTotal += count
+  }
 
   return (
     <nav className={cn('flex shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-200', wide ? 'w-[224px]' : 'w-[68px]')}>
@@ -99,7 +128,18 @@ export const Sidebar = memo(function Sidebar() {
             >
               {t('sidebar.sources')}
             </SectionLabel>
-            <div className="flex h-8 items-center gap-2.5 rounded-lg px-2.5 text-body">
+            <button
+              type="button"
+              onClick={() => {
+                const fk = 'platform:telegram'
+                s.setSourceFilter(s.sourceFilter === fk ? null : fk)
+                s.navigate('workbench')
+              }}
+              className={cn(
+                'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body transition-colors',
+                s.sourceFilter === 'platform:telegram' ? 'bg-tint-2 text-fg' : 'hover:bg-tint-1',
+              )}
+            >
               <PlatformGlyph id="telegram" size={16} />
               <span className="flex-1 font-medium text-fg">Telegram</span>
               {s.account ? (
@@ -110,12 +150,12 @@ export const Sidebar = memo(function Sidebar() {
               ) : (
                 <span className="text-micro text-fg-3">{t('sidebar.notLoggedIn')}</span>
               )}
-            </div>
+            </button>
             <div className="ml-[17px] space-y-px border-l border-line pl-2">
               <SourceItem
                 icon={LayoutGrid}
                 label={t('sidebar.allVideos')}
-                count={s.mediaIds.length}
+                count={showCounts ? activeScopeIds.length : undefined}
                 active={!s.sourceFilter}
                 onClick={() => {
                   s.setSourceFilter(null)
@@ -125,7 +165,7 @@ export const Sidebar = memo(function Sidebar() {
               <SourceItem
                 icon={Bookmark}
                 label={t('sidebar.saved')}
-                count={savedCount}
+                count={showCounts ? savedCount : undefined}
                 active={s.sourceFilter === 'saved'}
                 onClick={() => {
                   s.setSourceFilter('saved')
@@ -151,7 +191,7 @@ export const Sidebar = memo(function Sidebar() {
                   icon={SOURCE_ICON[src.kind]}
                   label={maskPrivacySource(src.name, s.privacyMode)}
                   sub={s.privacyMode ? '•••' : src.handle}
-                  count={src.count}
+                  count={showCounts ? src.count : undefined}
                   active={s.sourceFilter === src.handle}
                   onClick={() => {
                     s.setSourceFilter(src.handle)
@@ -161,97 +201,274 @@ export const Sidebar = memo(function Sidebar() {
               ))}
             </div>
 
-            <SectionLabel
-              className="mt-5"
-              action={<IconButton size="xs" icon={Settings} label="多平台与 Cookie 设置" onClick={() => s.openSettings('accounts')} />}
-            >
-              {t('sidebar.platforms')}
-            </SectionLabel>
-            <div className="space-y-px">
-              {featuredExternal.map((p) => {
-                const cnt = externalCounts.get(p.id) ?? 0
-                const filterKey = `platform:${p.id}`
-                const active = s.sourceFilter === filterKey
-                return (
-                  <Tooltip key={p.id} label={`${p.name} · ${p.blurb}`} side="right" className="flex w-full">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        s.setSourceFilter(active ? null : filterKey)
-                        s.navigate('workbench')
-                      }}
-                      className={cn(
-                        'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body transition-colors',
-                        active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
-                      )}
-                    >
-                      <PlatformGlyph id={p.id} size={16} />
-                      <span className="min-w-0 flex-1 truncate">{platformDisplayName(p.id, locale)}</span>
-                      {cnt > 0 ? (
-                        <span className="min-w-4 text-right text-micro text-fg-3 tabular-nums">{cnt}</span>
-                      ) : (
-                        <span className="text-[10px] text-fg-3">{p.region === 'domestic' ? t('sidebar.domestic') : t('sidebar.overseas')}</span>
-                      )}
-                    </button>
-                  </Tooltip>
-                )
-              })}
-              {(externalCounts.get('web') ?? 0) > 0 && (
+            <div className="mt-5">
+              <div className="flex h-7 items-center gap-1 px-1">
                 <button
                   type="button"
                   onClick={() => {
-                    s.setSourceFilter(s.sourceFilter === 'platform:web' ? null : 'platform:web')
+                    s.setSourceFilter(s.sourceFilter === 'region:domestic' ? null : 'region:domestic')
                     s.navigate('workbench')
                   }}
                   className={cn(
-                    'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body transition-colors',
-                    s.sourceFilter === 'platform:web' ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
+                    'flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-micro font-medium transition-colors',
+                    s.sourceFilter === 'region:domestic' ? 'bg-tint-2 text-fg' : 'text-fg-3 hover:bg-tint-1 hover:text-fg-2',
                   )}
                 >
-                  <PlatformGlyph id="web" size={16} />
-                  <span className="min-w-0 flex-1 truncate">{platformDisplayName('web', locale)}</span>
-                  <span className="min-w-4 text-right text-micro text-fg-3 tabular-nums">{externalCounts.get('web')}</span>
+                  <span className="truncate">{t('sidebar.domesticPlatforms')}</span>
+                  <span className="shrink-0 rounded bg-ok/12 px-1 py-px text-[9.5px] font-medium text-ok">
+                    {t('sidebar.directTag')}
+                  </span>
+                  {showCounts && domesticTotal > 0 && (
+                    <span className={cn('ml-auto font-mono text-[10px] tabular-nums', s.sourceFilter === 'region:domestic' ? 'text-fg-2' : 'text-fg-3')}>
+                      {domesticTotal}
+                    </span>
+                  )}
                 </button>
+                <IconButton
+                  size="xs"
+                  icon={domesticCollapsed ? ChevronRight : ChevronDown}
+                  label={domesticCollapsed ? '展开国内平台' : '折叠国内平台'}
+                  onClick={() => setDomesticCollapsed((c) => !c)}
+                />
+              </div>
+              {!domesticCollapsed && (
+                <div className="mt-0.5 space-y-px">
+                  {domesticPlatforms.map((p) => {
+                    const cnt = externalCounts.get(p.id) ?? 0
+                    const filterKey = `platform:${p.id}`
+                    const active = s.sourceFilter === filterKey
+                    return (
+                      <Tooltip key={p.id} label={`${p.name} · ${p.blurb}`} side="right" className="flex w-full">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            s.setSourceFilter(active ? null : filterKey)
+                            s.navigate('workbench')
+                          }}
+                          className={cn(
+                            'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs transition-colors',
+                            active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
+                          )}
+                        >
+                          <PlatformGlyph id={p.id} size={15} />
+                          <span className="min-w-0 flex-1 truncate">{platformDisplayName(p.id, locale)}</span>
+                          {showCounts && cnt > 0 && (
+                            <span className="min-w-4 text-right font-mono text-micro text-fg-3 tabular-nums">{cnt}</span>
+                          )}
+                        </button>
+                      </Tooltip>
+                    )
+                  })}
+                </div>
               )}
-              <button
-                type="button"
-                onClick={() => s.openSettings('accounts')}
-                className="flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-left text-micro text-fg-3 transition-colors hover:bg-tint-1 hover:text-fg-2"
-              >
-                <span className={cn('h-1.5 w-1.5 rounded-full', s.multiPlatform.available ? 'bg-ok' : 'bg-warn')} />
-                <span className="truncate">
-                  {s.multiPlatform.available ? t('sidebar.engineReady', { count: LIVE_PLATFORMS.length - 1 }) : t('sidebar.engineSetup')}
-                </span>
-              </button>
+            </div>
+
+            <div className="mt-4">
+              <div className="flex h-7 items-center gap-1 px-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    s.setSourceFilter(s.sourceFilter === 'region:overseas' ? null : 'region:overseas')
+                    s.navigate('workbench')
+                  }}
+                  className={cn(
+                    'flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-micro font-medium transition-colors',
+                    s.sourceFilter === 'region:overseas' ? 'bg-tint-2 text-fg' : 'text-fg-3 hover:bg-tint-1 hover:text-fg-2',
+                  )}
+                >
+                  <span className="truncate">{t('sidebar.overseasPlatforms')}</span>
+                  <span className="shrink-0 rounded bg-accent/14 px-1 py-px text-[9.5px] font-medium text-accent-fg">
+                    {t('sidebar.proxyTag')}
+                  </span>
+                  {showCounts && overseasTotal > 0 && (
+                    <span className={cn('ml-auto font-mono text-[10px] tabular-nums', s.sourceFilter === 'region:overseas' ? 'text-fg-2' : 'text-fg-3')}>
+                      {overseasTotal}
+                    </span>
+                  )}
+                </button>
+                <IconButton size="xs" icon={Settings} label="多平台与 Cookie 设置" onClick={() => s.openSettings('accounts')} />
+                <IconButton
+                  size="xs"
+                  icon={overseasCollapsed ? ChevronRight : ChevronDown}
+                  label={overseasCollapsed ? '展开海外平台' : '折叠海外平台'}
+                  onClick={() => setOverseasCollapsed((c) => !c)}
+                />
+              </div>
+              {!overseasCollapsed && (
+                <div className="mt-0.5 space-y-px">
+                  {overseasPlatforms.map((p) => {
+                    const cnt = externalCounts.get(p.id) ?? 0
+                    const filterKey = `platform:${p.id}`
+                    const active = s.sourceFilter === filterKey
+                    return (
+                      <Tooltip key={p.id} label={`${p.name} · ${p.blurb}`} side="right" className="flex w-full">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            s.setSourceFilter(active ? null : filterKey)
+                            s.navigate('workbench')
+                          }}
+                          className={cn(
+                            'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs transition-colors',
+                            active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
+                          )}
+                        >
+                          <PlatformGlyph id={p.id} size={15} />
+                          <span className="min-w-0 flex-1 truncate">{platformDisplayName(p.id, locale)}</span>
+                          {showCounts && cnt > 0 && (
+                            <span className="min-w-4 text-right font-mono text-micro text-fg-3 tabular-nums">{cnt}</span>
+                          )}
+                        </button>
+                      </Tooltip>
+                    )
+                  })}
+                  {(externalCounts.get('web') ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        s.setSourceFilter(s.sourceFilter === 'platform:web' ? null : 'platform:web')
+                        s.navigate('workbench')
+                      }}
+                      className={cn(
+                        'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs transition-colors',
+                        s.sourceFilter === 'platform:web' ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
+                      )}
+                    >
+                      <PlatformGlyph id="web" size={15} />
+                      <span className="min-w-0 flex-1 truncate">{platformDisplayName('web', locale)}</span>
+                      {showCounts && <span className="min-w-4 text-right font-mono text-micro text-fg-3 tabular-nums">{externalCounts.get('web')}</span>}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => s.openSettings('accounts')}
+                    className="flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-left text-micro text-fg-3 transition-colors hover:bg-tint-1 hover:text-fg-2"
+                  >
+                    <span className={cn('h-1.5 w-1.5 rounded-full', s.multiPlatform.available ? 'bg-ok' : 'bg-warn')} />
+                    <span className="truncate">
+                      {s.multiPlatform.available ? t('sidebar.engineReady', { count: LIVE_PLATFORMS.length - 1 }) : t('sidebar.engineSetup')}
+                    </span>
+                  </button>
+                </div>
+              )}
             </div>
           </>
         ) : (
           <div className="flex flex-col items-center gap-1">
             <Tooltip label={s.account ? 'Telegram · Connected' : 'Telegram'} side="right">
-              <span className="flex h-9 w-9 items-center justify-center">
+              <button
+                type="button"
+                aria-label="Telegram"
+                aria-pressed={s.sourceFilter === 'platform:telegram'}
+                onClick={() => {
+                  const fk = 'platform:telegram'
+                  s.setSourceFilter(s.sourceFilter === fk ? null : fk)
+                  s.navigate('workbench')
+                }}
+                className={cn(
+                  'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
+                  s.sourceFilter === 'platform:telegram' && 'bg-tint-2',
+                )}
+              >
                 <PlatformGlyph id="telegram" size={18} />
-              </span>
+              </button>
             </Tooltip>
-            <IconButton size="lg" icon={Bookmark} label={t('sidebar.saved')} tooltipSide="right" active={s.sourceFilter === 'saved'} onClick={() => s.setSourceFilter('saved')} />
+            <IconButton
+              size="lg"
+              icon={Bookmark}
+              label={t('sidebar.saved')}
+              tooltipSide="right"
+              active={s.sourceFilter === 'saved'}
+              aria-pressed={s.sourceFilter === 'saved'}
+              onClick={() => {
+                s.setSourceFilter(s.sourceFilter === 'saved' ? null : 'saved')
+                s.navigate('workbench')
+              }}
+            />
             <div className="my-1 h-px w-6 bg-line" />
-            {featuredExternal.map((p) => (
-              <Tooltip key={p.id} label={`${p.name}`} side="right">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const fk = `platform:${p.id}`
-                    s.setSourceFilter(s.sourceFilter === fk ? null : fk)
-                    s.navigate('workbench')
-                  }}
-                  className={cn(
-                    'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
-                    s.sourceFilter === `platform:${p.id}` && 'bg-tint-2',
-                  )}
-                >
-                  <PlatformGlyph id={p.id} size={18} />
-                </button>
-              </Tooltip>
-            ))}
+            <Tooltip label={`${t('sidebar.domesticPlatforms')} · ${t('sidebar.directTag')}`} side="right">
+              <button
+                type="button"
+                aria-label={`${t('sidebar.domesticPlatforms')} (${t('sidebar.directTag')})`}
+                aria-pressed={s.sourceFilter === 'region:domestic'}
+                onClick={() => {
+                  s.setSourceFilter(s.sourceFilter === 'region:domestic' ? null : 'region:domestic')
+                  s.navigate('workbench')
+                }}
+                className={cn(
+                  'flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
+                  s.sourceFilter === 'region:domestic' ? 'bg-tint-2 text-ok' : 'text-fg-3 hover:text-fg-2',
+                )}
+              >
+                <Wifi size={15} />
+              </button>
+            </Tooltip>
+            {domesticPlatforms.map((p) => {
+              const fk = `platform:${p.id}`
+              const active = s.sourceFilter === fk
+              const label = platformDisplayName(p.id, locale)
+              return (
+                <Tooltip key={p.id} label={`${label} · ${t('sidebar.directTag')}`} side="right">
+                  <button
+                    type="button"
+                    aria-label={`${label} (${t('sidebar.directTag')})`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      s.setSourceFilter(active ? null : fk)
+                      s.navigate('workbench')
+                    }}
+                    className={cn(
+                      'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
+                      active && 'bg-tint-2',
+                    )}
+                  >
+                    <PlatformGlyph id={p.id} size={18} />
+                  </button>
+                </Tooltip>
+              )
+            })}
+            <div className="my-1 h-px w-6 bg-line" />
+            <Tooltip label={`${t('sidebar.overseasPlatforms')} · ${t('sidebar.proxyTag')}`} side="right">
+              <button
+                type="button"
+                aria-label={`${t('sidebar.overseasPlatforms')} (${t('sidebar.proxyTag')})`}
+                aria-pressed={s.sourceFilter === 'region:overseas'}
+                onClick={() => {
+                  s.setSourceFilter(s.sourceFilter === 'region:overseas' ? null : 'region:overseas')
+                  s.navigate('workbench')
+                }}
+                className={cn(
+                  'flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
+                  s.sourceFilter === 'region:overseas' ? 'bg-tint-2 text-accent-fg' : 'text-fg-3 hover:text-fg-2',
+                )}
+              >
+                <Globe size={15} />
+              </button>
+            </Tooltip>
+            {overseasPlatforms.map((p) => {
+              const fk = `platform:${p.id}`
+              const active = s.sourceFilter === fk
+              const label = platformDisplayName(p.id, locale)
+              return (
+                <Tooltip key={p.id} label={`${label} · ${t('sidebar.proxyTag')}`} side="right">
+                  <button
+                    type="button"
+                    aria-label={`${label} (${t('sidebar.proxyTag')})`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      s.setSourceFilter(active ? null : fk)
+                      s.navigate('workbench')
+                    }}
+                    className={cn(
+                      'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
+                      active && 'bg-tint-2',
+                    )}
+                  >
+                    <PlatformGlyph id={p.id} size={18} />
+                  </button>
+                </Tooltip>
+              )
+            })}
           </div>
         )}
       </div>
@@ -332,7 +549,7 @@ function SourceItem({
   icon: LucideIcon
   label: string
   sub?: string
-  count: number
+  count?: number
   active?: boolean
   onClick: () => void
   trailing?: ReactNode
@@ -354,7 +571,7 @@ function SourceItem({
         <span className="min-w-0 flex-1 truncate">{label}</span>
       </button>
       {trailing}
-      <span className="min-w-4 pr-1 text-right text-micro text-fg-3 tabular-nums">{count}</span>
+      {count !== undefined && <span className="min-w-4 pr-1 text-right text-micro text-fg-3 tabular-nums">{count}</span>}
     </div>
   )
 }
@@ -363,7 +580,7 @@ function TransferWidget({ wide }: { wide: boolean }) {
   const s = useAppStore()
   const { locale } = useI18n()
   const isZh = locale.startsWith('zh')
-  const tasks = useTasks()
+  const tasks = useTasks().filter((t) => !s.privacyMode && s.isMediaVisible(t.mediaId))
   const live = tasks.filter((t) => t.status === 'downloading')
   const pending = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued')
   const queued = pending.length - live.length

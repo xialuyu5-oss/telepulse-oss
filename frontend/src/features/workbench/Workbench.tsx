@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  Archive,
   ArrowDownWideNarrow,
   ArrowUpDown,
   ArrowUpNarrowWide,
   Check,
   CheckSquare,
+  CornerUpLeft,
   Download,
   Eye,
   FolderOpen,
   FolderUp,
+  History,
   Link2,
   Loader2,
   PanelRight,
@@ -25,10 +28,16 @@ import {
 import { StatusBanner } from '@/components/StatusBanner'
 import { Button, Dropdown, IconButton, MenuItem, Segmented } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { detectLinks, PlatformGlyph, platformDisplayName } from '@/lib/platforms'
+import {
+  detectLinks,
+  isDomesticExternalPlatform,
+  isOverseasExternalPlatform,
+  PlatformGlyph,
+  platformDisplayName,
+} from '@/lib/platforms'
 import { maskPrivacySource, maskPrivacyTitle } from '@/lib/privacy'
 import { cn, copyText, isTypingTarget } from '@/lib/utils'
-import { filePath, useAppStore } from '@/store'
+import { filePath, useAppStore, useTasks } from '@/store'
 import type { MediaItem, PlatformId, ResolvedBatch } from '@/types'
 import { EmptyState } from './EmptyState'
 import { Inspector } from './Inspector'
@@ -42,6 +51,20 @@ type SortDir = 'desc' | 'asc'
 export function Workbench() {
   const s = useAppStore()
   const { locale, t } = useI18n()
+  const tasks = useTasks()
+  const sessionTab = useRef<HTMLButtonElement>(null)
+  const historyTab = useRef<HTMLButtonElement>(null)
+  const inHistory = s.workbenchScope === 'history'
+  const privateHistory = inHistory && s.privacyMode
+  const showHistoryCounts = inHistory && !s.privacyMode
+  const activeScopeIds = inHistory ? s.historyMediaIds : s.currentMediaIds
+  const activeScopeSet = useMemo(() => new Set(activeScopeIds), [activeScopeIds])
+  const resumableInterruptedCount = useMemo(
+    () => showHistoryCounts
+      ? tasks.filter((tk) => activeScopeSet.has(tk.mediaId) && (tk.interrupted || tk.status === 'paused' || tk.status === 'failed')).length
+      : 0,
+    [tasks, showHistoryCounts, activeScopeSet],
+  )
   const sortLabels: Record<Sort, string> = {
     recent: t('wb.sortRecent'),
     date: t('wb.sortDate'),
@@ -56,6 +79,17 @@ export function Workbench() {
   const [batchSelected, setBatchSelected] = useState<Set<string>>(() => new Set())
   const [cardCtxMenu, setCardCtxMenu] = useState<{ mediaId: string; x: number; y: number } | null>(null)
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const clearSelection = () => {
+      setSelectMode(false)
+      setBatchSelected(new Set())
+      setCardCtxMenu(null)
+    }
+    clearSelection()
+    window.addEventListener('telepulse:boss-hide', clearSelection)
+    return () => window.removeEventListener('telepulse:boss-hide', clearSelection)
+  }, [s.workbenchScope])
 
   const toggleBatch = useCallback((id: string) => {
     setBatchSelected((prev) => {
@@ -73,15 +107,16 @@ export function Workbench() {
   // Ctrl+V pastes & parses; Delete removes selected video(s) when not typing or inside a modal.
   const actions = useRef(s)
   actions.current = s
-  const selectStateRef = useRef({ selectMode, batchSelected })
-  selectStateRef.current = { selectMode, batchSelected }
+  const selectStateRef = useRef({ selectMode, batchSelected, cardCtxMenu })
+  selectStateRef.current = { selectMode, batchSelected, cardCtxMenu }
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       if (!actions.current.settings.clipboard_watch) return
       if (
+        actions.current.mobileInspectorOpen ||
         isTypingTarget(e.target) ||
         document.querySelector('[role="dialog"]') ||
-        (e.target as HTMLElement | null)?.closest?.('[data-floating-panel]')
+        (e.target as HTMLElement | null)?.closest?.('[data-floating-panel], [data-shortcut-isolated]')
       ) {
         return
       }
@@ -94,22 +129,44 @@ export function Workbench() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Delete') return
       if (
+        actions.current.mobileInspectorOpen ||
         isTypingTarget(e.target) ||
         document.querySelector('[role="dialog"]') ||
-        (e.target as HTMLElement | null)?.closest?.('[data-floating-panel]')
+        (e.target as HTMLElement | null)?.closest?.('[data-floating-panel], [data-shortcut-isolated]')
       ) {
         return
       }
       const selState = selectStateRef.current
-      if (selState.selectMode && selState.batchSelected.size > 0) {
+      if (selState.cardCtxMenu) {
+        const ctxId = selState.cardCtxMenu.mediaId
         e.preventDefault()
-        actions.current.removeManyMedia([...selState.batchSelected])
-        setBatchSelected(new Set())
-        setSelectMode(false)
+        if (selState.selectMode && selState.batchSelected.has(ctxId) && selState.batchSelected.size > 0) {
+          const targets = [...selState.batchSelected].filter((id) => visibleIdsRef.current.has(id))
+          if (targets.length > 0) actions.current.removeManyMedia(targets)
+          setBatchSelected(new Set())
+          setSelectMode(false)
+        } else if (visibleIdsRef.current.has(ctxId) && actions.current.mediaById[ctxId]) {
+          actions.current.removeMedia(ctxId)
+        }
         setCardCtxMenu(null)
         return
       }
-      if (actions.current.selectedId && actions.current.mediaById[actions.current.selectedId]) {
+      if (selState.selectMode) {
+        const targets = [...selState.batchSelected].filter((id) => visibleIdsRef.current.has(id))
+        if (targets.length > 0) {
+          e.preventDefault()
+          actions.current.removeManyMedia(targets)
+          setBatchSelected(new Set())
+          setSelectMode(false)
+          setCardCtxMenu(null)
+        }
+        return
+      }
+      if (
+        actions.current.selectedId &&
+        visibleIdsRef.current.has(actions.current.selectedId) &&
+        actions.current.mediaById[actions.current.selectedId]
+      ) {
         e.preventDefault()
         actions.current.removeMedia(actions.current.selectedId)
         setCardCtxMenu(null)
@@ -123,23 +180,40 @@ export function Workbench() {
     }
   }, [])
 
-  const activeFilterBatch = useMemo(
-    () => (s.batchFilterId ? s.getBatchById(s.batchFilterId) : null),
-    [s.batchFilterId, s.mediaIds, s.mediaById],
+  const matchesSourceFilter = useCallback(
+    (m: MediaItem, sf: string | null) => {
+      if (!sf) return true
+      if (sf === 'saved') return m.source.kind === 'saved'
+      if (sf === 'region:domestic') return isDomesticExternalPlatform(m.platform)
+      if (sf === 'region:overseas') return isOverseasExternalPlatform(m.platform)
+      if (sf.startsWith('platform:')) return m.platform === sf.slice('platform:'.length)
+      return m.source.handle === sf
+    },
+    [],
   )
-  const shownBatch = activeFilterBatch ?? s.latestBatch
+
+  const activeFilterBatch = useMemo(() => {
+    if (!s.batchFilterId) return null
+    const b = s.getBatchById(s.batchFilterId)
+    if (!b) return null
+    const scoped = b.mediaIds.filter((id) => activeScopeSet.has(id))
+    return scoped.length >= 2 ? { ...b, mediaIds: scoped } : null
+  }, [s.batchFilterId, activeScopeSet, s.mediaById])
+
+  const shownBatch = useMemo(() => {
+    if (activeFilterBatch) return activeFilterBatch
+    if (!s.latestBatch) return null
+    const scoped = s.latestBatch.mediaIds.filter((id) => activeScopeSet.has(id))
+    return scoped.length >= 2 ? { ...s.latestBatch, mediaIds: scoped } : null
+  }, [activeFilterBatch, s.latestBatch, activeScopeSet])
 
   const items = useMemo(() => {
-    let list = s.mediaIds.map((id) => s.mediaById[id]).filter(Boolean)
+    let list = activeScopeIds.map((id) => s.mediaById[id]).filter(Boolean)
     if (activeFilterBatch) {
       const allow = new Set(activeFilterBatch.mediaIds)
       list = list.filter((m) => allow.has(m.id))
     }
-    if (s.sourceFilter === 'saved') list = list.filter((m) => m.source.kind === 'saved')
-    else if (s.sourceFilter?.startsWith('platform:')) {
-      const pid = s.sourceFilter.slice('platform:'.length)
-      list = list.filter((m) => m.platform === pid)
-    } else if (s.sourceFilter) list = list.filter((m) => m.source.handle === s.sourceFilter)
+    if (s.sourceFilter) list = list.filter((m) => matchesSourceFilter(m, s.sourceFilter))
     if (status !== 'all') {
       list = list.filter((m) => {
         if (status === 'image') return m.mediaKind === 'image'
@@ -178,20 +252,47 @@ export function Workbench() {
       })
     }
     return list
-  }, [s.mediaIds, s.mediaById, s.sourceFilter, activeFilterBatch, s.fileMetaById, status, sort, sortDir, s.tasksStructureKey])
+  }, [activeScopeIds, s.mediaById, s.sourceFilter, activeFilterBatch, s.fileMetaById, status, sort, sortDir, s.tasksStructureKey, matchesSourceFilter])
 
-  const empty = !s.mediaIds.length && !s.parsing
+  const offerHistorySearch = !inHistory && !!s.sourceFilter
+
+  const visibleIdSet = useMemo(() => new Set(items.map((x) => x.id)), [items])
+  const visibleIdsRef = useRef<Set<string>>(visibleIdSet)
+  visibleIdsRef.current = visibleIdSet
+  useEffect(() => {
+    setBatchSelected((prev) => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (visibleIdSet.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [visibleIdSet])
+
+  const isScopeEmpty = !activeScopeIds.length && !s.parsing
+  const empty = isScopeEmpty
   const matchedSource = s.sourceFilter
-    ? s.mediaIds.map((id) => s.mediaById[id]).find((m) => m && m.source.handle === s.sourceFilter)
+    ? activeScopeIds.map((id) => s.mediaById[id]).find((m) => m && m.source.handle === s.sourceFilter)
     : undefined
   const filterLabel =
     s.sourceFilter === 'saved'
       ? t('sidebar.saved')
-      : s.sourceFilter?.startsWith('platform:')
-        ? platformDisplayName(s.sourceFilter.slice('platform:'.length) as PlatformId, locale)
-        : s.sourceFilter
-          ? matchedSource?.source.name ?? s.sourceFilter
-          : null
+      : s.sourceFilter === 'region:domestic'
+        ? t('sidebar.domesticPlatforms')
+        : s.sourceFilter === 'region:overseas'
+          ? t('sidebar.overseasPlatforms')
+          : s.sourceFilter?.startsWith('platform:')
+            ? platformDisplayName(s.sourceFilter.slice('platform:'.length) as PlatformId, locale)
+            : s.sourceFilter
+              ? matchedSource
+                ? maskPrivacySource(matchedSource.source.name, s.privacyMode)
+                : s.privacyMode || s.workbenchScope === 'session'
+                  ? '已隐藏来源'
+                  : s.sourceFilter
+              : null
 
   return (
     <div className="flex min-w-0 flex-1 animate-fade-in">
@@ -209,18 +310,138 @@ export function Workbench() {
           </div>
         )}
 
+        <div className="relative flex flex-wrap items-center gap-2 px-3.5 pt-3.5 sm:px-7 sm:pt-4">
+          <div
+            role="tablist"
+            aria-label="工作台视图切换"
+            onKeyDown={(e) => {
+              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return
+              e.preventDefault()
+              const toHistory = e.key === 'End' || (e.key !== 'Home' && e.target === sessionTab.current)
+              s.setWorkbenchScope(toHistory ? 'history' : 'session')
+              const target = toHistory ? historyTab : sessionTab
+              target.current?.focus()
+            }}
+            className="inline-flex items-center gap-1 rounded-[10px] border border-line bg-panel p-0.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              ref={sessionTab}
+              aria-selected={!inHistory}
+              tabIndex={inHistory ? -1 : 0}
+              onClick={() => s.setWorkbenchScope('session')}
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-[7px] px-3 text-xs font-medium whitespace-nowrap transition-colors',
+                s.workbenchScope === 'session'
+                  ? 'bg-[var(--color-accent-btn)] text-[var(--color-accent-ink)]'
+                  : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
+              )}
+            >
+              <span>{t('wb.tabSession')}</span>
+              <span className="font-mono text-[10.5px] opacity-80 tabular-nums">{s.currentMediaIds.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              ref={historyTab}
+              aria-selected={inHistory}
+              tabIndex={inHistory ? 0 : -1}
+              onClick={() => s.setWorkbenchScope('history')}
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-[7px] px-3 text-xs font-medium whitespace-nowrap transition-colors',
+                s.workbenchScope === 'history'
+                  ? 'bg-[var(--color-accent-btn)] text-[var(--color-accent-ink)]'
+                  : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
+              )}
+            >
+              <span>{t('wb.tabHistory')}</span>
+              {showHistoryCounts && (
+                <span className="font-mono text-[10.5px] opacity-80 tabular-nums">{activeScopeIds.length}</span>
+              )}
+            </button>
+          </div>
+
+          {isScopeEmpty && filterLabel && (
+            <span className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent/12 pr-1 pl-2 text-micro font-medium text-accent-fg">
+              {filterLabel}
+              <button type="button" aria-label="Clear filter" onClick={() => s.setSourceFilter(null)} className="rounded p-0.5 hover:bg-tint-2">
+                <X size={11} />
+              </button>
+            </span>
+          )}
+
+          {isScopeEmpty && offerHistorySearch && (
+            <Button size="xs" variant="secondary" icon={History} onClick={() => s.setWorkbenchScope('history')}>
+              {t('wb.viewInHistory')}
+            </Button>
+          )}
+
+          {resumableInterruptedCount > 0 && (
+            <div className="flex items-center gap-2 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-1 text-micro text-warn">
+              <span>{t('wb.resumeHint', { count: resumableInterruptedCount })}</span>
+              <button
+                type="button"
+                onClick={() => s.setQueueDrawerOpen(true)}
+                className="font-semibold underline-offset-2 hover:underline"
+              >
+                {t('wb.openQueueBtn')}
+              </button>
+            </div>
+          )}
+
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {!inHistory && isScopeEmpty && (
+              <Button size="xs" variant="ghost" onClick={() => s.setQueueDrawerOpen(true)}>
+                {t('wb.openQueueBtn')}
+              </Button>
+            )}
+            <Button size="xs" variant="ghost" icon={History} onClick={() => s.setHistoryDrawerOpen(true)}>
+              {t('wb.historyDrawerBtn')}
+            </Button>
+            {!inHistory && s.currentMediaIds.length > 0 && (
+              <Button size="xs" variant="ghost" icon={Archive} onClick={() => s.archiveSessionToHistory()}>
+                {t('wb.archiveSessionBtn')}
+              </Button>
+            )}
+            {inHistory && activeScopeIds.length > 0 && (
+              <>
+                <Button size="xs" variant="secondary" icon={CornerUpLeft} onClick={() => s.promoteHistoryToSession(activeScopeIds)}>
+                  {t('wb.promoteAllBtn')}
+                </Button>
+                <Button size="xs" variant="ghost" icon={Trash2} onClick={s.clearHistoryArchive}>
+                  {t('wb.clearHistoryBtn')}
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+
         {empty ? (
-          <EmptyState />
+          s.workbenchScope === 'history' ? (
+            <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-line bg-tint-1 text-fg-3">
+                <History size={22} />
+              </div>
+              <div className="mt-3 text-title font-semibold text-fg">{t('wb.historyEmptyTitle')}</div>
+              <p className="mt-1.5 max-w-[380px] text-body text-fg-3">{t('wb.historyEmptyDesc')}</p>
+              <Button size="sm" variant="secondary" className="mt-4" onClick={() => s.setWorkbenchScope('session')}>
+                {t('wb.backToSession')}
+              </Button>
+            </div>
+          ) : (
+            <EmptyState />
+          )
         ) : (
           <>
             <div className="relative flex flex-wrap items-center gap-x-2 gap-y-2.5 px-3.5 pt-4 pb-3 sm:gap-x-3 sm:px-7 sm:pt-6 sm:pb-3.5">
               <h2 className="shrink-0 text-title font-semibold text-fg">{t('wb.mediaList')}</h2>
-              <span className="shrink-0 text-xs text-fg-3 tabular-nums">{t('wb.videoCount', { count: items.length })}</span>
+              {!privateHistory && (
+                <span className="shrink-0 text-xs text-fg-3 tabular-nums">{t('wb.videoCount', { count: items.length })}</span>
+              )}
               {filterLabel && (
                 <span className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent/12 pr-1 pl-2 text-micro font-medium text-accent-fg">
-                  {s.sourceFilter?.startsWith('platform:') || s.sourceFilter === 'saved'
-                    ? filterLabel
-                    : maskPrivacySource(filterLabel, s.privacyMode)}
+                  {filterLabel}
                   <button type="button" aria-label="Clear filter" onClick={() => s.setSourceFilter(null)} className="rounded p-0.5 hover:bg-tint-2">
                     <X size={11} />
                   </button>
@@ -228,7 +449,7 @@ export function Workbench() {
               )}
               {activeFilterBatch && (
                 <span className="flex h-6 shrink-0 items-center gap-1 rounded-md bg-ok/12 pr-1 pl-2 text-micro font-medium text-ok">
-                  {locale.startsWith('zh') ? `合集:${activeFilterBatch.mediaIds.length} 个视频` : `Batch:${activeFilterBatch.mediaIds.length}`}
+                  {privateHistory ? t('wb.batch') : locale.startsWith('zh') ? `合集:${activeFilterBatch.mediaIds.length} 个视频` : `Batch:${activeFilterBatch.mediaIds.length}`}
                   <button type="button" aria-label="Clear batch filter" onClick={() => s.setBatchFilterId(null)} className="rounded p-0.5 hover:bg-tint-2">
                     <X size={11} />
                   </button>
@@ -347,7 +568,7 @@ export function Workbench() {
                   }}
                   onDownloadAll={() => s.enqueueMany(shownBatch.mediaIds)}
                   onRemoveBatch={() => s.removeManyMedia(shownBatch.mediaIds)}
-                  onDismiss={s.dismissLatestBatch}
+                  onDismiss={() => s.dismissLatestBatch(shownBatch.id)}
                 />
               </div>
             )}
@@ -374,9 +595,9 @@ export function Workbench() {
                       else setBatchSelected(new Set(items.map((x) => x.id)))
                     }}
                   >
-                    {batchSelected.size === items.length ? '取消全选' : `全选 (${items.length})`}
+                    {batchSelected.size === items.length ? '取消全选' : privateHistory ? '全选' : `全选 (${items.length})`}
                   </Button>
-                  <span className="text-micro text-fg-3 tabular-nums">已选 {batchSelected.size} 项</span>
+                  {!privateHistory && <span className="text-micro text-fg-3 tabular-nums">已选 {batchSelected.size} 项</span>}
                   <span className="flex-1" />
                   <Button
                     size="xs"
@@ -391,6 +612,35 @@ export function Workbench() {
                   >
                     移除记录
                   </Button>
+                  {s.workbenchScope === 'history' ? (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      icon={CornerUpLeft}
+                      disabled={!batchSelected.size}
+                      onClick={() => {
+                        s.promoteHistoryToSession([...batchSelected])
+                        setBatchSelected(new Set())
+                        setSelectMode(false)
+                      }}
+                    >
+                      {privateHistory ? t('history.bringIn') : t('wb.promoteSelectedBtn', { count: batchSelected.size })}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      icon={Archive}
+                      disabled={!batchSelected.size}
+                      onClick={() => {
+                        s.archiveSessionToHistory([...batchSelected])
+                        setBatchSelected(new Set())
+                        setSelectMode(false)
+                      }}
+                    >
+                      {t('wb.archiveOne')}
+                    </Button>
+                  )}
                   <Button
                     size="xs"
                     variant="primary"
@@ -402,7 +652,7 @@ export function Workbench() {
                       setSelectMode(false)
                     }}
                   >
-                    批量下载 ({batchSelected.size})
+                    批量下载{!privateHistory && ` (${batchSelected.size})`}
                   </Button>
                 </div>
               )}
@@ -422,6 +672,17 @@ export function Workbench() {
                   >
                     清除筛选
                   </Button>
+                  {offerHistorySearch && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={History}
+                      className="mt-2"
+                      onClick={() => s.setWorkbenchScope('history')}
+                    >
+                      {t('wb.viewInHistory')}
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
@@ -464,16 +725,18 @@ function ResolvedBatchBar({
   onDismiss: () => void
 }) {
   const s = useAppStore()
+  const { t } = useI18n()
   const total = batch.mediaIds.length
+  const privateHistory = s.workbenchScope === 'history' && s.privacyMode
   let doneCount = 0
   let activeCount = 0
   let actionableCount = 0
   for (const id of batch.mediaIds) {
     const m = s.mediaById[id]
-    const t = s.taskFor(id)
+    const task = s.taskFor(id)
     const isLocal = m?.platform === 'local' || id.startsWith('local:')
-    if (isLocal || t?.status === 'done' || (!t && !!m?.localPath)) doneCount++
-    else if (t?.status === 'downloading' || t?.status === 'queued') activeCount++
+    if (isLocal || task?.status === 'done' || (!task && !!m?.localPath)) doneCount++
+    else if (task?.status === 'downloading' || task?.status === 'queued') activeCount++
     else actionableCount++
   }
   const allDone = doneCount === total
@@ -497,20 +760,24 @@ function ResolvedBatchBar({
     <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-accent/25 bg-accent/[0.06] px-3.5 py-2">
       <PlatformGlyph id={batch.platform} size={16} className="shrink-0" />
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-fg">
-          {isZh ? `本波解析 · 共 ${total} 个视频` : `Latest Batch · ${total} videos`}
-        </span>
-        <span className="shrink-0 whitespace-nowrap rounded-md bg-tint-2 px-1.5 py-0.5 font-mono text-[11px] text-fg-2 tabular-nums">
-          {isZh ? `已完成 ${doneCount}/${total}` : `${doneCount}/${total} done`}
-          {activeCount > 0 ? (isZh ? ` · 队列中 ${activeCount}` : ` · ${activeCount} active`) : ''}
-        </span>
+        {!privateHistory && (
+          <>
+            <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-fg">
+              {isZh ? `本波解析 · 共 ${total} 个视频` : `Latest Batch · ${total} videos`}
+            </span>
+            <span className="shrink-0 whitespace-nowrap rounded-md bg-tint-2 px-1.5 py-0.5 font-mono text-[11px] text-fg-2 tabular-nums">
+              {isZh ? `已完成 ${doneCount}/${total}` : `${doneCount}/${total} done`}
+              {activeCount > 0 ? (isZh ? ` · 队列中 ${activeCount}` : ` · ${activeCount} active`) : ''}
+            </span>
+          </>
+        )}
         <span className="min-w-0 truncate text-xs text-fg-3" title={maskPrivacyTitle(batch.label, s.privacyMode)}>
           {maskPrivacyTitle(batch.label, s.privacyMode)}
         </span>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         <Button size="xs" variant={filtered ? 'secondary' : 'ghost'} onClick={onToggleFilter} className="shrink-0 whitespace-nowrap">
-          {filtered ? (isZh ? '显示全部' : 'Show All') : isZh ? `仅看本波 (${total})` : `Only Batch (${total})`}
+          {filtered ? (isZh ? '显示全部' : 'Show All') : (isZh ? '仅看本波' : 'Only Batch') + (privateHistory ? '' : ` (${total})`)}
         </Button>
         <Button
           size="xs"
@@ -520,7 +787,7 @@ function ResolvedBatchBar({
           onClick={onDownloadAll}
           className="shrink-0 whitespace-nowrap"
         >
-          {dlLabel}
+          {privateHistory ? t('card.download') : dlLabel}
         </Button>
         <Button
           size="xs"
@@ -555,6 +822,7 @@ function MediaCardContextMenu({
   const s = useAppStore()
   const { locale, t } = useI18n()
   const isZh = locale.startsWith('zh')
+  const privateHistory = s.workbenchScope === 'history' && s.privacyMode
   const task = s.taskFor(media.id)
   const localTarget = task?.localPath || media.localPath || (media.platform === 'local' ? filePath(media, s.downloadDir) : '')
   const ref = useRef<HTMLDivElement>(null)
@@ -641,9 +909,25 @@ function MediaCardContextMenu({
         <CtxMenuBtn icon={Link2} label={isZh ? '复制原始链接' : 'Copy Source Link'} onClick={act(() => void copyText(`https://${media.url}`))} />
       )}
       <div className="my-1 h-px bg-line" />
+      {s.workbenchScope === 'history' ? (
+        <CtxMenuBtn
+          icon={CornerUpLeft}
+          label={t('wb.promoteOne')}
+          onClick={act(() => s.promoteHistoryToSession(batchSelectedIds ?? [media.id]))}
+        />
+      ) : (
+        <CtxMenuBtn
+          icon={Archive}
+          label={t('wb.archiveOne')}
+          onClick={act(() => s.archiveSessionToHistory(batchSelectedIds ?? [media.id]))}
+        />
+      )}
+      <div className="my-1 h-px bg-line" />
       <CtxMenuBtn
         icon={Trash2}
-        label={batchSelectedIds ? (isZh ? `移除已选 (${batchSelectedIds.length})` : `Remove Selected (${batchSelectedIds.length})`) : t('card.remove')}
+        label={batchSelectedIds
+          ? (isZh ? '移除已选' : 'Remove Selected') + (privateHistory ? '' : ` (${batchSelectedIds.length})`)
+          : t('card.remove')}
         shortcut={batchSelectedIds ? undefined : 'Del'}
         danger
         onClick={act(() => {

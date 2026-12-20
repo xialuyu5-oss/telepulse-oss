@@ -1,8 +1,8 @@
 import { useRef } from 'react'
-import { ArrowDownToLine, Bookmark, FolderUp, Link2, Loader2, Users, type LucideIcon } from 'lucide-react'
-import { Kbd, Tooltip } from '@/components/ui'
+import { ArrowDownToLine, Bookmark, FolderUp, History, Link2, Loader2, Users, type LucideIcon } from 'lucide-react'
+import { Button, Kbd, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { exampleLinks, LIVE_PLATFORMS, PlatformGlyph } from '@/lib/platforms'
+import { DOMESTIC_EXTERNAL_LIVE, exampleLinks, OVERSEAS_EXTERNAL_LIVE, PlatformGlyph } from '@/lib/platforms'
 import { useAppStore } from '@/store'
 
 export function EmptyState() {
@@ -37,10 +37,10 @@ export function EmptyState() {
         />
         {!s.isMobileLayout && <Illustration isZh={isZh} />}
         <h2 className="mt-4 text-[20px] leading-7 font-semibold tracking-tight text-fg sm:mt-8 sm:text-[22px] sm:leading-8">
-          {t('empty.titlePro')}
+          {t('empty.title')}
         </h2>
         <p className="mt-2 max-w-[490px] text-body text-fg-2">
-          {t('empty.descPro')}
+          {t('empty.desc')}
         </p>
 
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2 sm:mt-6">
@@ -73,6 +73,16 @@ export function EmptyState() {
           </div>
         )}
 
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-line bg-surface px-3.5 py-2 text-micro text-fg-2">
+          <History size={13} className="text-accent-fg" />
+          <Button size="xs" variant="ghost" onClick={() => s.setHistoryDrawerOpen(true)}>
+            {t('empty.openHistoryDrawer')}
+          </Button>
+          <Button size="xs" variant="secondary" onClick={() => s.setWorkbenchScope('history')}>
+            {t('empty.openHistoryTab')}
+          </Button>
+        </div>
+
         <div className="my-5 flex w-full max-w-[440px] items-center gap-3 text-micro text-fg-4 sm:my-7">
           <span className="h-px flex-1 bg-line" />
           {t('empty.quickStart')}
@@ -89,16 +99,39 @@ export function EmptyState() {
           <ActionCard icon={FolderUp} title={t('empty.importLocal')} desc={t('empty.importLocalDesc')} onClick={triggerLocalImport} />
         </div>
 
-        <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5 text-micro text-fg-3 sm:mt-10">
-          <span>{t('empty.supportedPlatforms')}</span>
-          <div className="flex flex-wrap items-center justify-center gap-1.5">
-            {LIVE_PLATFORMS.filter((p) => !['telegram', 'web', 'direct', 'local'].includes(p.id)).map((p) => (
-              <Tooltip key={p.id} label={`${p.name} · ${p.blurb}`}>
+        <div className="mt-8 flex w-full flex-col items-center gap-2 text-micro text-fg-3 sm:mt-10">
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="shrink-0 rounded bg-ok/12 px-1.5 py-0.5 text-[10px] font-medium text-ok">
+              {t('empty.domesticRow')}
+            </span>
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {DOMESTIC_EXTERNAL_LIVE.map((p) => (
+                <Tooltip key={p.id} label={`${p.name} · ${p.blurb}`}>
+                  <span className="inline-flex rounded-md transition-transform hover:scale-110">
+                    <PlatformGlyph id={p.id} size={18} />
+                  </span>
+                </Tooltip>
+              ))}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="shrink-0 rounded bg-accent/14 px-1.5 py-0.5 text-[10px] font-medium text-accent-fg">
+              {t('empty.overseasRow')}
+            </span>
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              <Tooltip label="Telegram · MTProto 8–16 线程">
                 <span className="inline-flex rounded-md transition-transform hover:scale-110">
-                  <PlatformGlyph id={p.id} size={18} />
+                  <PlatformGlyph id="telegram" size={18} />
                 </span>
               </Tooltip>
-            ))}
+              {OVERSEAS_EXTERNAL_LIVE.map((p) => (
+                <Tooltip key={p.id} label={`${p.name} · ${p.blurb}`}>
+                  <span className="inline-flex rounded-md transition-transform hover:scale-110">
+                    <PlatformGlyph id={p.id} size={18} />
+                  </span>
+                </Tooltip>
+              ))}
+            </div>
           </div>
         </div>
       </div>

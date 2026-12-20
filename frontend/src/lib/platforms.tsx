@@ -341,6 +341,24 @@ export const DOMESTIC_PLATFORMS = PLATFORMS.filter((p) => p.region === 'domestic
 export const OVERSEAS_PLATFORMS = PLATFORMS.filter((p) => p.region === 'overseas')
 export const SOON_PLATFORMS = PLATFORMS.filter((p) => p.status === 'soon')
 
+export const FEATURED_DOMESTIC_IDS: PlatformId[] = ['bilibili', 'douyin', 'xiaohongshu', 'weibo']
+export const FEATURED_OVERSEAS_IDS: PlatformId[] = ['youtube', 'x', 'tiktok', 'instagram']
+
+export const DOMESTIC_EXTERNAL_LIVE = LIVE_PLATFORMS.filter(
+  (p) => p.region === 'domestic' && p.id !== 'direct' && p.id !== 'local',
+)
+export const OVERSEAS_EXTERNAL_LIVE = LIVE_PLATFORMS.filter(
+  (p) => p.region === 'overseas' && p.id !== 'web',
+)
+
+export function isDomesticExternalPlatform(id: PlatformId): boolean {
+  return id !== 'direct' && id !== 'local' && platformById(id).region === 'domestic'
+}
+
+export function isOverseasExternalPlatform(id: PlatformId): boolean {
+  return id !== 'telegram' && platformById(id).region === 'overseas'
+}
+
 export type LinkKind = 'public' | 'private' | 'invite' | 'channel' | 'saved' | 'video' | 'unknown'
 
 export interface DetectedLink {

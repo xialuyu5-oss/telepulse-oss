@@ -386,7 +386,7 @@ const TaskRow = memo(function TaskRow({
                 'h-full w-full object-cover transition-[filter,transform] duration-200',
                 m.selfDestruct && 'blur-sm',
                 s.privacyMode && 'scale-110 blur-lg',
-                s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
+                !m.selfDestruct && s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
                 (task.status === 'paused' || task.status === 'queued' || task.status === 'failed') && 'opacity-60 grayscale-[45%]',
               )}
             />
@@ -465,7 +465,7 @@ const TaskRow = memo(function TaskRow({
             'h-full w-full object-cover transition-[filter,transform] duration-200',
             m.selfDestruct && 'blur-sm',
             s.privacyMode && 'scale-110 blur-lg',
-            s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
+            !m.selfDestruct && s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
             (task.status === 'paused' || task.status === 'queued' || task.status === 'failed') && 'opacity-60 grayscale-[45%]',
           )}
         />
@@ -584,7 +584,7 @@ function TaskDetail({ task, compact, onClose }: { task?: DownloadTask; compact?:
             className={cn(
               'h-full w-full object-cover transition-[filter,transform] duration-200',
               (m.selfDestruct || s.privacyMode) && 'scale-110 blur-lg',
-              s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
+              !m.selfDestruct && s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none',
             )}
           />
           <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,transparent_35%,rgb(0_0_0/0.8)_100%)]" />

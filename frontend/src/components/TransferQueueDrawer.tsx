@@ -26,6 +26,7 @@ export const TransferQueueDrawer = memo(function TransferQueueDrawer() {
       open={s.queueDrawerOpen}
       onClose={() => s.setQueueDrawerOpen(false)}
       width={388}
+      ariaLabel="快速传输队列"
       className="select-none"
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-4">

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import {
   ArrowRight,
   Check,
@@ -31,7 +31,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
-import { Button, Chip, Dropdown, GlassDrawer, IconButton, MenuItem, MenuLabel, MenuSeparator, Progress, StatusDot, Tooltip } from '@/components/ui'
+import { BottomSheet, Button, Chip, Dropdown, GlassDrawer, IconButton, MenuItem, MenuLabel, MenuSeparator, Progress, StatusDot, Tooltip } from '@/components/ui'
 import { backend } from '@/lib/backend'
 import { formatBytes, formatClock, formatEtaWords, formatSpeed } from '@/lib/format'
 import { useFlag } from '@/lib/hooks'
@@ -49,18 +49,14 @@ export function Inspector() {
   const media = s.selectedId ? s.mediaById[s.selectedId] : null
 
   if (s.isMobileLayout) {
-    if (!s.mobileInspectorOpen || !media) return null
     return (
-      <div
-        className="fixed inset-0 z-[120] flex items-end bg-black/65 animate-fade-in"
-        onMouseDown={(e) => {
-          if (e.target === e.currentTarget) s.setMobileInspectorOpen(false)
-        }}
+      <BottomSheet
+        open={Boolean(s.mobileInspectorOpen && media)}
+        onClose={() => s.setMobileInspectorOpen(false)}
+        title={t('inspector.title')}
       >
-        <aside className="pb-safe flex max-h-[84dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t tp-glass-drawer animate-slide-up">
-          <InspectorBody key={media.id} media={media} onCloseMobile={() => s.setMobileInspectorOpen(false)} />
-        </aside>
-      </div>
+        {media && <InspectorBody key={media.id} media={media} onCloseMobile={() => s.setMobileInspectorOpen(false)} />}
+      </BottomSheet>
     )
   }
 
@@ -70,6 +66,7 @@ export function Inspector() {
       onClose={() => s.setInspectorOpen(false)}
       pinned={s.inspectorPinned}
       width={s.inspectorPinned ? 332 : 380}
+      ariaLabel={t('inspector.title')}
     >
       {media ? (
         <InspectorBody key={media.id} media={media} />
@@ -103,7 +100,16 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
   const { locale, t } = useI18n()
   const isZh = locale.startsWith('zh')
   const task = useTaskFor(media.id)
-  const groupBatch = s.batchForMedia(media.id)
+  const rawGroupBatch = s.batchForMedia(media.id)
+  const activeScopeSet = useMemo(
+    () => new Set(s.workbenchScope === 'session' ? s.currentMediaIds : s.historyMediaIds),
+    [s.workbenchScope, s.currentMediaIds, s.historyMediaIds],
+  )
+  const groupBatch = useMemo(() => {
+    if (!rawGroupBatch) return null
+    const scoped = rawGroupBatch.mediaIds.filter((id) => activeScopeSet.has(id))
+    return scoped.length >= 2 ? { ...rawGroupBatch, mediaIds: scoped } : null
+  }, [rawGroupBatch, activeScopeSet])
 
   const handleExportPublic = async (targetPath: string) => {
     try {
@@ -219,7 +225,7 @@ function InspectorBody({ media, onCloseMobile }: { media: MediaItem; onCloseMobi
               className={cn(
                 'h-full w-full object-cover transition-[filter,transform] duration-200',
                 (media.selfDestruct || s.privacyMode) && 'scale-110 blur-lg brightness-75',
-                s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none group-hover:brightness-100',
+                !media.selfDestruct && s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none group-hover:brightness-100',
               )}
             />
             <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,transparent_50%,rgb(0_0_0/0.7)_100%)]" />

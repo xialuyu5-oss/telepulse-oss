@@ -45,7 +45,7 @@ export function LinkBar() {
           placeholder={
             s.isMobileLayout
               ? t('linkbar.placeholderMobile')
-              : t('linkbar.placeholderPro')
+              : t('linkbar.placeholder')
           }
           spellCheck={false}
           aria-label="视频链接"

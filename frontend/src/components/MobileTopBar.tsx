@@ -1,5 +1,5 @@
 import { memo, useRef } from 'react'
-import { Check, ClipboardPaste, Eye, EyeOff, ShieldCheck, FolderUp, Globe, Users } from 'lucide-react'
+import { Check, ClipboardPaste, Eye, EyeOff, ShieldCheck, FolderUp, Globe, History, Users } from 'lucide-react'
 import { Avatar, Chip, Dropdown, MenuItem, StatusDot } from '@/components/ui'
 import { LOCALE_OPTIONS, normalizeLocale, useI18n } from '@/lib/i18n'
 import { PRIVACY_DISGUISE_TITLE } from '@/lib/privacy'
@@ -69,6 +69,17 @@ export const MobileTopBar = memo(function MobileTopBar() {
       </div>
 
       <span className="flex-1" />
+
+      <button
+        type="button"
+        onClick={() => s.setHistoryDrawerOpen(!s.historyDrawerOpen)}
+        aria-label={t('titlebar.historyTooltip')}
+        title={t('titlebar.historyTooltip')}
+        aria-pressed={s.historyDrawerOpen}
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-tint-1 active:scale-95"
+      >
+        <History size={14} className={s.historyDrawerOpen ? 'text-accent-fg' : 'text-fg-2'} />
+      </button>
 
       <Dropdown
         width={188}

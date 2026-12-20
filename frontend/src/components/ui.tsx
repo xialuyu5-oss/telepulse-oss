@@ -647,6 +647,7 @@ export function Dropdown({
           <div
             ref={menu}
             role="menu"
+            data-shortcut-isolated="true"
             style={style}
             className={cn(
               'fixed z-[150] rounded-xl border tp-glass-popover p-1 animate-slide-down',
@@ -861,6 +862,7 @@ export function GlassDrawer({
   pinned = false,
   backdrop = false,
   width = 380,
+  ariaLabel,
   className,
   children,
 }: {
@@ -869,6 +871,7 @@ export function GlassDrawer({
   pinned?: boolean
   backdrop?: boolean
   width?: number
+  ariaLabel?: string
   className?: string
   children: ReactNode
 }) {
@@ -938,6 +941,8 @@ export function GlassDrawer({
   if (pinned) {
     return (
       <aside
+        aria-label={ariaLabel || 'Inspector'}
+        data-shortcut-isolated="true"
         className={cn('flex shrink-0 flex-col border-l border-line bg-panel transition-all duration-200', className)}
         style={{ width }}
       >
@@ -956,6 +961,10 @@ export function GlassDrawer({
       )}
       <aside
         ref={drawerRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ariaLabel || 'Drawer'}
+        data-floating-panel="true"
         data-focus-scope="true"
         tabIndex={-1}
         className={cn(
@@ -967,6 +976,111 @@ export function GlassDrawer({
         {children}
       </aside>
     </>
+  )
+}
+
+/* ——— BottomSheet ——— */
+
+export function BottomSheet({
+  open,
+  onClose,
+  title,
+  children,
+  className,
+}: {
+  open: boolean
+  onClose: () => void
+  title: string
+  children: ReactNode
+  className?: string
+}) {
+  const panelRef = useRef<HTMLElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  useEffect(() => {
+    if (!open) return
+    const layerId = pushOverlay()
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const focusTimer = window.setTimeout(() => {
+      const el = panelRef.current
+      if (!el || el.contains(document.activeElement)) return
+      const first = getVisibleFocusable(el)[0]
+      ;(first ?? el).focus({ preventScroll: true })
+    }, 10)
+    const onFocusIn = (e: FocusEvent) => {
+      if (!isTopOverlay(layerId) || !panelRef.current) return
+      const t = e.target as HTMLElement | null
+      if (!t || panelRef.current.contains(t)) return
+      if (t.closest?.('[role="menu"]')) return
+      const first = getVisibleFocusable(panelRef.current)[0]
+      ;(first ?? panelRef.current).focus({ preventScroll: true })
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isTopOverlay(layerId)) {
+        e.preventDefault()
+        e.stopPropagation()
+        onCloseRef.current()
+        return
+      }
+      if (e.key === 'Tab' && panelRef.current && isTopOverlay(layerId)) {
+        const list = getVisibleFocusable(panelRef.current)
+        if (list.length === 0) {
+          e.preventDefault()
+          panelRef.current.focus({ preventScroll: true })
+          return
+        }
+        const first = list[0]
+        const last = list[list.length - 1]
+        const ae = document.activeElement as HTMLElement | null
+        const inside = !!ae && panelRef.current.contains(ae)
+        if (!inside) {
+          e.preventDefault()
+          ;(e.shiftKey ? last : first).focus()
+        } else if (e.shiftKey && (ae === first || ae === panelRef.current)) {
+          e.preventDefault()
+          last.focus()
+        } else if (!e.shiftKey && ae === last) {
+          e.preventDefault()
+          first.focus()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    document.addEventListener('focusin', onFocusIn)
+    return () => {
+      popOverlay(layerId)
+      window.clearTimeout(focusTimer)
+      window.removeEventListener('keydown', onKey)
+      document.removeEventListener('focusin', onFocusIn)
+      prevFocus?.focus?.({ preventScroll: true })
+    }
+  }, [open])
+
+  if (!open) return null
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[80] flex items-end bg-black/65 animate-fade-in"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <aside
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        data-floating-panel="true"
+        tabIndex={-1}
+        className={cn(
+          'pb-safe flex max-h-[84dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t outline-none tp-glass-drawer animate-slide-up',
+          className,
+        )}
+      >
+        {children}
+      </aside>
+    </div>,
+    document.body,
   )
 }
 

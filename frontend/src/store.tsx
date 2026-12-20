@@ -3,6 +3,7 @@ import {
   authStateToAccount,
   backend,
   descriptorToMediaItem,
+  isConfirmedMissing,
   proxyConfigToUrl,
   proxyUrlToConfig,
   type AuthEventPayload,
@@ -65,6 +66,8 @@ export interface Banner {
 }
 export interface Toast {
   id: number
+  mediaId?: string
+  scope?: WorkbenchScope | 'all'
   kind: 'system' | 'inline'
   slot?: string
   title: string
@@ -218,6 +221,8 @@ const DEFAULT_MEMORY: MemoryTelemetry = {
   evictions: 0,
 }
 
+export type WorkbenchScope = 'session' | 'history'
+
 interface Store {
   bootstrapped: boolean
   edition: AppEdition
@@ -236,6 +241,12 @@ interface Store {
   savedConfig: SavedConnectionConfig | null
   configured: boolean
   mediaIds: string[]
+  sessionMediaIds: string[]
+  currentMediaIds: string[]
+  historyMediaIds: string[]
+  isMediaVisible: (id: string) => boolean
+  workbenchScope: WorkbenchScope
+  historyDrawerOpen: boolean
   mediaById: Record<string, MediaItem>
   fresh: string[]
   latestBatch: ResolvedBatch | null
@@ -294,7 +305,7 @@ interface Store {
   enqueue: (mediaId: string, qualityOverride?: DownloadQuality) => void
   enqueueMany: (ids: string[], qualityOverride?: DownloadQuality) => number
   setBatchFilterId: (id: string | null) => void
-  dismissLatestBatch: () => void
+  dismissLatestBatch: (batchId?: string) => void
   getBatchById: (batchId: string) => ResolvedBatch | null
   batchForMedia: (mediaId: string) => ResolvedBatch | null
   pause: (id: string) => void
@@ -351,6 +362,11 @@ interface Store {
   setInspectorPinned: (v: boolean) => void
   openInspector: (mediaId?: string) => void
   setQueueDrawerOpen: (v: boolean) => void
+  setHistoryDrawerOpen: (v: boolean) => void
+  setWorkbenchScope: (scope: WorkbenchScope) => void
+  promoteHistoryToSession: (ids: string[], opts?: { focus?: boolean; closeDrawer?: boolean }) => void
+  archiveSessionToHistory: (ids?: string[]) => void
+  clearHistoryArchive: () => void
   openDialog: (d: ErrorInfo) => void
   closeDialog: () => void
   reveal: (path: string) => void
@@ -451,7 +467,13 @@ export function useQueuePosition(taskId?: string): number {
 
 export function useActiveTaskCount(): number {
   const ts = useTasksStoreInstance()
-  return useSyncExternalStore(ts.subscribe, () => ts.snapshot.activeCount)
+  const s = useAppStore()
+  return useSyncExternalStore(ts.subscribe, () => {
+    if (s.privacyMode || !ts.snapshot.activeCount) return 0
+    return ts.snapshot.tasks.filter(
+      (t) => (t.status === 'downloading' || t.status === 'queued') && s.isMediaVisible(t.mediaId),
+    ).length
+  })
 }
 
 export function useStore(): Store {
@@ -502,7 +524,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [isCompactViewport, setIsCompactViewport] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 1024,
   )
-  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false)
+  const [mobileInspectorOpen, setMobileInspectorOpenState] = useState(false)
   const [view, setView] = useState<View>('workbench')
   const [onboarding, setOnboarding] = useState<OnboardingStep | null>(null)
   const [authState, setAuthState] = useState<RustAuthState>({ state: 'logged_out' })
@@ -515,6 +537,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [coverUrls, setCoverUrls] = useState<Record<string, string>>({})
   const [localPaths, setLocalPaths] = useState<Record<string, string>>({})
   const [mediaIds, setMediaIds] = useState<string[]>([])
+  const [sessionMediaIds, setSessionMediaIds] = useState<string[]>([])
+  const [managedCopyIds, setManagedCopyIds] = useState<string[]>([])
+  const [workbenchScope, setWorkbenchScopeState] = useState<WorkbenchScope>('session')
   const [fresh, setFresh] = useState<string[]>([])
   const [batchesById, setBatchesById] = useState<Record<string, ResolvedBatch>>(() => loadStoredBatches())
   const [latestBatchId, setLatestBatchId] = useState<string | null>(null)
@@ -565,14 +590,46 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return false
     }
   })
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => {
+  const [inspectorOpen, setInspectorOpenState] = useState<boolean>(() => {
     try {
       return localStorage.getItem('telepulse.ui2.inspectorPinned') === '1'
     } catch {
       return false
     }
   })
-  const [queueDrawerOpen, setQueueDrawerOpen] = useState(false)
+  const [queueDrawerOpen, setQueueDrawerOpenState] = useState(false)
+  const [historyDrawerOpen, setHistoryDrawerOpenState] = useState(false)
+
+  const setMobileInspectorOpen = (v: boolean) => {
+    setMobileInspectorOpenState(v)
+    if (v) {
+      setQueueDrawerOpenState(false)
+      setHistoryDrawerOpenState(false)
+    }
+  }
+  const setInspectorOpen = (v: boolean) => {
+    setInspectorOpenState(v)
+    if (v && !live.current.inspectorPinned) {
+      setQueueDrawerOpenState(false)
+      setHistoryDrawerOpenState(false)
+    }
+  }
+  const setQueueDrawerOpen = (v: boolean) => {
+    setQueueDrawerOpenState(v)
+    if (v) {
+      setHistoryDrawerOpenState(false)
+      setMobileInspectorOpenState(false)
+      if (!live.current.inspectorPinned) setInspectorOpenState(false)
+    }
+  }
+  const setHistoryDrawerOpen = (v: boolean) => {
+    setHistoryDrawerOpenState(v)
+    if (v) {
+      setQueueDrawerOpenState(false)
+      setMobileInspectorOpenState(false)
+      if (!live.current.inspectorPinned) setInspectorOpenState(false)
+    }
+  }
 
   const themeMode = normalizeThemeMode(settings.theme)
   const resolvedTheme = resolveTheme(themeMode, systemTheme)
@@ -587,6 +644,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const isMobileLayout = isMobileOs || isCompactViewport
+
+  useEffect(() => {
+    if (!isMobileLayout || !selectedId || !rawMap[selectedId]) {
+      setMobileInspectorOpenState(false)
+    }
+  }, [isMobileLayout, selectedId, rawMap])
 
   const account = useMemo(() => authStateToAccount(authState, homeDc), [authState, homeDc])
   const configured = !!savedConfig
@@ -608,10 +671,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return out
   }, [mediaIds, rawMap, coverUrls, localPaths, fileMetaById, settings.filename_pattern, settings.organize_by_source])
 
+  const sessionIdSet = useMemo(() => new Set(sessionMediaIds), [sessionMediaIds])
+  const currentMediaIds = useMemo(() => mediaIds.filter((id) => sessionIdSet.has(id)), [mediaIds, sessionIdSet])
+  const historyMediaIds = useMemo(() => mediaIds.filter((id) => !sessionIdSet.has(id)), [mediaIds, sessionIdSet])
+
   const live = useRef({
+    view,
+    sessionIdSet,
     account,
     savedConfig,
     mediaIds,
+    sessionMediaIds,
+    managedCopyIds,
+    workbenchScope,
+    historyDrawerOpen,
+    batchesById,
     mediaById,
     rawMap,
     localPaths,
@@ -620,12 +694,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     proxy,
     downloadDir,
     selectedId,
+    latestBatchId,
+    batchFilterId,
+    inspectorPinned,
+    mobileInspectorOpen,
     isMobileLayout,
   })
   live.current = {
+    view,
+    sessionIdSet,
     account,
     savedConfig,
     mediaIds,
+    sessionMediaIds,
+    managedCopyIds,
+    workbenchScope,
+    historyDrawerOpen,
+    batchesById,
     mediaById,
     rawMap,
     localPaths,
@@ -634,7 +719,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     proxy,
     downloadDir,
     selectedId,
+    latestBatchId,
+    batchFilterId,
+    inspectorPinned,
+    mobileInspectorOpen,
     isMobileLayout,
+  }
+
+  const visibleScope = (): WorkbenchScope | 'all' => {
+    const cur = live.current
+    if (cur.view === 'downloads') return 'all'
+    if (cur.view === 'workbench' && cur.workbenchScope === 'history') return 'history'
+    return cur.historyDrawerOpen ? 'all' : 'session'
+  }
+  const isMediaVisible = (id: string) => {
+    const cur = live.current
+    if (!cur.rawMap[id] || !cur.mediaById[id]) return false
+    const scope = visibleScope()
+    return scope === 'all' || cur.sessionIdSet.has(id) === (scope === 'session')
   }
 
   const setTasks = (updater: DownloadTask[] | ((prev: DownloadTask[]) => DownloadTask[])) => {
@@ -663,6 +765,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     })
   }
   const dismissToast = (id: number) => setToasts((ts) => ts.filter((t) => t.id !== id))
+  const toastVisible = (t: Toast) => (!t.mediaId || isMediaVisible(t.mediaId)) && (!t.scope || t.scope === visibleScope())
+  const visibleToasts = toasts.filter(toastVisible)
+  useEffect(() => {
+    // Hidden toasts unmount their dismiss timer. Drop them so reopening history cannot revive old actions.
+    if (visibleToasts.length !== toasts.length) {
+      setToasts((prev) => prev.filter(toastVisible))
+    }
+  }, [visibleToasts.length, toasts.length])
   const muteCompletionNotifications = () => {
     updateSettings({ notify_on_done: false })
     setToasts((ts) => ts.filter((x) => x.slot !== 'download-done'))
@@ -671,6 +781,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /* ——— 持久化 ui_state（后端会话代次 + 客户端已观测归属序号 + 成功后推进序号 + 失败显式告警） ——— */
   const savedConfigSaveChainRef = useRef<Promise<void>>(Promise.resolve())
   const connectSeqRef = useRef(0)
+  const bossHideEpochRef = useRef(0)
+  // 本次渲染的登录回调在老板键触发后失效。
+  const bossHideEpoch = bossHideEpochRef.current
   const configSeqRef = useRef(0)
   const lastAuthEpochRef = useRef(0)
   const hasNumberedAuthEpochRef = useRef(false)
@@ -818,6 +931,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         setRawMap(rMap)
         setMediaIds(ids)
+        setSessionMediaIds([])
+        setManagedCopyIds(boot.managed_copy_ids || [])
+        setWorkbenchScopeState('session')
         setCoverUrls(boot.cover_urls || {})
 
         const lPaths: Record<string, string> = { ...(boot.local_paths || {}) }
@@ -848,7 +964,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setTasks(restoredTasks)
         setLocalPaths(lPaths)
         setFileMetaById(fMeta)
-        setSelectedId(boot.ui_state.selected_id && rMap[boot.ui_state.selected_id] ? boot.ui_state.selected_id : ids[0] ?? null)
+        // Cold start stays zero-exposure: do not pre-select any previous-session item into Inspector.
+        setSelectedId(null)
         uiSessionEpochRef.current = boot.ui_session_epoch ?? 1
         ownedMediaSeqRef.current = boot.owned_media_seq ?? 0
         saveRevRef.current = 0
@@ -957,6 +1074,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       bind<DownloadFinishedEvent>('telepulse://download-finished', (ev) => {
         if (!active) return
         noteOwnedMediaSeq(ev.owned_media_seq)
+        if (!live.current.rawMap[ev.media_id]) return
+        if (!isNonTelegramMediaId(ev.media_id) && !live.current.tasks.some((t) => t.mediaId === ev.media_id)) return
         setLocalPaths((p) => ({ ...p, [ev.media_id]: ev.path }))
         if (ev.thumb_url) {
           setCoverUrls((c) => ({ ...c, [ev.media_id]: ev.thumb_url! }))
@@ -977,9 +1096,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               : t,
           ),
         )
-        const raw = live.current.rawMap[ev.media_id]
         const m = live.current.mediaById[ev.media_id]
-        if (raw && m) {
+        if (isMediaVisible(ev.media_id)) {
           const thumb = ev.thumb_url || m.thumb
           const priv = live.current.settings.privacy_mode
           if (live.current.settings.notify_on_done) {
@@ -987,16 +1105,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             pushToast({
               kind: 'system',
               slot: 'download-done',
+              mediaId: ev.media_id,
               title: m.mediaKind === 'image' ? '图片下载完成' : '下载完成',
               body: maskPrivacyFileName(savedName, priv),
               thumb: priv ? undefined : thumb,
               actions: [
-                { label: '打开', run: () => void backend.openLocalFile(ev.path) },
-                { label: '打开文件夹', run: () => void backend.revealInExplorer(ev.path) },
+                { label: '打开', run: () => isMediaVisible(ev.media_id) && void backend.openLocalFile(ev.path) },
+                { label: '打开文件夹', run: () => isMediaVisible(ev.media_id) && void backend.revealInExplorer(ev.path) },
               ],
             })
           }
-          if (live.current.settings.open_folder_on_done) {
+          if (live.current.settings.open_folder_on_done && !live.current.settings.privacy_mode) {
             void backend.revealInExplorer(ev.path)
           }
         }
@@ -1021,6 +1140,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
       bind<ThumbnailReadyEvent>('telepulse://thumbnail-ready', (ev) => {
         if (!active || !ev.thumb_url) return
+        if (!live.current.rawMap[ev.media_id]) return
         setCoverUrls((c) => ({ ...c, [ev.media_id]: ev.thumb_url }))
       }),
 
@@ -1029,20 +1149,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }),
 
       bind<boolean>('telepulse://boss-hide', (hidden) => {
-        if (!active || !hidden) return
-        document.querySelectorAll('video, audio').forEach((el) => {
-          const mediaEl = el as HTMLMediaElement
-          try {
-            mediaEl.pause()
-            mediaEl.muted = true
-          } catch {
-            // ignore
-          }
-        })
-        window.dispatchEvent(new CustomEvent('telepulse:boss-hide'))
-        if (live.current.settings.boss_auto_privacy && !live.current.settings.privacy_mode) {
-          updateSettings({ privacy_mode: true })
-        }
+        if (active && hidden) applyBossHide()
       }),
     ])
 
@@ -1089,9 +1196,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
 
     // 先按实际可处理条件（本地文件 / 已登录 Telegram / 外站直链）过滤，再按并发上限切片（修复 P2 #5）
+    const historyVisible = workbenchScope === 'history' || historyDrawerOpen || view === 'downloads'
+    const activeTaskMediaIds = new Set(
+      live.current.tasks
+        .filter((t) => t.status === 'downloading' || t.status === 'queued')
+        .map((t) => t.mediaId),
+    )
     let earliestRetryAt = Infinity
     const eligible: { id: string; lp: string | null; link: string | null; contextKey: string }[] = []
     for (const id of mediaIds) {
+      if (!sessionIdSet.has(id) && !historyVisible && !activeTaskMediaIds.has(id)) continue
       if (coverUrls[id]) continue
       const lp = localPaths[id] || taskLocalPathByMedia.get(id) || null
       const raw = rawMap[id]
@@ -1126,9 +1240,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         nextRetryAt: 0,
         contextKey: item.contextKey,
       })
+      const reqTgEpoch = tgSessionEpochRef.current
       void backend
         .ensureMediaThumbnail(item.id, item.lp, item.link)
         .then((url) => {
+          if ((!isNonTelegramMediaId(item.id) && tgSessionEpochRef.current !== reqTgEpoch) || !live.current.rawMap[item.id]) {
+            thumbStateRef.current.delete(item.id)
+            return
+          }
           if (url) {
             thumbStateRef.current.delete(item.id)
             setCoverUrls((c) => (c[item.id] ? c : { ...c, [item.id]: url }))
@@ -1154,6 +1273,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           setThumbRetryTick((t) => t + 1)
         })
         .catch(() => {
+          if ((!isNonTelegramMediaId(item.id) && tgSessionEpochRef.current !== reqTgEpoch) || !live.current.rawMap[item.id]) {
+            thumbStateRef.current.delete(item.id)
+            return
+          }
           if (attemptNo >= MAX_ERROR_ATTEMPTS) {
             thumbStateRef.current.set(item.id, {
               status: 'permanent_none',
@@ -1179,7 +1302,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const timer = window.setTimeout(() => setThumbRetryTick((t) => t + 1), delay)
       return () => window.clearTimeout(timer)
     }
-  }, [bootstrapped, account, mediaIds, coverUrls, localPaths, rawMap, tasksStructureKey, thumbRetryTick])
+  }, [bootstrapped, account, mediaIds, sessionIdSet, workbenchScope, historyDrawerOpen, view, coverUrls, localPaths, rawMap, tasksStructureKey, thumbRetryTick])
 
   useEffect(() => {
     if (!banner || banner.sticky || banner.tone === 'loading' || banner.tone === 'error') return
@@ -1306,7 +1429,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           title: '请先填入个人 Telegram API 凭据',
           body: '前往 my.telegram.org 申请个人 api_id 与 api_hash 后即可扫码或手机号登录；纯外站/直链解析可直接跳过此步。',
         })
-        setOnboarding('config')
+        openOnboarding('config')
         return
       }
       let p = live.current.proxy
@@ -1324,6 +1447,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       const dir = cfg.download_dir || live.current.downloadDir || 'Downloads\\TelePulse'
       const res = await connectConfig(cfg.api_id, cfg.api_hash, p, dir)
+      if (bossHideEpochRef.current !== bossHideEpoch) return
       if (res.state.state === 'authorized') {
         setOnboarding(null)
         pushToast({ kind: 'inline', tone: 'ok', title: 'Telegram 会话已自动连接并就绪' })
@@ -1331,6 +1455,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setOnboarding('login')
       }
     } catch (e) {
+      if (bossHideEpochRef.current !== bossHideEpoch) return
       pushToast({ kind: 'inline', tone: 'bad', title: '连接 Telegram 失败，请检查代理或 API 配置', body: String(e) })
       setOnboarding('config')
     }
@@ -1346,6 +1471,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     navigate('settings')
   }
   const openOnboarding = (step?: OnboardingStep) => {
+    if (bossHideEpochRef.current !== bossHideEpoch) return
     if (step) {
       setOnboarding(step)
       return
@@ -1417,6 +1543,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const upsertResolvedDescriptors = (list: RustMediaDescriptor[]) => {
     if (!list.length) return [] as string[]
     const existingIds = new Set(live.current.mediaIds)
+    const wasInSession = new Set(live.current.sessionMediaIds)
     const addedIds: string[] = []
     setRawMap((prev) => {
       const next = { ...prev }
@@ -1427,10 +1554,197 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     })
     const orderedIds = list.map((d) => d.media_id)
     for (const id of orderedIds) {
-      if (!existingIds.has(id)) addedIds.push(id)
+      if (!existingIds.has(id) || !wasInSession.has(id)) addedIds.push(id)
     }
     setMediaIds((prev) => [...orderedIds, ...prev.filter((id) => !orderedIds.includes(id))])
+    setSessionMediaIds((prev) => [...orderedIds, ...prev.filter((id) => !orderedIds.includes(id))])
     return addedIds
+  }
+
+  const setWorkbenchScope = (nextScope: WorkbenchScope) => {
+    setWorkbenchScopeState(nextScope)
+    setBanner((b) => (b?.sticky && b.tone === 'success' ? null : b))
+    const sess = new Set(live.current.sessionMediaIds)
+    const allowedIds = live.current.mediaIds.filter((id) => (nextScope === 'session' ? sess.has(id) : !sess.has(id)))
+    const allowedSet = new Set(allowedIds)
+    if (live.current.selectedId && !allowedSet.has(live.current.selectedId)) {
+      setSelectedId(null)
+    }
+    if (live.current.batchFilterId) {
+      const b = getBatchById(live.current.batchFilterId)
+      const countInScope = b ? b.mediaIds.filter((id) => allowedSet.has(id)).length : 0
+      if (countInScope < 2) setBatchFilterId(null)
+    }
+  }
+
+  const promoteHistoryToSession = (ids: string[], opts?: { focus?: boolean; closeDrawer?: boolean }) => {
+    const validIds = ids.filter((id) => !!live.current.rawMap[id])
+    if (!validIds.length) return
+    const validSet = new Set(validIds)
+    setSessionMediaIds((prev) => [...validIds, ...prev.filter((id) => !validSet.has(id))])
+    setMediaIds((prev) => [...validIds, ...prev.filter((id) => !validSet.has(id))])
+    setFresh(validIds)
+    if (opts?.closeDrawer) setHistoryDrawerOpenState(false)
+    if (opts?.focus !== false) {
+      setWorkbenchScopeState('session')
+      setSelectedId(validIds[0])
+      setSourceFilter(null)
+      setBatchFilterId(null)
+      navigate('workbench')
+    }
+    pushToast({
+      kind: 'inline',
+      tone: 'ok',
+      title: validIds.length === 1 ? '已调入本次工作台' : `已调入 ${validIds.length} 项到本次工作台`,
+    })
+  }
+
+  const archiveSessionToHistory = (ids?: string[]) => {
+    const sess = new Set(live.current.sessionMediaIds)
+    const toArchive = ids?.length ? ids : live.current.mediaIds.filter((id) => sess.has(id))
+    if (!toArchive.length) return
+    const drop = new Set(toArchive)
+    const remainingSessionSet = new Set(live.current.sessionMediaIds.filter((id) => !drop.has(id)))
+    setSessionMediaIds((prev) => prev.filter((id) => !drop.has(id)))
+    setSelectedId((cur) => (cur && drop.has(cur) ? null : cur))
+    setBanner((b) => (b?.sticky && b.tone === 'success' ? null : b))
+    if (!ids?.length) {
+      setLatestBatchId(null)
+      setBatchFilterId(null)
+    } else {
+      if (live.current.batchFilterId) {
+        const bf = getBatchById(live.current.batchFilterId)
+        if (!bf || bf.mediaIds.filter((id) => remainingSessionSet.has(id)).length < 2) {
+          setBatchFilterId(null)
+        }
+      }
+      if (live.current.latestBatchId) {
+        const lb = getBatchById(live.current.latestBatchId)
+        if (!lb || lb.mediaIds.filter((id) => remainingSessionSet.has(id)).length < 2) {
+          setLatestBatchId(null)
+        }
+      }
+    }
+    pushToast({
+      kind: 'inline',
+      tone: 'info',
+      title: toArchive.length === 1 ? '已归入历史归档' : `已将 ${toArchive.length} 项归入历史归档`,
+    })
+  }
+
+  const computeHistoryClearBuckets = () => {
+    const sess = new Set(live.current.sessionMediaIds)
+    const resumableTaskIds = new Set(
+      live.current.tasks
+        .filter((t) => t.status !== 'done')
+        .map((t) => t.mediaId),
+    )
+    const managedSet = new Set(live.current.managedCopyIds)
+    const historyIds = live.current.mediaIds.filter((id) => !sess.has(id))
+    const droppable = historyIds.filter((id) => !resumableTaskIds.has(id) && !managedSet.has(id))
+    const keptManaged = historyIds.filter((id) => !resumableTaskIds.has(id) && managedSet.has(id))
+    const keptResumable = historyIds.filter((id) => resumableTaskIds.has(id))
+    return { droppable, keptManaged, keptResumable }
+  }
+
+  const removeCachedIds = async (
+    ids: string[],
+    deleteManagedCopies: boolean,
+    retry: (failed: string[]) => void,
+    fromRefresh = false,
+  ): Promise<string[]> => {
+    const raw = live.current.rawMap
+    const current = (id: string) => !!raw[id] && live.current.rawMap[id] === raw[id]
+    let failed: Set<string>
+    try {
+      const result = await backend.removeMediaCache(ids, deleteManagedCopies, fromRefresh)
+      // One ID may have zero or multiple files. Only failed_media_ids identifies failures.
+      const valid = Number.isSafeInteger(result.removed_count) && result.removed_count >= 0
+      const failures = result.failed_media_ids
+      failed = valid && Array.isArray(failures) && failures.every((id) => typeof id === 'string')
+        ? new Set(failures)
+        : new Set(ids)
+    } catch {
+      failed = new Set(ids)
+    }
+    const kept = ids.filter((id) => failed.has(id) && current(id) && (!fromRefresh || isMediaVisible(id)))
+    if (kept.length) {
+      pushToast({
+        kind: 'inline',
+        scope: fromRefresh ? visibleScope() : undefined,
+        tone: 'bad',
+        title: '部分记录清理失败，已保留供重试',
+        actions: [{ label: '重试', run: () => retry(kept.filter(current)) }],
+      })
+    }
+    return ids.filter((id) => !failed.has(id) && current(id))
+  }
+
+  const unlinkHistoryMedia = async (ids: string[]) => {
+    if (!ids.length) return
+    const removed = await removeCachedIds(ids, false, (failed) => {
+      const eligible = new Set(computeHistoryClearBuckets().droppable)
+      void unlinkHistoryMedia(failed.filter((id) => eligible.has(id)))
+    })
+    const eligible = new Set(computeHistoryClearBuckets().droppable)
+    const dropSet = new Set(removed.filter((id) => eligible.has(id)))
+    if (!dropSet.size) return
+    setTasks((prev) => prev.filter((t) => !(dropSet.has(t.mediaId) && t.status === 'done')))
+    setMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
+    setSessionMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
+    setSelectedId((cur) => (cur && dropSet.has(cur) ? null : cur))
+    pruneMediaState(dropSet)
+    pushToast({ kind: 'inline', tone: 'info', title: `已清理 ${dropSet.size} 条历史记录` })
+  }
+
+  const clearHistoryArchive = () => {
+    const { droppable, keptManaged, keptResumable } = computeHistoryClearBuckets()
+    if (droppable.length > 0) {
+      const notes: string[] = []
+      if (keptResumable.length > 0) notes.push(`保留 ${keptResumable.length} 个未完成/暂停的续传任务`)
+      if (keptManaged.length > 0) notes.push(`保留 ${keptManaged.length} 个应用托管的导入副本`)
+      setDialog({
+        title: '清空历史归档记录',
+        message: `将移除 ${droppable.length} 条历史记录（已下载的本地文件与外部原片不会被删除${notes.length ? `；已自动${notes.join('、')}` : ''}）。`,
+        code: 'HISTORY_CLEAR_CONFIRM',
+        suggestions: ['如需删除磁盘文件，请在卡片右键选择「移除并移入回收站」'],
+        primary: {
+          label: `确认清空 (${droppable.length})`,
+          run: () => {
+            const fresh = computeHistoryClearBuckets()
+            const freshSet = new Set(fresh.droppable)
+            const finalIds = droppable.filter((id) => freshSet.has(id))
+            void unlinkHistoryMedia(finalIds)
+            setHistoryDrawerOpenState(false)
+          },
+        },
+      })
+      return
+    }
+    if (keptManaged.length > 0) {
+      setDialog({
+        title: '删除历史中的托管导入副本？',
+        message: `当前历史归档仅剩 ${keptManaged.length} 个应用托管导入副本（位于应用私有 imports 目录），确认后将永久删除这些副本文件。`,
+        code: 'HISTORY_MANAGED_CLEAR_CONFIRM',
+        suggestions: ['若想保留副本文件，请点取消并先调入本次工作台'],
+        primary: {
+          label: `永久删除副本 (${keptManaged.length})`,
+          run: () => {
+            const fresh = computeHistoryClearBuckets()
+            const freshSet = new Set(fresh.keptManaged)
+            const finalIds = keptManaged.filter((id) => freshSet.has(id))
+            if (finalIds.length > 0) void executeRemoveManyMedia(finalIds, true)
+            setHistoryDrawerOpenState(false)
+          },
+        },
+      })
+      return
+    }
+    pushToast({
+      kind: 'inline',
+      tone: 'info',
+      title: keptResumable.length > 0 ? '历史中仅剩未完成/暂停的续传任务，已为你安全保留' : '当前没有可清理的历史记录',
+    })
   }
 
   const upsertBatchRecords = (items: ResolvedBatch[]) => {
@@ -1482,7 +1796,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       id: keyId,
       url: raw.original_link || '',
       label: raw.source_label ? `${raw.source_label} · ${raw.title}` : raw.title,
-      platform: mediaById[mediaId]?.platform ?? (mediaId.startsWith('ext:') ? 'web' : 'telegram'),
+      platform: mediaById[mediaId]?.platform ?? (mediaId.startsWith('ext:') && isNonTelegramMediaId(mediaId) ? 'web' : 'telegram'),
       mediaIds: matched,
       createdAt: 0,
     }
@@ -1527,11 +1841,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return filterExistingBatch(batchesById[latestBatchId])
   }, [latestBatchId, batchesById, rawMap])
 
-  const dismissLatestBatch = () => {
-    if (batchFilterId && batchFilterId === latestBatchId) {
+  const dismissLatestBatch = (targetBatchId?: string) => {
+    const bid = targetBatchId ?? live.current.latestBatchId
+    if (!bid) {
       setBatchFilterId(null)
+      setLatestBatchId(null)
+      return
     }
-    setLatestBatchId(null)
+    if (live.current.batchFilterId === bid) setBatchFilterId(null)
+    if (live.current.latestBatchId === bid) setLatestBatchId(null)
   }
 
   const parse = (text: string) => {
@@ -1591,6 +1909,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const allResolved: RustMediaDescriptor[] = []
       const perLinkBatches: ResolvedBatch[] = []
       let lastErr: string | null = null
+      let lastErrIsTelegram = false
       for (const l of targets) {
         if (l.platform === 'telegram' && tgSessionEpochRef.current !== startTgEpoch) {
           continue
@@ -1623,12 +1942,28 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             })
           }
         } catch (err) {
+          if (l.platform === 'telegram' && tgSessionEpochRef.current !== startTgEpoch) continue
           lastErr = String(err)
+          lastErrIsTelegram = l.platform === 'telegram'
         }
       }
       setParsing(null)
 
-      if (!allResolved.length) {
+      let commitResolved = allResolved
+      let commitPerLinkBatches = perLinkBatches
+      let commitTargets = targets
+      if (tgSessionEpochRef.current !== startTgEpoch) {
+        if (lastErrIsTelegram) lastErr = null
+        commitResolved = allResolved.filter((d) => isNonTelegramMediaId(d.media_id))
+        commitPerLinkBatches = perLinkBatches
+          .filter((b) => b.platform !== 'telegram')
+          .map((b) => ({ ...b, mediaIds: b.mediaIds.filter((id) => isNonTelegramMediaId(id)) }))
+          .filter((b) => b.mediaIds.length >= 2)
+        commitTargets = targets.filter((t) => t.platform !== 'telegram')
+        if (!commitResolved.length && !lastErr) return
+      }
+
+      if (!commitResolved.length) {
         if (lastErr) {
           if (handleDailyQuotaError(lastErr)) return
           showErrorDialogFromMessage(lastErr, hasExternal)
@@ -1638,27 +1973,28 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return
       }
 
-      const added = upsertResolvedDescriptors(allResolved)
-      const resolvedIds = allResolved.map((d) => d.media_id)
-      const toStore = [...perLinkBatches]
+      const added = upsertResolvedDescriptors(commitResolved)
+      const resolvedIds = commitResolved.map((d) => d.media_id)
+      const toStore = [...commitPerLinkBatches]
       let activeBatchId: string | null = null
       if (resolvedIds.length >= 2) {
-        if (perLinkBatches.length === 1 && targets.length === 1) {
-          activeBatchId = perLinkBatches[0].id
+        if (commitPerLinkBatches.length === 1 && commitTargets.length === 1) {
+          activeBatchId = commitPerLinkBatches[0].id
         } else {
+          const anchorTarget = commitTargets[0] ?? targets[0]
           const combined: ResolvedBatch = {
             id: uid('batch'),
-            url: targets[0].url,
+            url: anchorTarget.url,
             label:
-              targets.length > 1
-                ? `${targets.length} 条链接合集（共 ${resolvedIds.length} 个视频）`
-                : allResolved[0].source_label
-                  ? `${allResolved[0].source_label} · ${allResolved[0].title || targets[0].label}`
-                  : allResolved[0].title || targets[0].label,
-            platform: targets[0].platform ?? 'web',
+              commitTargets.length > 1
+                ? `${commitTargets.length} 条链接合集（共 ${resolvedIds.length} 个视频）`
+                : commitResolved[0].source_label
+                  ? `${commitResolved[0].source_label} · ${commitResolved[0].title || anchorTarget.label}`
+                  : commitResolved[0].title || anchorTarget.label,
+            platform: anchorTarget.platform ?? 'web',
             mediaIds: resolvedIds,
             createdAt: Date.now(),
-            sourceKind: targets.length > 1 ? 'multi_input' : 'single_link',
+            sourceKind: commitTargets.length > 1 ? 'multi_input' : 'single_link',
           }
           toStore.push(combined)
           activeBatchId = combined.id
@@ -1667,12 +2003,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       upsertBatchRecords(toStore)
       setLatestBatchId(activeBatchId)
       setBatchFilterId(null)
-      setFresh(added)
-      setSelectedId(allResolved[0].media_id)
+      setWorkbenchScopeState('session')
+      setFresh(added.length ? added : resolvedIds)
+      setSelectedId(commitResolved[0].media_id)
       setSourceFilter(null)
       if (resolvedIds.length >= 2) {
         const priv = live.current.settings.privacy_mode
-        const firstIsImg = allResolved[0].video.mime_type.startsWith('image/')
+        const firstIsImg = commitResolved[0].video.mime_type.startsWith('image/')
         showBanner({
           tone: 'success',
           sticky: true,
@@ -1680,25 +2017,34 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             ? `解析完成 · 共 ${resolvedIds.length} 个视频（新增 ${added.length} 个）`
             : `已定位同链接 ${resolvedIds.length} 个视频`,
           detail: maskPrivacyTitle(
-            allResolved[0].title || allResolved[0].video.file_name,
+            commitResolved[0].title || commitResolved[0].video.file_name,
             priv,
             firstIsImg ? 'image' : 'video',
           ),
           action: {
             label: `全部下载 (${resolvedIds.length})`,
             run: () => {
-              enqueueMany(resolvedIds)
+              const sess = new Set(live.current.sessionMediaIds)
+              const allow = new Set(
+                live.current.mediaIds.filter((id) => (live.current.workbenchScope === 'session' ? sess.has(id) : !sess.has(id))),
+              )
+              const scopedIds = resolvedIds.filter((id) => allow.has(id) && !!live.current.rawMap[id])
+              if (!scopedIds.length) {
+                pushToast({ kind: 'inline', tone: 'info', title: '该批次已不在当前视图范围内' })
+                return
+              }
+              enqueueMany(scopedIds)
             },
           },
         })
       } else if (added.length) {
         const priv = live.current.settings.privacy_mode
-        const firstIsImg = allResolved[0].video.mime_type.startsWith('image/')
+        const firstIsImg = commitResolved[0].video.mime_type.startsWith('image/')
         showBanner({
           tone: 'success',
           title: `解析完成 · 新增 ${added.length} 个视频`,
           detail: maskPrivacyTitle(
-            allResolved[0].title || allResolved[0].video.file_name,
+            commitResolved[0].title || commitResolved[0].video.file_name,
             priv,
             firstIsImg ? 'image' : 'video',
           ),
@@ -1714,13 +2060,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     local_path: string
     cover_url: string | null
     owned_media_seq?: number
+    managed_copy?: boolean
   }) => {
     noteOwnedMediaSeq(res.owned_media_seq)
+    if (res.managed_copy) {
+      setManagedCopyIds((prev) => (prev.includes(res.descriptor.media_id) ? prev : [...prev, res.descriptor.media_id]))
+    }
     upsertResolvedDescriptors([res.descriptor])
     setLocalPaths((prev) => ({ ...prev, [res.descriptor.media_id]: res.local_path }))
     if (res.cover_url) {
       setCoverUrls((prev) => ({ ...prev, [res.descriptor.media_id]: res.cover_url! }))
     }
+    setWorkbenchScopeState('session')
     setSelectedId(res.descriptor.media_id)
     setFresh([res.descriptor.media_id])
     setSourceFilter(null)
@@ -1776,8 +2127,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         return next
       })
+      setWorkbenchScopeState('session')
       setSelectedId(imported[0].descriptor.media_id)
-      setFresh(added)
+      setFresh(added.length ? added : imported.map((r) => r.descriptor.media_id))
       setSourceFilter(null)
       navigate('workbench')
       pushToast({
@@ -1796,48 +2148,66 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     refreshingMediaRef.current = true
     setRefreshingMedia(true)
     try {
-      const candidates: { id: string; path: string; isLocalImport: boolean }[] = []
-      const taskByMedia = new Map<string, DownloadTask>()
-      for (const t of live.current.tasks) taskByMedia.set(t.mediaId, t)
-
+      const startTgEpoch = tgSessionEpochRef.current
+      const withoutPath: string[] = []
+      const candidates: { id: string; path: string; isLocalImport: boolean; current: () => boolean }[] = []
       for (const id of live.current.mediaIds) {
         const m = live.current.mediaById[id]
-        const t = taskByMedia.get(id)
-        if (t && (t.status === 'downloading' || t.status === 'queued')) continue
-        const isLocalImport = id.startsWith('local:') || m?.platform === 'local'
-        const hasLocalCopy =
-          isLocalImport ||
-          t?.status === 'done' ||
-          !!live.current.localPaths[id] ||
-          !!t?.localPath ||
-          !!m?.localPath
-        if (!hasLocalCopy) continue
-        const p =
-          t?.localPath ||
-          live.current.localPaths[id] ||
-          m?.localPath ||
-          (m ? filePath(m, live.current.downloadDir) : '')
-        if (p) candidates.push({ id, path: p, isLocalImport })
+        const raw = live.current.rawMap[id]
+        const t = taskFor(id)
+        if (!raw || !m || t?.status === 'downloading' || t?.status === 'queued') continue
+        const isLocalImport = id.startsWith('local:') || m.platform === 'local'
+        const localPath = live.current.localPaths[id]
+        if (!isLocalImport && t?.status !== 'done' && !localPath && !t?.localPath && !m.localPath) continue
+        const path = t?.localPath || localPath || m.localPath || (isLocalImport ? '' : filePath(m, live.current.downloadDir))
+        if (!path) {
+          withoutPath.push(id)
+          continue
+        }
+        // Task updates replace the object even when a re-download reuses its ID and path.
+        const current = () => {
+          const cur = live.current
+          const item = cur.mediaById[id]
+          if (!item || cur.rawMap[id] !== raw || taskFor(id) !== t || cur.localPaths[id] !== localPath) return false
+          if (!isNonTelegramMediaId(id) && tgSessionEpochRef.current !== startTgEpoch) return false
+          return (t?.localPath || cur.localPaths[id] || filePath(item, cur.downloadDir)) === path
+        }
+        candidates.push({ id, path, isLocalImport, current })
       }
 
+      const metas = candidates.length && backend.isTauri()
+        ? await backend.checkLocalFilesMeta(candidates.map((c) => c.path)).catch(() => [])
+        : []
+      const missingImports = candidates
+        .filter((c, i) => c.isLocalImport && isConfirmedMissing(metas[i]) && c.current())
+        .map((c) => c.id)
+      const removed = new Set(
+        missingImports.length
+          ? await removeCachedIds(missingImports, false, () => void refreshMediaList(), true)
+          : [],
+      )
       const removedLocalIds: string[] = []
       const missingDownloadedIds: string[] = []
       const presentMeta: Record<string, { sizeBytes: number; modifiedMs: number }> = {}
-
-      if (candidates.length > 0 && backend.isTauri()) {
-        const metas = await backend.checkLocalFilesMeta(candidates.map((c) => c.path))
-        candidates.forEach((c, idx) => {
-          const info = metas[idx]
-          if (!info) return
-          if (info.exists) {
-            presentMeta[c.id] = { sizeBytes: info.size_bytes, modifiedMs: info.modified_ms }
-          } else if (c.isLocalImport) {
-            removedLocalIds.push(c.id)
-          } else {
-            missingDownloadedIds.push(c.id)
-          }
-        })
-      }
+      let unverified = withoutPath.filter(isMediaVisible).length
+      let verified = 0
+      candidates.forEach((c, idx) => {
+        if (!c.current()) {
+          if (isMediaVisible(c.id)) unverified++
+          return
+        }
+        const info = metas[idx]
+        if (info?.exists) {
+          presentMeta[c.id] = { sizeBytes: info.size_bytes, modifiedMs: info.modified_ms }
+          if (isMediaVisible(c.id)) verified++
+        } else if (!isConfirmedMissing(info)) {
+          if (isMediaVisible(c.id)) unverified++
+        } else if (c.isLocalImport) {
+          if (removed.has(c.id)) removedLocalIds.push(c.id)
+        } else {
+          missingDownloadedIds.push(c.id)
+        }
+      })
 
       if (Object.keys(presentMeta).length > 0 || removedLocalIds.length > 0 || missingDownloadedIds.length > 0) {
         setFileMetaById((prev) => {
@@ -1851,10 +2221,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (removedLocalIds.length > 0) {
         const dropSet = new Set(removedLocalIds)
         setMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
+        setSessionMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
+        setManagedCopyIds((prev) => prev.filter((id) => !dropSet.has(id)))
         setSelectedId((cur) => (cur && dropSet.has(cur) ? null : cur))
         setTasks((prev) => prev.filter((t) => !dropSet.has(t.mediaId)))
         pruneMediaState(dropSet)
-        void backend.removeMediaCache(removedLocalIds).catch(() => {})
       }
 
       if (missingDownloadedIds.length > 0) {
@@ -1871,18 +2242,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         void refreshDiskFree(live.current.downloadDir)
       }
 
-      const totalChanged = removedLocalIds.length + missingDownloadedIds.length
-      if (totalChanged > 0) {
-        const parts: string[] = []
-        if (removedLocalIds.length > 0) parts.push(`移除 ${removedLocalIds.length} 个已删本地视频`)
-        if (missingDownloadedIds.length > 0) parts.push(`重置 ${missingDownloadedIds.length} 个已删下载状态`)
-        pushToast({ kind: 'inline', tone: 'info', title: '已同步本地文件状态', body: parts.join(' · ') })
-      } else if (!opts?.silent) {
+      const removedCount = removedLocalIds.filter(isMediaVisible).length
+      const resetCount = missingDownloadedIds.filter(isMediaVisible).length
+      const parts: string[] = []
+      if (removedCount) parts.push(`移除 ${removedCount} 个已删本地视频`)
+      if (resetCount) parts.push(`重置 ${resetCount} 个已删下载状态`)
+      if (unverified && !opts?.silent) parts.push(`${unverified} 个文件暂时无法校验`)
+      if (parts.length) {
+        pushToast({ kind: 'inline', scope: visibleScope(), tone: 'info', title: '本地文件检查结果', body: parts.join(' · ') })
+      } else if (!opts?.silent && !missingImports.some(isMediaVisible)) {
         pushToast({
           kind: 'inline',
           tone: 'ok',
           title: '媒体列表已是最新',
-          body: candidates.length ? `已校验 ${candidates.length} 个本地文件，均正常存在` : '当前暂无已下载或本地视频',
+          scope: visibleScope(),
+          body: verified ? `已校验 ${verified} 个本地文件，均正常存在` : '当前暂无已下载或本地视频',
         })
       }
     } finally {
@@ -1953,7 +2327,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           return
         }
         const added = upsertResolvedDescriptors(list)
-        setFresh(added)
+        setWorkbenchScopeState('session')
+        setFresh(added.length ? added : list.map((d) => d.media_id))
         setSelectedId(list[0].media_id)
         if (added.length) {
           showBanner({
@@ -2036,56 +2411,140 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
       return changed ? next : prev
     })
+    let batchesChanged = false
+    const nextBatches: Record<string, ResolvedBatch> = {}
     const removedBatchIds = new Set<string>()
-    setBatchesById((prev) => {
-      let changed = false
-      const next: Record<string, ResolvedBatch> = {}
-      for (const [bid, batch] of Object.entries(prev)) {
-        const filteredIds = batch.mediaIds.filter((id) => !dropSet.has(id))
-        if (filteredIds.length !== batch.mediaIds.length) changed = true
-        if (filteredIds.length >= 2) {
-          next[bid] = filteredIds.length === batch.mediaIds.length ? batch : { ...batch, mediaIds: filteredIds }
-        } else {
-          removedBatchIds.add(bid)
-          changed = true
-        }
+    for (const [bid, batch] of Object.entries(live.current.batchesById)) {
+      const filteredIds = batch.mediaIds.filter((id) => !dropSet.has(id))
+      if (filteredIds.length !== batch.mediaIds.length) batchesChanged = true
+      if (filteredIds.length >= 2) {
+        nextBatches[bid] = filteredIds.length === batch.mediaIds.length ? batch : { ...batch, mediaIds: filteredIds }
+      } else {
+        removedBatchIds.add(bid)
+        batchesChanged = true
       }
-      if (changed) saveStoredBatches(next)
-      return changed ? next : prev
+    }
+    if (batchesChanged) {
+      saveStoredBatches(nextBatches)
+      setBatchesById(nextBatches)
+      live.current.batchesById = nextBatches
+    }
+    const inSession = live.current.workbenchScope === 'session'
+    const remainingIds = live.current.mediaIds.filter(
+      (id) => !dropSet.has(id) && live.current.sessionIdSet.has(id) === inSession,
+    )
+    const remainingIdSet = new Set(remainingIds)
+    const isBatchDead = (bid: string | null) => {
+      if (!bid) return false
+      if (removedBatchIds.has(bid)) return true
+      const b = nextBatches[bid] ?? getBatchById(bid)
+      if (!b) return true
+      return b.mediaIds.filter((id) => remainingIdSet.has(id)).length < 2
+    }
+    if (isBatchDead(live.current.latestBatchId)) setLatestBatchId(null)
+    if (isBatchDead(live.current.batchFilterId)) setBatchFilterId(null)
+  }
+
+  const executeRemoveManyMedia = async (ids: string[], deleteManagedCopies = false, singleMode = false, trashedPath?: string) => {
+    const validIds = [...new Set(ids)].filter((id) => !!live.current.rawMap[id])
+    if (!validIds.length) return
+    const managedSet = new Set(live.current.managedCopyIds)
+    const hasManagedTarget = deleteManagedCopies && validIds.some((id) => managedSet.has(id))
+    const okIds = await removeCachedIds(validIds, hasManagedTarget, (failed) => {
+      if (singleMode && failed.length) void removeMedia(failed[0], trashedPath)
+      else removeManyMedia(failed)
     })
-    if (removedBatchIds.size > 0) {
-      setLatestBatchId((cur) => (cur && removedBatchIds.has(cur) ? null : cur))
-      setBatchFilterId((cur) => (cur && removedBatchIds.has(cur) ? null : cur))
+    if (!okIds.length) return
+    const dropSet = new Set(okIds)
+    const firstTitle = live.current.mediaById[okIds[0]]?.title
+    const visible = isMediaVisible(okIds[0])
+    cancelAndDropTasksForMediaIds(dropSet)
+    setMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
+    setSessionMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
+    setManagedCopyIds((prev) => prev.filter((id) => !dropSet.has(id)))
+    setSelectedId((cur) => (cur && dropSet.has(cur) ? null : cur))
+    pruneMediaState(dropSet)
+    if (trashedPath) {
+      if (!visible) return
+      pushToast({
+        kind: 'inline',
+        tone: 'ok',
+        title: live.current.isMobileLayout ? '已从列表移除并删除本地副本' : '已移除记录并将本地文件移入回收站',
+        scope: visibleScope(),
+        body: maskPrivacyPath(trashedPath, live.current.settings.privacy_mode),
+      })
+    } else if (singleMode && visible) {
+      pushToast({
+        kind: 'inline',
+        tone: 'info',
+        title: '已从列表移除',
+        scope: visibleScope(),
+        body: maskPrivacyTitle(firstTitle || '', live.current.settings.privacy_mode),
+      })
+    } else if (!singleMode) {
+      pushToast({ kind: 'inline', tone: 'info', title: `已从列表移除 ${okIds.length} 个视频` })
     }
   }
 
-  const removeMedia = (id: string) => {
-    const title = live.current.mediaById[id]?.title
-    cancelAndDropTasksForMediaIds(new Set([id]))
-    setMediaIds((ids) => ids.filter((i) => i !== id))
-    setSelectedId((s) => (s === id ? null : s))
-    pruneMediaState(new Set([id]))
-    void backend.removeMediaCache([id]).catch(() => {})
-    const mRemoved = live.current.mediaById[id]
-    pushToast({
-      kind: 'inline',
-      tone: 'info',
-      title: '已从列表移除',
-      body: mRemoved
-        ? maskPrivacyTitle(mRemoved.title, live.current.settings.privacy_mode, mRemoved.mediaKind === 'image' ? 'image' : 'video')
-        : title ? maskPrivacyTitle(title, live.current.settings.privacy_mode) : undefined,
-    })
+  const removeMedia = async (id: string, trashedPath?: string) => {
+    const raw = live.current.rawMap[id]
+    if (!raw) return
+    const task = taskFor(id)
+    const currentPath = () => taskFor(id)?.localPath || live.current.localPaths[id] || live.current.mediaById[id]?.localPath
+    const path = currentPath()
+    if (trashedPath && path !== trashedPath) return
+    if (live.current.managedCopyIds.includes(id)) {
+      const [info] = path ? await backend.checkLocalFilesMeta([path]).catch(() => []) : []
+      if (live.current.rawMap[id] !== raw || taskFor(id) !== task || currentPath() !== path) return
+      if (isConfirmedMissing(info)) {
+        await executeRemoveManyMedia([id], true, true, trashedPath)
+        return
+      }
+      if (trashedPath || !info?.exists) {
+        pushToast({
+          kind: 'inline',
+          mediaId: id,
+          tone: 'bad',
+          title: '暂时无法确认副本状态，已保留记录',
+          actions: [{ label: '重试', run: () => void removeMedia(id, trashedPath) }],
+        })
+        return
+      }
+      if (!isMediaVisible(id)) return
+      const title = maskPrivacyTitle(live.current.mediaById[id]?.title || '', live.current.settings.privacy_mode)
+      setDialog({
+        title: '移除应用托管的导入副本？',
+        message: `「${title || '该媒体'}」是由应用托管的导入副本，移除后将永久删除应用私有 imports 目录中的副本文件。`,
+        code: 'MANAGED_COPY_DELETE_CONFIRM',
+        suggestions: ['外部磁盘上的原始文件不受影响'],
+        primary: {
+          label: '确认移除并删除副本',
+          run: () => void executeRemoveManyMedia([id], true, true),
+        },
+      })
+      return
+    }
+    await executeRemoveManyMedia([id], false, true, trashedPath)
   }
 
   const removeManyMedia = (ids: string[]) => {
     if (!ids.length) return
-    const dropSet = new Set(ids)
-    cancelAndDropTasksForMediaIds(dropSet)
-    setMediaIds((prev) => prev.filter((id) => !dropSet.has(id)))
-    setSelectedId((cur) => (cur && dropSet.has(cur) ? null : cur))
-    pruneMediaState(dropSet)
-    void backend.removeMediaCache(ids).catch(() => {})
-    pushToast({ kind: 'inline', tone: 'info', title: `已从列表移除 ${ids.length} 个视频` })
+    const managedSet = new Set(live.current.managedCopyIds)
+    const managedCount = ids.filter((id) => managedSet.has(id)).length
+    if (managedCount > 0) {
+      setDialog({
+        title: '移除包含托管副本的媒体？',
+        message: `所选 ${ids.length} 项中有 ${managedCount} 项为应用托管导入副本，确认移除后将永久删除这些副本文件。`,
+        code: 'MANAGED_COPY_DELETE_CONFIRM',
+        suggestions: ['外部磁盘上的原始文件不受影响'],
+        primary: {
+          label: `确认移除 (${ids.length})`,
+          run: () => void executeRemoveManyMedia(ids, true),
+        },
+      })
+      return
+    }
+    void executeRemoveManyMedia(ids)
   }
 
   const removeMediaAndTrashFile = async (id: string) => {
@@ -2093,30 +2552,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const task = live.current.tasks.find((t) => t.mediaId === id)
     const target = task?.localPath || m?.localPath || live.current.localPaths[id]
     if (!target) {
-      removeMedia(id)
+      await removeMedia(id)
       return
     }
     try {
       await backend.trashLocalFile(target, null)
-      cancelAndDropTasksForMediaIds(new Set([id]))
-      setMediaIds((ids) => ids.filter((i) => i !== id))
-      setSelectedId((s) => (s === id ? null : s))
-      pruneMediaState(new Set([id]))
-      void backend.removeMediaCache([id]).catch(() => {})
-      pushToast({
-        kind: 'inline',
-        tone: 'ok',
-        title: live.current.isMobileLayout ? '已从列表移除并删除本地副本' : '已移除记录并将本地文件移入回收站',
-        body: m
-          ? maskPrivacyTitle(m.title, live.current.settings.privacy_mode, m.mediaKind === 'image' ? 'image' : 'video')
-          : maskPrivacyPath(target, live.current.settings.privacy_mode),
-      })
+      await removeMedia(id, target)
     } catch (e) {
       pushToast({
         kind: 'inline',
         tone: 'bad',
         title: '删除本地文件失败',
-        body: String(e),
+        body: scrubPrivacyDiagnostic(String(e), live.current.settings.privacy_mode),
       })
     }
   }
@@ -2131,6 +2578,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (!raw) return
     const isSaved = raw.source_label.includes('收藏夹') || raw.original_link.toLowerCase().includes('tg://saved')
     const baseName = raw.video.file_name || 'video.mp4'
+    const reqTgEpoch = tgSessionEpochRef.current
     void backend
       .startDownload({
         mediaId,
@@ -2142,6 +2590,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         qualityOverride: clampOssWebQuality(qualityOverride) ?? null,
       })
       .catch((e) => {
+        if (!isNonTelegramMediaId(mediaId) && tgSessionEpochRef.current !== reqTgEpoch) return
         const msg = String(e)
         if (handleDailyQuotaError(msg)) {
           setTasks((ts) => ts.filter((t) => t.mediaId !== mediaId))
@@ -2215,10 +2664,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     startTaskInBackend(mediaId, undefined, qualityOverride)
     pushToast({
       kind: 'inline',
+      mediaId,
       tone: 'ok',
       title: '已加入多线程下载队列',
       body: maskPrivacyTitle(m.title, live.current.settings.privacy_mode, m.mediaKind === 'image' ? 'image' : 'video'),
-      actions: [{ label: '查看', run: () => navigate('downloads') }],
+      actions: [{ label: '查看', run: () => isMediaVisible(mediaId) && navigate('downloads') }],
     })
   }
 
@@ -2274,7 +2724,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     })
 
     if (!startIds.length) {
-      pushToast({ kind: 'inline', tone: 'info', title: '该组视频已全部在下载队列或已完成' })
+      if (unique.some(isMediaVisible)) {
+        pushToast({ kind: 'inline', scope: visibleScope(), tone: 'info', title: '该组视频已全部在下载队列或已完成' })
+      }
       return 0
     }
 
@@ -2298,10 +2750,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const effectiveQ = qualityOverride ?? existingByMedia.get(id)?.requestedQuality
       startTaskInBackend(id, undefined, effectiveQ)
     }
+    const visibleCount = startIds.filter(isMediaVisible).length
+    if (!visibleCount) return startIds.length
     pushToast({
       kind: 'inline',
+      scope: visibleScope(),
       tone: 'ok',
-      title: `已将 ${startIds.length} 个视频全部加入下载队列`,
+      title: live.current.settings.privacy_mode ? '已加入下载队列' : `已将 ${visibleCount} 个视频加入下载队列`,
       actions: [{ label: '查看队列', run: () => navigate('downloads') }],
     })
     return startIds.length
@@ -2310,7 +2765,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const importDescriptors = (list: RustMediaDescriptor[], autoDownload = false) => {
     if (!list.length) return
     const added = upsertResolvedDescriptors(list)
-    setFresh(added)
+    setWorkbenchScopeState('session')
+    setFresh(added.length ? added : list.map((d) => d.media_id))
     setSelectedId(list[0].media_id)
     setSourceFilter(null)
     navigate('workbench')
@@ -2371,11 +2827,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         startTaskInBackend(d.media_id, d)
       }
     }
-    pushToast({
-      kind: 'inline',
-      tone: 'ok',
-      title: `已导入并开始批量下载 ${startItems.length} 个视频`,
-      actions: [{ label: '下载管理', run: () => navigate('downloads') }],
+    // 等本次导入更新会话和媒体索引后，再按可见范围计数。
+    window.requestAnimationFrame(() => {
+      if (bossHideEpochRef.current !== bossHideEpoch) return
+      const visibleCount = startItems.filter((d) => isMediaVisible(d.media_id)).length
+      if (!visibleCount) return
+      pushToast({
+        kind: 'inline',
+        scope: visibleScope(),
+        tone: 'ok',
+        title: live.current.settings.privacy_mode ? '已导入并开始批量下载' : `已导入并开始批量下载 ${visibleCount} 个视频`,
+        actions: [{ label: '下载管理', run: () => navigate('downloads') }],
+      })
     })
   }
 
@@ -2432,6 +2895,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       )
       pushToast({
         kind: 'inline',
+        mediaId: t.mediaId,
         tone: 'info',
         title: '已取消下载并清理临时分片',
         body: m ? maskPrivacyTitle(m.title, live.current.settings.privacy_mode, m.mediaKind === 'image' ? 'image' : 'video') : undefined,
@@ -2525,7 +2989,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const next = typeof force === 'boolean' ? force : !live.current.settings.privacy_mode
     updateSettings({ privacy_mode: next })
   }
-  const triggerBossHide = () => {
+  const applyBossHide = () => {
+    bossHideEpochRef.current++
     document.querySelectorAll('video, audio').forEach((el) => {
       const mediaEl = el as HTMLMediaElement
       try {
@@ -2536,9 +3001,28 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     })
     window.dispatchEvent(new CustomEvent('telepulse:boss-hide'))
+    setOnboarding(null)
+    setView('workbench')
+    setStreamSession(null)
+    setChatBrowserOpen(false)
+    if (!live.current.inspectorPinned) setInspectorOpenState(false)
+    setDialog(null)
+    setBanner(null)
+    setToasts([])
+    setLatestBatchId(null)
+    setHistoryDrawerOpenState(false)
+    setQueueDrawerOpenState(false)
+    setMobileInspectorOpenState(false)
+    setWorkbenchScopeState('session')
+    setSourceFilter(null)
+    setBatchFilterId(null)
+    setSelectedId(null)
     if (live.current.settings.boss_auto_privacy && !live.current.settings.privacy_mode) {
       updateSettings({ privacy_mode: true })
     }
+  }
+  const triggerBossHide = () => {
+    applyBossHide()
     void backend.winBossHide()
   }
   const setTheme = (mode: ThemeMode) => {
@@ -2570,7 +3054,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }
   const openInspector = (mediaId?: string) => {
-    if (mediaId) setSelectedId(mediaId)
+    if (mediaId) {
+      if (live.current.rawMap[mediaId]) {
+        const inSession = new Set(live.current.sessionMediaIds).has(mediaId)
+        setWorkbenchScopeState(inSession ? 'session' : 'history')
+      }
+      setSelectedId(mediaId)
+    }
     setInspectorOpen(true)
   }
   const setPlayer = (p: PlayerId) => updateSettings({ player: p })
@@ -2635,7 +3125,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   /* ——— 账号与配置连接 ——— */
   const isNonTelegramMediaId = (id: string) =>
-    id.startsWith('ext:') || id.startsWith('direct:') || id.startsWith('hls:') || id.startsWith('local:')
+    (id.startsWith('ext:') && !id.startsWith('ext:tgweb_img:')) ||
+    id.startsWith('direct:') || id.startsWith('hls:') || id.startsWith('local:')
 
   const clampOssWebQuality = (q?: string | null): DownloadQuality | undefined => {
     if (!q) return undefined
@@ -2645,8 +3136,39 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const clearTelegramCatalogOnAccountChange = () => {
     setMediaIds((prev) => prev.filter((id) => isNonTelegramMediaId(id)))
+    setSessionMediaIds((prev) => prev.filter((id) => isNonTelegramMediaId(id)))
+    setTasks((prev) => prev.filter((t) => isNonTelegramMediaId(t.mediaId)))
+    for (const k of [...thumbStateRef.current.keys()]) {
+      if (!isNonTelegramMediaId(k)) thumbStateRef.current.delete(k)
+    }
+    const nextRaw: Record<string, RustMediaDescriptor> = {}
+    for (const [k, v] of Object.entries(live.current.rawMap)) {
+      if (isNonTelegramMediaId(k)) nextRaw[k] = v
+    }
+    live.current.rawMap = nextRaw
     setRawMap((prev) => {
       const next: Record<string, RustMediaDescriptor> = {}
+      for (const [k, v] of Object.entries(prev)) {
+        if (isNonTelegramMediaId(k)) next[k] = v
+      }
+      return next
+    })
+    setCoverUrls((prev) => {
+      const next: Record<string, string> = {}
+      for (const [k, v] of Object.entries(prev)) {
+        if (isNonTelegramMediaId(k)) next[k] = v
+      }
+      return next
+    })
+    setLocalPaths((prev) => {
+      const next: Record<string, string> = {}
+      for (const [k, v] of Object.entries(prev)) {
+        if (isNonTelegramMediaId(k)) next[k] = v
+      }
+      return next
+    })
+    setFileMetaById((prev) => {
+      const next: Record<string, { sizeBytes: number; modifiedMs: number }> = {}
       for (const [k, v] of Object.entries(prev)) {
         if (isNonTelegramMediaId(k)) next[k] = v
       }
@@ -2655,11 +3177,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setBatchesById((prev) => {
       const next: Record<string, ResolvedBatch> = {}
       for (const [k, v] of Object.entries(prev)) {
-        if (v.platform !== 'telegram') next[k] = v
+        if (v.platform === 'telegram' || detectLinks(v.url).some((l) => l.platform === 'telegram')) continue
+        if (v.mediaIds.length >= 2 && v.mediaIds.every(isNonTelegramMediaId)) {
+          next[k] = v
+        }
       }
+      saveStoredBatches(next)
+      live.current.batchesById = next
       return next
     })
+    setLinkText((cur) => {
+      if (!cur.trim()) return cur
+      return detectLinks(cur).some((l) => l.platform === 'telegram') ? '' : cur
+    })
+    setBanner(null)
     setSelectedId((prev) => (prev && !isNonTelegramMediaId(prev) ? null : prev))
+    setStreamSession((cur) => (cur && !isNonTelegramMediaId(cur.mediaId) ? null : cur))
+    setSourceFilter((sf) =>
+      !sf ? null : sf === 'saved' || sf === 'platform:telegram' || (!sf.startsWith('region:') && !sf.startsWith('platform:')) ? null : sf,
+    )
     setLatestBatchId(null)
     setBatchFilterId(null)
     setFresh([])
@@ -2729,7 +3265,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
     try {
       const { applied } = await run
-      if (connectSeqRef.current !== seq || !applied) return
+      if (connectSeqRef.current !== seq || !applied || bossHideEpochRef.current !== bossHideEpoch) return
       setOnboarding('login')
       pushToast({
         kind: 'inline',
@@ -2954,6 +3490,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     savedConfig,
     configured,
     mediaIds,
+    sessionMediaIds,
+    currentMediaIds,
+    historyMediaIds,
+    isMediaVisible,
+    workbenchScope,
+    historyDrawerOpen,
     mediaById,
     fresh,
     latestBatch,
@@ -2977,7 +3519,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     queueDrawerOpen,
     banner,
     dialog,
-    toasts,
+    toasts: visibleToasts,
     streamSession,
     chatBrowserOpen,
     settingsSection,
@@ -3039,7 +3581,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     closeChatBrowser,
     quickConnectQr,
     openOnboarding,
-    setOnboardingStep: setOnboarding,
+    setOnboardingStep: openOnboarding,
     closeOnboarding: () => setOnboarding(null),
     applyAuthResult,
     connectConfig,
@@ -3068,6 +3610,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setInspectorPinned,
     openInspector,
     setQueueDrawerOpen,
+    setHistoryDrawerOpen,
+    setWorkbenchScope,
+    promoteHistoryToSession,
+    archiveSessionToHistory,
+    clearHistoryArchive,
     openDialog: setDialog,
     closeDialog: () => setDialog(null),
     reveal,

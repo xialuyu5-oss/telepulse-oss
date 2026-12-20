@@ -129,7 +129,7 @@ export const MediaCard = memo(function MediaCard({
             'h-full w-full object-cover transition-[transform,filter] duration-200 ease-out group-hover:scale-[1.03]',
             media.selfDestruct && 'scale-110 blur-lg brightness-75 group-hover:scale-110',
             s.privacyMode && 'scale-110 blur-xl brightness-90',
-            s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none group-hover:brightness-100',
+            !media.selfDestruct && s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none group-hover:brightness-100',
           )}
         />
         <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(180deg,rgb(0_0_0/0.4)_0%,transparent_32%,transparent_56%,rgb(0_0_0/0.72)_100%)]" />

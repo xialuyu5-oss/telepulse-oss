@@ -24,7 +24,7 @@ import { Avatar, Button, Chip, Modal, ModalFooter, ModalHeader, Segmented, Statu
 import { backend, proxyConfigToUrl } from '@/lib/backend'
 import { formatBytes } from '@/lib/format'
 import { LOCALE_OPTIONS, normalizeLocale, useI18n, type MessageKey } from '@/lib/i18n'
-import { DC_LOCATION, DOMESTIC_PLATFORMS, OVERSEAS_PLATFORMS, PlatformGlyph } from '@/lib/platforms'
+import { DC_LOCATION, DOMESTIC_PLATFORMS, OVERSEAS_PLATFORMS, PlatformGlyph, isDomesticExternalPlatform } from '@/lib/platforms'
 import { maskPrivacyAccount, maskPrivacyPath } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { PLAYER_NAMES, useAppStore, type SettingsSection } from '@/store'
@@ -763,36 +763,63 @@ function Accounts() {
                   已隔离 {configuredPlatformCookieCount} 个平台
                 </Chip>
               </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {PER_PLATFORM_COOKIE_TARGETS.map((item) => {
-                  const bound = platformCookies[item.id]?.trim() || ''
-                  return (
-                    <div key={item.id} className="flex items-center gap-2.5 rounded-lg border border-line bg-tint-1/50 px-3 py-2">
-                      <PlatformGlyph id={item.id} size={22} />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-medium text-fg">{item.name}</span>
-                          {bound && (
-                            <Chip tone="ok" size="xs">
-                              已绑定
-                            </Chip>
-                          )}
-                        </div>
-                        <div className="truncate font-mono text-[10.5px] text-fg-3">
-                          {bound ? maskPrivacyPath(bound, s.privacyMode) : item.hint}
-                        </div>
-                      </div>
-                      <Button size="xs" variant="ghost" onClick={() => pickPlatformCookie(item.id)}>
-                        {bound ? '更换' : '绑定'}
-                      </Button>
-                      {bound && (
-                        <Button size="xs" variant="ghost" onClick={() => clearPlatformCookie(item.id)}>
-                          清除
-                        </Button>
-                      )}
+              <div className="space-y-3">
+                {[
+                  {
+                    key: 'domestic',
+                    title: '国内平台独立 Cookies',
+                    badge: '默认直连',
+                    tone: 'ok' as const,
+                    items: PER_PLATFORM_COOKIE_TARGETS.filter((x) => isDomesticExternalPlatform(x.id)),
+                  },
+                  {
+                    key: 'overseas',
+                    title: '海外平台独立 Cookies',
+                    badge: '默认智能代理',
+                    tone: 'accent' as const,
+                    items: PER_PLATFORM_COOKIE_TARGETS.filter((x) => !isDomesticExternalPlatform(x.id)),
+                  },
+                ].map((group) => (
+                  <div key={group.key}>
+                    <div className="mb-1.5 flex items-center gap-2 px-0.5">
+                      <span className="text-[11px] font-semibold text-fg-2">{group.title}</span>
+                      <Chip tone={group.tone} size="xs">
+                        {group.badge} · {group.items.length} 站
+                      </Chip>
                     </div>
-                  )
-                })}
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {group.items.map((item) => {
+                        const bound = platformCookies[item.id]?.trim() || ''
+                        return (
+                          <div key={item.id} className="flex items-center gap-2.5 rounded-lg border border-line bg-tint-1/50 px-3 py-2">
+                            <PlatformGlyph id={item.id} size={22} />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-medium text-fg">{item.name}</span>
+                                {bound && (
+                                  <Chip tone="ok" size="xs">
+                                    已绑定
+                                  </Chip>
+                                )}
+                              </div>
+                              <div className="truncate font-mono text-[10.5px] text-fg-3">
+                                {bound ? maskPrivacyPath(bound, s.privacyMode) : item.hint}
+                              </div>
+                            </div>
+                            <Button size="xs" variant="ghost" onClick={() => pickPlatformCookie(item.id)}>
+                              {bound ? '更换' : '绑定'}
+                            </Button>
+                            {bound && (
+                              <Button size="xs" variant="ghost" onClick={() => clearPlatformCookie(item.id)}>
+                                清除
+                              </Button>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           </Group>
