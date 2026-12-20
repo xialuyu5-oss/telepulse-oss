@@ -696,9 +696,9 @@ export function dcLocationLabel(dc: number, locale?: string): string {
 }
 
 export const EXAMPLE_LINKS = [
-  { label: 'Telegram', url: 'https://t.me/Telegram/441' },
-  { label: '哔哩哔哩', url: 'https://www.bilibili.com/video/BV1xx411c7mD' },
-  { label: 'YouTube', url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' },
+  { id: 'telegram' as const, label: 'Telegram', shortUrl: 't.me/Telegram/441', url: 'https://t.me/Telegram/441' },
+  { id: 'bilibili' as const, label: '哔哩哔哩', shortUrl: 'bilibili.com/BV1xx…', url: 'https://www.bilibili.com/video/BV1xx411c7mD' },
+  { id: 'youtube' as const, label: 'YouTube', shortUrl: 'youtu.be/jNQXAC…', url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' },
 ]
 
 export function exampleLinks(locale?: string) {

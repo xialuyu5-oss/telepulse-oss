@@ -17,6 +17,7 @@ TelePulse OSS 本体采用 **MIT License** 开源，核心 Rust 工作区与前�
 | `react` / `react-dom` / `vite` | 前端 UI 渲染与构建工具链 | MIT |
 | `lucide-react` | 前端矢量图标库 | ISC |
 | `tailwindcss` | 前端原子化样式框架 | MIT |
+| `@fontsource-variable/geist` / `@fontsource-variable/geist-mono` | 离线内嵌拉丁/等宽可变 `.woff2` 字体（UI 3.0 双轨排版） | SIL OFL 1.1 / MIT |
 
 ## 外部 CLI 工具说明（非静态/动态链接）
 

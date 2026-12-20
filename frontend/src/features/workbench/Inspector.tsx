@@ -65,6 +65,7 @@ export function Inspector() {
       open={s.inspectorOpen}
       onClose={() => s.setInspectorOpen(false)}
       pinned={s.inspectorPinned}
+      backdrop={false}
       width={s.inspectorPinned ? 332 : 380}
       ariaLabel={t('inspector.title')}
     >

@@ -1,6 +1,6 @@
 import { memo } from 'react'
 import { ArrowDownToLine, ExternalLink, FolderOpen, Pause, Play, RotateCcw, X } from 'lucide-react'
-import { Button, Chip, GlassDrawer, IconButton, Progress } from '@/components/ui'
+import { Button, Chip, GlassDrawer, IconButton, Progress, useDrawerPresence } from '@/components/ui'
 import { formatBytes } from '@/lib/format'
 import { maskPrivacyTitle, scrubPrivacyDiagnostic } from '@/lib/privacy'
 import { filePath, useAppStore, useTasks } from '@/store'
@@ -8,15 +8,20 @@ import { filePath, useAppStore, useTasks } from '@/store'
 const MB = 1024 ** 2
 
 export const TransferQueueDrawer = memo(function TransferQueueDrawer() {
+  const { queueDrawerOpen } = useAppStore()
+  const present = useDrawerPresence(queueDrawerOpen)
+  if (!present) return null
+  return <TransferQueueDrawerBody />
+})
+
+function TransferQueueDrawerBody() {
   const s = useAppStore()
   const tasks = useTasks()
 
   const active = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued')
   const resumable = tasks.filter((t) => t.status === 'paused' || t.status === 'failed')
-  const recent = tasks
-    .filter((t) => t.status !== 'downloading' && t.status !== 'queued')
-    .slice(0, 6)
-  const list = [...active, ...recent].slice(0, 12)
+  const done = tasks.filter((t) => t.status === 'done').slice(0, 6)
+  const list = [...active, ...resumable, ...done].slice(0, 16)
   const speed = tasks
     .filter((t) => t.status === 'downloading')
     .reduce((acc, t) => acc + t.speed, 0)
@@ -29,19 +34,23 @@ export const TransferQueueDrawer = memo(function TransferQueueDrawer() {
       ariaLabel="快速传输队列"
       className="select-none"
     >
-      <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-4">
-        <ArrowDownToLine size={16} className="text-accent-fg" />
-        <h2 className="flex-1 text-sm font-semibold text-fg">快速传输队列</h2>
-        {speed > 0 && (
-          <Chip tone="accent" className="font-mono tabular-nums">
-            {(speed / MB).toFixed(1)} MB/s
-          </Chip>
-        )}
+      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--tp-glass-border)] px-5 py-3.5">
+        <div className="min-w-0 flex-1">
+          <div className="tp-eyebrow text-fg-3">TRANSFER · QUEUE</div>
+          <div className="mt-0.5 flex items-center gap-2">
+            <h2 className="text-title font-semibold text-fg">快速传输队列</h2>
+            {speed > 0 && (
+              <Chip tone="accent" className="tp-readout">
+                {(speed / MB).toFixed(1)} MB/s
+              </Chip>
+            )}
+          </div>
+        </div>
         <IconButton icon={X} label="关闭队列抽屉" size="sm" onClick={() => s.setQueueDrawerOpen(false)} />
       </div>
 
       {(active.length > 0 || resumable.length > 0) && (
-        <div className="flex shrink-0 items-center justify-between border-b border-line bg-tint-1 px-5 py-2.5 text-micro text-fg-2">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--tp-glass-border)] px-5 py-2.5 text-micro text-fg-2">
           <span>
             {active.length > 0
               ? `${active.length} 项正在传输或排队`
@@ -80,11 +89,11 @@ export const TransferQueueDrawer = memo(function TransferQueueDrawer() {
             const displayError = t.error ? scrubPrivacyDiagnostic(t.error, s.privacyMode) : ''
 
             return (
-              <div key={t.id} className="rounded-2xl border border-line bg-surface/90 p-3.5 transition-colors hover:border-line-strong">
+              <div key={t.id} className="rounded-xl border border-transparent bg-[var(--tp-glass-row)] p-3.5 transition-colors hover:border-[var(--tp-glass-border)] hover:bg-[var(--tp-glass-row-hover)]">
                 <div className="flex items-start gap-2.5">
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-body font-medium text-fg">{title}</div>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-[11px] text-fg-3 tabular-nums">
+                    <div className="truncate text-card font-medium text-fg">{title}</div>
+                    <div className="tp-readout mt-1 flex items-center gap-2 text-[11px] text-fg-3">
                       <span>
                         {formatBytes(t.received)}
                         {t.total > 0 ? ` / ${formatBytes(t.total)}` : ''}
@@ -122,7 +131,7 @@ export const TransferQueueDrawer = memo(function TransferQueueDrawer() {
         )}
       </div>
 
-      <div className="shrink-0 border-t border-line bg-tint-1 p-4">
+      <div className="shrink-0 border-t border-[var(--tp-glass-border)] p-4">
         <Button
           variant="primary"
           size="md"
@@ -138,4 +147,4 @@ export const TransferQueueDrawer = memo(function TransferQueueDrawer() {
       </div>
     </GlassDrawer>
   )
-})
+}

@@ -366,11 +366,13 @@ export const Sidebar = memo(function Sidebar() {
                   s.navigate('workbench')
                 }}
                 className={cn(
-                  'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
-                  s.sourceFilter === 'platform:telegram' && 'bg-tint-2',
+                  'group flex h-9 w-9 items-center justify-center rounded-[10px] transition-all duration-200 hover:bg-tint-2',
+                  s.sourceFilter === 'platform:telegram' && 'bg-tint-2 ring-1 ring-line-strong',
                 )}
               >
-                <PlatformGlyph id="telegram" size={18} />
+                <span className={cn('inline-flex transition-all duration-200', s.sourceFilter === 'platform:telegram' ? 'opacity-100 saturate-100' : 'opacity-75 saturate-[0.65] group-hover:opacity-100 group-hover:saturate-100')}>
+                  <PlatformGlyph id="telegram" size={18} />
+                </span>
               </button>
             </Tooltip>
             <IconButton
@@ -418,11 +420,13 @@ export const Sidebar = memo(function Sidebar() {
                       s.navigate('workbench')
                     }}
                     className={cn(
-                      'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
-                      active && 'bg-tint-2',
+                      'group flex h-9 w-9 items-center justify-center rounded-[10px] transition-all duration-200 hover:bg-tint-2',
+                      active ? 'bg-tint-2 ring-1 ring-line-strong' : 'bg-tint-1/60',
                     )}
                   >
-                    <PlatformGlyph id={p.id} size={18} />
+                    <span className={cn('inline-flex transition-all duration-200', active ? 'opacity-100 saturate-100' : 'opacity-75 saturate-[0.65] group-hover:opacity-100 group-hover:saturate-100')}>
+                      <PlatformGlyph id={p.id} size={18} />
+                    </span>
                   </button>
                 </Tooltip>
               )
@@ -460,11 +464,13 @@ export const Sidebar = memo(function Sidebar() {
                       s.navigate('workbench')
                     }}
                     className={cn(
-                      'flex h-9 w-9 items-center justify-center rounded-lg transition-colors hover:bg-tint-2',
-                      active && 'bg-tint-2',
+                      'group flex h-9 w-9 items-center justify-center rounded-[10px] transition-all duration-200 hover:bg-tint-2',
+                      active ? 'bg-tint-2 ring-1 ring-line-strong' : 'bg-tint-1/60',
                     )}
                   >
-                    <PlatformGlyph id={p.id} size={18} />
+                    <span className={cn('inline-flex transition-all duration-200', active ? 'opacity-100 saturate-100' : 'opacity-75 saturate-[0.65] group-hover:opacity-100 group-hover:saturate-100')}>
+                      <PlatformGlyph id={p.id} size={18} />
+                    </span>
                   </button>
                 </Tooltip>
               )

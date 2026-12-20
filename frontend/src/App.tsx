@@ -32,6 +32,7 @@ export default function App() {
 function Shell() {
   const s = useAppStore()
   const { locale, rtl } = useI18n()
+  const modalDrawerOpen = !s.isMobileLayout && (s.historyDrawerOpen || s.queueDrawerOpen)
   return (
     <div
       lang={locale}
@@ -42,7 +43,11 @@ function Shell() {
       )}
     >
       {s.isMobileLayout ? <MobileTopBar /> : <TitleBar />}
-      <div className="flex min-h-0 flex-1">
+      <div
+        data-receded={modalDrawerOpen ? 'true' : undefined}
+        inert={modalDrawerOpen || undefined}
+        className="tp-stage-shell flex min-h-0 flex-1"
+      >
         {!s.bootstrapped ? (
           <div className="flex flex-1 items-center justify-center text-body text-fg-3">正在连接 TelePulse 核心引擎…</div>
         ) : s.onboarding ? (
@@ -82,8 +87,8 @@ function Shell() {
           <QuotaModal />
         </Suspense>
       )}
-      {s.queueDrawerOpen && <TransferQueueDrawer />}
-      {s.historyDrawerOpen && <HistoryDrawer />}
+      <TransferQueueDrawer />
+      <HistoryDrawer />
       <DialogHost />
       <Toasts />
     </div>

@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import { CornerUpLeft, FolderOpen, History, LayoutGrid, Search, Trash2, X } from 'lucide-react'
-import { BottomSheet, Button, Chip, GlassDrawer, IconButton, TextInput } from '@/components/ui'
+import { BottomSheet, Button, Chip, GlassDrawer, IconButton, TextInput, useDrawerPresence } from '@/components/ui'
 import { formatBytes, formatClock } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
 import {
@@ -29,6 +29,13 @@ function resolveLocalPath(m: MediaItem, task: DownloadTask | undefined, download
 }
 
 export const HistoryDrawer = memo(function HistoryDrawer() {
+  const { historyDrawerOpen } = useAppStore()
+  const present = useDrawerPresence(historyDrawerOpen)
+  if (!present) return null
+  return <HistoryDrawerBody />
+})
+
+function HistoryDrawerBody() {
   const s = useAppStore()
   const { locale, t } = useI18n()
   const tasks = useTasks()
@@ -110,17 +117,21 @@ export const HistoryDrawer = memo(function HistoryDrawer() {
 
   const inner = (
     <div className="flex min-h-0 flex-1 flex-col select-none">
-      <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-4">
-        <History size={16} className="text-accent-fg" />
-        <h2 className="flex-1 text-sm font-semibold text-fg">{t('history.drawerTitle')}</h2>
-        {!s.privacyMode && <Chip tone="accent" className="font-mono tabular-nums">{counts.all}</Chip>}
+      <div className="flex shrink-0 items-center gap-2 border-b border-[var(--tp-glass-border)] px-5 py-3.5">
+        <div className="min-w-0 flex-1">
+          <div className="tp-eyebrow text-fg-3">ARCHIVE · QUICK RECALL</div>
+          <div className="mt-0.5 flex items-center gap-2">
+            <h2 className="text-title font-semibold text-fg">{t('history.drawerTitle')}</h2>
+            {!s.privacyMode && <Chip tone="accent" className="tp-readout">{counts.all}</Chip>}
+          </div>
+        </div>
         <Button size="xs" variant="ghost" onClick={expandGrid}>
           {gridLabel}
         </Button>
         <IconButton icon={X} label="关闭历史抽屉" size="sm" onClick={() => s.setHistoryDrawerOpen(false)} />
       </div>
 
-      <div className="shrink-0 space-y-2.5 border-b border-line bg-tint-1 px-4 py-3">
+      <div className="shrink-0 space-y-2.5 border-b border-[var(--tp-glass-border)] px-4 py-3">
         <TextInput
           leading={<Search size={14} className="text-fg-3" />}
           value={query}
@@ -149,7 +160,7 @@ export const HistoryDrawer = memo(function HistoryDrawer() {
                 )}
               >
                 <span>{opt.label}</span>
-                {!s.privacyMode && <span className="font-mono text-[10px] opacity-80 tabular-nums">{opt.count}</span>}
+                {!s.privacyMode && <span className="tp-readout text-[10px] opacity-80">{opt.count}</span>}
               </button>
             )
           })}
@@ -194,7 +205,7 @@ export const HistoryDrawer = memo(function HistoryDrawer() {
             return (
               <div
                 key={m.id}
-                className="group flex items-center gap-3 rounded-xl border border-line bg-surface/90 p-2.5 transition-colors hover:border-line-strong hover:bg-raised"
+                className="group flex items-center gap-3 rounded-xl border border-transparent bg-[var(--tp-glass-row)] p-2.5 transition-colors hover:border-[var(--tp-glass-border)] hover:bg-[var(--tp-glass-row-hover)]"
               >
                 <div className="relative aspect-video w-20 shrink-0 overflow-hidden rounded-lg bg-black">
                   {m.thumb ? (
@@ -285,7 +296,7 @@ export const HistoryDrawer = memo(function HistoryDrawer() {
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2 border-t border-line bg-tint-1 p-4">
+      <div className="flex shrink-0 items-center gap-2 border-t border-[var(--tp-glass-border)] p-4">
         <Button
           variant="ghost"
           size="md"
@@ -326,4 +337,4 @@ export const HistoryDrawer = memo(function HistoryDrawer() {
       {inner}
     </GlassDrawer>
   )
-})
+}

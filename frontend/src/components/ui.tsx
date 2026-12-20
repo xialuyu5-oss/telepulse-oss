@@ -856,11 +856,29 @@ export function ModalFooter({ children, className }: { children: ReactNode; clas
   return <div className={cn('flex shrink-0 items-center gap-2 border-t border-line bg-tint-1 px-5 py-3.5', className)}>{children}</div>
 }
 
+export function useDrawerPresence(open: boolean, exitMs = 270): boolean {
+  const [staying, setStaying] = useState(open)
+  useEffect(() => {
+    if (open) {
+      setStaying(true)
+      return
+    }
+    const timer = window.setTimeout(() => setStaying(false), exitMs)
+    return () => window.clearTimeout(timer)
+  }, [open, exitMs])
+  useEffect(() => {
+    const onBossHide = () => setStaying(false)
+    window.addEventListener('telepulse:boss-hide', onBossHide)
+    return () => window.removeEventListener('telepulse:boss-hide', onBossHide)
+  }, [])
+  return open || staying
+}
+
 export function GlassDrawer({
   open,
   onClose,
   pinned = false,
-  backdrop = false,
+  backdrop = true,
   width = 380,
   ariaLabel,
   className,
@@ -878,19 +896,60 @@ export function GlassDrawer({
   const drawerRef = useRef<HTMLElement>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+  const [rendered, setRendered] = useState(open)
+  const [entered, setEntered] = useState(pinned ? open : false)
+
+  useEffect(() => {
+    if (pinned) {
+      setRendered(open)
+      setEntered(open)
+      return
+    }
+    let raf1 = 0
+    let raf2 = 0
+    let timer = 0
+    if (open) {
+      setRendered(true)
+      raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          setEntered(true)
+        })
+      })
+    } else {
+      setEntered(false)
+      timer = window.setTimeout(() => setRendered(false), 260)
+    }
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1)
+      if (raf2) window.cancelAnimationFrame(raf2)
+      if (timer) window.clearTimeout(timer)
+    }
+  }, [open, pinned])
+
+  useEffect(() => {
+    if (pinned) return
+    const onBossHide = () => {
+      setEntered(false)
+      setRendered(false)
+    }
+    window.addEventListener('telepulse:boss-hide', onBossHide)
+    return () => window.removeEventListener('telepulse:boss-hide', onBossHide)
+  }, [pinned])
 
   useEffect(() => {
     if (!open || pinned) return
     const layerId = pushOverlay()
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    const focusTimer = window.setTimeout(() => {
-      const el = drawerRef.current
-      if (!el || el.contains(document.activeElement)) return
-      const first = getVisibleFocusable(el)[0]
-      ;(first ?? el).focus({ preventScroll: true })
-    }, 10)
+    const focusTimer = backdrop
+      ? window.setTimeout(() => {
+          const el = drawerRef.current
+          if (!el || el.contains(document.activeElement)) return
+          const first = getVisibleFocusable(el)[0]
+          ;(first ?? el).focus({ preventScroll: true })
+        }, 10)
+      : 0
     const onFocusIn = (e: FocusEvent) => {
-      if (!isTopOverlay(layerId) || !drawerRef.current) return
+      if (!backdrop || !isTopOverlay(layerId) || !drawerRef.current) return
       const t = e.target as HTMLElement | null
       if (!t || drawerRef.current.contains(t)) return
       if (t.closest?.('[role="menu"]')) return
@@ -903,7 +962,7 @@ export function GlassDrawer({
         onCloseRef.current()
         return
       }
-      if (e.key === 'Tab' && drawerRef.current && isTopOverlay(layerId)) {
+      if (backdrop && e.key === 'Tab' && drawerRef.current && isTopOverlay(layerId)) {
         const list = getVisibleFocusable(drawerRef.current)
         if (list.length === 0) {
           e.preventDefault()
@@ -927,18 +986,20 @@ export function GlassDrawer({
       }
     }
     window.addEventListener('keydown', onKey)
-    document.addEventListener('focusin', onFocusIn)
+    if (backdrop) document.addEventListener('focusin', onFocusIn)
     return () => {
       popOverlay(layerId)
-      window.clearTimeout(focusTimer)
+      if (focusTimer) window.clearTimeout(focusTimer)
       window.removeEventListener('keydown', onKey)
-      document.removeEventListener('focusin', onFocusIn)
-      prevFocus?.focus?.({ preventScroll: true })
+      if (backdrop) {
+        document.removeEventListener('focusin', onFocusIn)
+        prevFocus?.focus?.({ preventScroll: true })
+      }
     }
-  }, [open, pinned])
+  }, [open, pinned, backdrop])
 
-  if (!open) return null
   if (pinned) {
+    if (!open) return null
     return (
       <aside
         aria-label={ariaLabel || 'Inspector'}
@@ -951,31 +1012,41 @@ export function GlassDrawer({
     )
   }
 
-  return (
+  if (!rendered) return null
+
+  return createPortal(
     <>
       {backdrop && (
         <div
-          className="fixed inset-x-0 top-11 bottom-0 z-[55] bg-canvas/35 backdrop-blur-[2px] animate-fade-in"
+          className={cn(
+            'fixed inset-x-0 top-11 bottom-0 z-[55] transition-opacity duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)]',
+            entered ? 'opacity-100' : 'pointer-events-none opacity-0',
+          )}
+          style={{ background: 'var(--tp-drawer-scrim)' }}
           onMouseDown={onClose}
         />
       )}
       <aside
         ref={drawerRef}
-        role="dialog"
-        aria-modal="true"
+        role={backdrop ? 'dialog' : 'complementary'}
+        aria-modal={backdrop ? 'true' : undefined}
         aria-label={ariaLabel || 'Drawer'}
+        data-state={entered ? 'open' : 'closed'}
         data-floating-panel="true"
         data-focus-scope="true"
         tabIndex={-1}
         className={cn(
-          'fixed top-[56px] right-4 bottom-4 z-[60] flex max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[20px] border outline-none tp-glass-drawer animate-slide-in-right',
+          'fixed top-[54px] right-3.5 bottom-3.5 z-[60] flex max-w-[calc(100vw-28px)] flex-col overflow-hidden rounded-[22px] border outline-none tp-glass-drawer',
+          'transition-[transform,opacity] duration-[360ms] ease-[cubic-bezier(0.22,1.03,0.28,1)]',
+          entered ? 'translate-x-0 scale-100 opacity-100' : 'pointer-events-none translate-x-[calc(100%+24px)] scale-[0.984] opacity-0',
           className,
         )}
         style={{ width }}
       >
         {children}
       </aside>
-    </>
+    </>,
+    document.body,
   )
 }
 

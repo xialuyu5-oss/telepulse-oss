@@ -50,7 +50,7 @@ type SortDir = 'desc' | 'asc'
 
 export function Workbench() {
   const s = useAppStore()
-  const { locale, t } = useI18n()
+  const { locale, rtl, t } = useI18n()
   const tasks = useTasks()
   const sessionTab = useRef<HTMLButtonElement>(null)
   const historyTab = useRef<HTMLButtonElement>(null)
@@ -59,12 +59,17 @@ export function Workbench() {
   const showHistoryCounts = inHistory && !s.privacyMode
   const activeScopeIds = inHistory ? s.historyMediaIds : s.currentMediaIds
   const activeScopeSet = useMemo(() => new Set(activeScopeIds), [activeScopeIds])
-  const resumableInterruptedCount = useMemo(
-    () => showHistoryCounts
-      ? tasks.filter((tk) => activeScopeSet.has(tk.mediaId) && (tk.interrupted || tk.status === 'paused' || tk.status === 'failed')).length
-      : 0,
-    [tasks, showHistoryCounts, activeScopeSet],
-  )
+  const resumableInterruptedIds = useMemo(() => {
+    if (!showHistoryCounts) return []
+    const unfinished = new Set<string>()
+    for (const tk of tasks) {
+      if (activeScopeSet.has(tk.mediaId) && (tk.interrupted || tk.status === 'paused' || tk.status === 'failed')) {
+        unfinished.add(tk.mediaId)
+      }
+    }
+    return activeScopeIds.filter((id) => unfinished.has(id))
+  }, [tasks, showHistoryCounts, activeScopeSet, activeScopeIds])
+  const resumableInterruptedCount = resumableInterruptedIds.length
   const sortLabels: Record<Sort, string> = {
     recent: t('wb.sortRecent'),
     date: t('wb.sortDate'),
@@ -299,7 +304,8 @@ export function Workbench() {
       <main className="relative flex min-w-0 flex-1 flex-col">
         <div
           aria-hidden
-          className="pointer-events-none absolute inset-x-0 top-0 h-72 bg-[radial-gradient(900px_260px_at_50%_-90px,rgb(61_142_255/0.11),transparent_70%)]"
+          className="pointer-events-none absolute inset-x-0 top-0 h-80"
+          style={{ background: 'var(--tp-stage-sheen)' }}
         />
         <div className="relative px-3.5 pt-4 sm:px-7 sm:pt-6">
           <LinkBar />
@@ -322,8 +328,13 @@ export function Workbench() {
               const target = toHistory ? historyTab : sessionTab
               target.current?.focus()
             }}
-            className="inline-flex items-center gap-1 rounded-[10px] border border-line bg-panel p-0.5"
+            className="relative inline-grid grid-cols-2 items-center rounded-[11px] border border-line bg-panel/85 p-1"
           >
+            <span
+              aria-hidden
+              className="pointer-events-none absolute inset-y-1 start-1 w-[calc(50%-4px)] rounded-[8px] bg-[var(--color-accent-btn)] shadow-[inset_0_1px_0_rgb(255_255_255/0.22),0_2px_8px_-2px_rgb(0_0_0/0.2)] transition-transform duration-300 ease-[var(--ql-ease)]"
+              style={{ transform: inHistory ? (rtl ? 'translateX(-100%)' : 'translateX(100%)') : 'translateX(0%)' }}
+            />
             <button
               type="button"
               role="tab"
@@ -332,14 +343,14 @@ export function Workbench() {
               tabIndex={inHistory ? -1 : 0}
               onClick={() => s.setWorkbenchScope('session')}
               className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-[7px] px-3 text-xs font-medium whitespace-nowrap transition-colors',
+                'relative z-10 inline-flex h-7 items-center justify-center gap-1.5 rounded-[8px] px-3 text-xs font-medium whitespace-nowrap transition-colors',
                 s.workbenchScope === 'session'
-                  ? 'bg-[var(--color-accent-btn)] text-[var(--color-accent-ink)]'
-                  : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
+                  ? 'text-[var(--color-accent-ink)]'
+                  : 'text-fg-2 hover:text-fg',
               )}
             >
               <span>{t('wb.tabSession')}</span>
-              <span className="font-mono text-[10.5px] opacity-80 tabular-nums">{s.currentMediaIds.length}</span>
+              <span className="tp-readout text-[10.5px] opacity-80">{s.currentMediaIds.length}</span>
             </button>
             <button
               type="button"
@@ -349,15 +360,15 @@ export function Workbench() {
               tabIndex={inHistory ? 0 : -1}
               onClick={() => s.setWorkbenchScope('history')}
               className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-[7px] px-3 text-xs font-medium whitespace-nowrap transition-colors',
+                'relative z-10 inline-flex h-7 items-center justify-center gap-1.5 rounded-[8px] px-3 text-xs font-medium whitespace-nowrap transition-colors',
                 s.workbenchScope === 'history'
-                  ? 'bg-[var(--color-accent-btn)] text-[var(--color-accent-ink)]'
-                  : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
+                  ? 'text-[var(--color-accent-ink)]'
+                  : 'text-fg-2 hover:text-fg',
               )}
             >
               <span>{t('wb.tabHistory')}</span>
               {showHistoryCounts && (
-                <span className="font-mono text-[10.5px] opacity-80 tabular-nums">{activeScopeIds.length}</span>
+                <span className="tp-readout text-[10.5px] opacity-80">{activeScopeIds.length}</span>
               )}
             </button>
           </div>
@@ -378,27 +389,23 @@ export function Workbench() {
           )}
 
           {resumableInterruptedCount > 0 && (
-            <div className="flex items-center gap-2 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-1 text-micro text-warn">
+            <button
+              type="button"
+              onClick={() => {
+                setStatus('all')
+                s.promoteHistoryToSession(resumableInterruptedIds)
+              }}
+              className="group inline-flex h-7 items-center gap-2 rounded-lg border border-warn/30 bg-warn/10 px-2.5 text-micro text-warn transition-colors hover:border-warn/50 hover:bg-warn/16"
+            >
               <span>{t('wb.resumeHint', { count: resumableInterruptedCount })}</span>
-              <button
-                type="button"
-                onClick={() => s.setQueueDrawerOpen(true)}
-                className="font-semibold underline-offset-2 hover:underline"
-              >
-                {t('wb.openQueueBtn')}
-              </button>
-            </div>
+              <span className="inline-flex items-center gap-1 font-semibold underline-offset-2 group-hover:underline">
+                <CornerUpLeft size={12} />
+                {t('wb.migrateUnfinishedBtn')}
+              </span>
+            </button>
           )}
 
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            {!inHistory && isScopeEmpty && (
-              <Button size="xs" variant="ghost" onClick={() => s.setQueueDrawerOpen(true)}>
-                {t('wb.openQueueBtn')}
-              </Button>
-            )}
-            <Button size="xs" variant="ghost" icon={History} onClick={() => s.setHistoryDrawerOpen(true)}>
-              {t('wb.historyDrawerBtn')}
-            </Button>
             {!inHistory && s.currentMediaIds.length > 0 && (
               <Button size="xs" variant="ghost" icon={Archive} onClick={() => s.archiveSessionToHistory()}>
                 {t('wb.archiveSessionBtn')}

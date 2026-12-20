@@ -141,30 +141,22 @@ function Helper({ links }: { links: DetectedLink[] }) {
   const wrap = 'mt-2 flex h-5 items-center gap-1.5 overflow-hidden px-2 text-micro whitespace-nowrap'
   if (!links.length) {
     return (
-      <div className={cn(wrap, 'gap-3 text-fg-3')}>
+      <div className={cn(wrap, 'flex-wrap gap-x-5 gap-y-1 text-fg-3')}>
         <span className="flex items-center gap-1.5">
-          <code className="font-mono text-fg-2">{isZh ? 't.me/频道/123' : 't.me/channel/123'}</code>Telegram
+          <code className="tp-readout text-[11px] font-medium text-fg-2">{isZh ? 't.me/频道/123' : 't.me/channel/123'}</code>
+          <span className="text-fg-4">Telegram</span>
         </span>
         <span className="flex items-center gap-1.5">
-          <code className="font-mono text-fg-2">bilibili / douyin / xhs</code>
-          {isZh ? '国内平台' : 'CN Sites'}
+          <code className="tp-readout text-[11px] font-medium text-fg-2">bilibili.com/BV…</code>
+          <span className="text-fg-4">{isZh ? 'B站 / 抖音 / 小红书' : 'CN Sites'}</span>
         </span>
         <span className="hidden items-center gap-1.5 @[620px]:flex">
-          <code className="font-mono text-fg-2">youtube.com / x.com / tiktok</code>
-          {isZh ? '海外平台' : 'Global Sites'}
+          <code className="tp-readout text-[11px] font-medium text-fg-2">youtu.be / x.com</code>
+          <span className="text-fg-4">{isZh ? '海外代理分流' : 'Global Sites'}</span>
         </span>
         <span className="ml-auto hidden items-center gap-1.5 2xl:flex">
-          {isZh ? (
-            <>
-              在窗口任意位置按 <Kbd>Ctrl</Kbd>
-              <Kbd>V</Kbd> 直接粘贴解析
-            </>
-          ) : (
-            <>
-              Press <Kbd>Ctrl</Kbd>
-              <Kbd>V</Kbd> anywhere to paste &amp; resolve
-            </>
-          )}
+          <Kbd>Ctrl</Kbd>
+          <Kbd>V</Kbd> {isZh ? '随时粘贴' : 'paste anywhere'}
         </span>
       </div>
     )

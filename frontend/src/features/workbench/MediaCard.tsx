@@ -1,5 +1,5 @@
 import { memo, type MouseEvent, type ReactNode } from 'react'
-import { Check, Download, Eye, FolderOpen, Image as ImageIcon, Info, Loader2, Pause, Play, RotateCw, Shield, Timer, Trash2, X, type LucideIcon } from 'lucide-react'
+import { Check, CornerUpLeft, Download, Eye, FolderOpen, Image as ImageIcon, Info, Loader2, Pause, Play, RotateCw, Shield, Timer, Trash2, X, type LucideIcon } from 'lucide-react'
 import { Button, Chip, IconButton, Progress, Tooltip } from '@/components/ui'
 import { SOURCE_ICON } from '@/components/Sidebar'
 import { formatBytes, formatClock, formatEta, formatSpeed } from '@/lib/format'
@@ -213,6 +213,13 @@ export const MediaCard = memo(function MediaCard({
             }
             onClick={() => s.playMedia(media, isImage ? 'internal' : undefined)}
           />
+          {!s.isMobileLayout && s.workbenchScope === 'history' && (
+            <HoverAction
+              icon={CornerUpLeft}
+              label={t('wb.migrateUnfinishedBtn')}
+              onClick={() => s.promoteHistoryToSession([media.id])}
+            />
+          )}
           {!s.isMobileLayout && (
             <HoverAction icon={Info} label={isZh ? '查看详情抽屉' : 'Inspect Details'} onClick={() => s.openInspector(media.id)} />
           )}
