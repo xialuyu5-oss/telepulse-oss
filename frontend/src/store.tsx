@@ -793,11 +793,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const canPersistRef = useRef(false)
   const uiSessionEpochRef = useRef(0)
   const ownedMediaSeqRef = useRef(0)
+  const pendingMediaSeqRef = useRef<Map<string, number>>(new Map())
   const saveRevRef = useRef(0)
   const lastSaveErrToastAt = useRef(0)
 
-  const noteOwnedMediaSeq = (seq?: number | null) => {
-    if (typeof seq === 'number' && Number.isFinite(seq) && seq > ownedMediaSeqRef.current) {
+  const noteOwnedMediaSeq = (seq?: number | null, mediaId?: string) => {
+    if (typeof seq !== 'number' || !Number.isFinite(seq) || seq <= 0) return
+    if (mediaId) {
+      const prev = pendingMediaSeqRef.current.get(mediaId) ?? 0
+      if (seq > prev) pendingMediaSeqRef.current.set(mediaId, seq)
+      return
+    }
+    if (seq > ownedMediaSeqRef.current) {
       ownedMediaSeqRef.current = seq
     }
   }
@@ -808,6 +815,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     for (const id of live.current.mediaIds) {
       const d = live.current.rawMap[id]
       if (d) items.push(d)
+    }
+    const includedIds = new Set(items.map((d) => d.media_id))
+    for (const [mid, seq] of pendingMediaSeqRef.current.entries()) {
+      if (includedIds.has(mid)) {
+        if (seq > ownedMediaSeqRef.current) ownedMediaSeqRef.current = seq
+        pendingMediaSeqRef.current.delete(mid)
+      }
     }
     const persistedTasks: PersistedTask[] = live.current.tasks.map((t) => ({
       id: t.id,
@@ -968,6 +982,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setSelectedId(null)
         uiSessionEpochRef.current = boot.ui_session_epoch ?? 1
         ownedMediaSeqRef.current = boot.owned_media_seq ?? 0
+        pendingMediaSeqRef.current.clear()
         saveRevRef.current = 0
         canPersistRef.current = true
 
@@ -1073,9 +1088,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
       bind<DownloadFinishedEvent>('telepulse://download-finished', (ev) => {
         if (!active) return
-        noteOwnedMediaSeq(ev.owned_media_seq)
         if (!live.current.rawMap[ev.media_id]) return
         if (!isNonTelegramMediaId(ev.media_id) && !live.current.tasks.some((t) => t.mediaId === ev.media_id)) return
+        noteOwnedMediaSeq(ev.owned_media_seq, ev.media_id)
         setLocalPaths((p) => ({ ...p, [ev.media_id]: ev.path }))
         if (ev.thumb_url) {
           setCoverUrls((c) => ({ ...c, [ev.media_id]: ev.thumb_url! }))
@@ -1600,15 +1615,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const archiveSessionToHistory = (ids?: string[]) => {
+    if (ids !== undefined && ids.length === 0) return
     const sess = new Set(live.current.sessionMediaIds)
-    const toArchive = ids?.length ? ids : live.current.mediaIds.filter((id) => sess.has(id))
+    const toArchive = ids !== undefined ? ids.filter((id) => sess.has(id)) : live.current.mediaIds.filter((id) => sess.has(id))
     if (!toArchive.length) return
     const drop = new Set(toArchive)
     const remainingSessionSet = new Set(live.current.sessionMediaIds.filter((id) => !drop.has(id)))
     setSessionMediaIds((prev) => prev.filter((id) => !drop.has(id)))
     setSelectedId((cur) => (cur && drop.has(cur) ? null : cur))
     setBanner((b) => (b?.sticky && b.tone === 'success' ? null : b))
-    if (!ids?.length) {
+    if (ids === undefined) {
       setLatestBatchId(null)
       setBatchFilterId(null)
     } else {
@@ -2062,7 +2078,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     owned_media_seq?: number
     managed_copy?: boolean
   }) => {
-    noteOwnedMediaSeq(res.owned_media_seq)
+    noteOwnedMediaSeq(res.owned_media_seq, res.descriptor.media_id)
     if (res.managed_copy) {
       setManagedCopyIds((prev) => (prev.includes(res.descriptor.media_id) ? prev : [...prev, res.descriptor.media_id]))
     }
@@ -2112,7 +2128,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return
       }
       for (const res of imported) {
-        noteOwnedMediaSeq(res.owned_media_seq)
+        noteOwnedMediaSeq(res.owned_media_seq, res.descriptor.media_id)
       }
       const added = upsertResolvedDescriptors(imported.map((r) => r.descriptor))
       setLocalPaths((prev) => {
@@ -2367,6 +2383,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const pruneMediaState = (dropSet: Set<string>) => {
+    for (const id of dropSet) {
+      pendingMediaSeqRef.current.delete(id)
+    }
     setRawMap((prev) => {
       let changed = false
       const next = { ...prev }

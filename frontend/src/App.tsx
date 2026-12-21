@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from 'react'
+import { lazy, Suspense, useLayoutEffect } from 'react'
 import { DialogHost } from '@/components/DialogHost'
 import { HistoryDrawer } from '@/components/HistoryDrawer'
 import { MobileTabBar } from '@/components/MobileTabBar'
@@ -33,7 +33,7 @@ function Shell() {
   const s = useAppStore()
   const { locale, rtl } = useI18n()
   const modalDrawerOpen = !s.isMobileLayout && (s.historyDrawerOpen || s.queueDrawerOpen)
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.lang = locale
     document.documentElement.dir = rtl ? 'rtl' : 'ltr'
   }, [locale, rtl])

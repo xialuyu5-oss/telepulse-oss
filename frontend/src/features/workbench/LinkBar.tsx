@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Bookmark, CircleCheck, CircleHelp, Link2, TriangleAlert, X, Zap } from 'lucide-react'
 import { Button, IconButton, Kbd } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
@@ -12,11 +12,22 @@ export function LinkBar() {
   const s = useAppStore()
   const { t } = useI18n()
   const inputRef = useRef<HTMLInputElement>(null)
-  const [focused, setFocused] = useState(false)
+  const [revealed, setRevealed] = useState(false)
+  useEffect(() => {
+    if (s.privacyMode) setRevealed(false)
+  }, [s.privacyMode])
+  useEffect(() => {
+    const onBoss = () => {
+      setRevealed(false)
+      inputRef.current?.blur()
+    }
+    window.addEventListener('telepulse:boss-hide', onBoss)
+    return () => window.removeEventListener('telepulse:boss-hide', onBoss)
+  }, [])
   const links = useMemo(() => detectLinks(s.linkText), [s.linkText])
   const ok = links.filter((l) => l.supported)
   const busy = !!s.parsing
-  const maskedInput = s.privacyMode && !focused && !!s.linkText.trim()
+  const maskedInput = s.privacyMode && !revealed && !!s.linkText.trim()
   const visibleLinks = maskedInput ? [] : links
   const submit = () => {
     if (ok.length && !busy) s.parse(ok.map((l) => l.url).join(' '))
@@ -31,16 +42,42 @@ export function LinkBar() {
           type="text"
           readOnly={maskedInput}
           value={maskedInput ? maskPrivacyUrl(s.linkText, true) : s.linkText}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          onChange={(e) => s.setLinkText(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && submit()}
+          onPointerDown={(e) => {
+            if (e.button === 0) setRevealed(true)
+          }}
+          onBlur={() => setRevealed(false)}
+          onChange={(e) => {
+            setRevealed(true)
+            s.setLinkText(e.target.value)
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return
+            if (e.key === 'Enter') {
+              submit()
+              return
+            }
+            if (e.key === 'Escape' && s.privacyMode) {
+              setRevealed(false)
+              return
+            }
+            if (
+              maskedInput &&
+              (e.key === 'F2' ||
+                e.key === 'Backspace' ||
+                e.key === 'Delete' ||
+                (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1))
+            ) {
+              setRevealed(true)
+            }
+          }}
           onPaste={(e) => {
             const txt = e.clipboardData.getData('text')
-            if (/\n/.test(txt)) {
+            if (maskedInput || /\n/.test(txt)) {
               e.preventDefault()
               const clean = txt.split(/\s+/).filter(Boolean).join(' ')
-              s.setLinkText(s.linkText ? `${s.linkText} ${clean}` : clean)
+              if (maskedInput && !clean) return
+              setRevealed(true)
+              s.setLinkText(maskedInput ? clean : s.linkText ? `${s.linkText} ${clean}` : clean)
             }
           }}
           placeholder={
@@ -57,6 +94,7 @@ export function LinkBar() {
             icon={X}
             label="清空"
             onClick={() => {
+              setRevealed(true)
               s.setLinkText('')
               inputRef.current?.focus()
             }}

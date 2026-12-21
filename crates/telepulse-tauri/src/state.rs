@@ -133,12 +133,28 @@ pub struct OwnedMediaRecord {
     /// 原生登记单调序号：防止早于本次登记构造的旧 `ui_state` 快照把刚导入的成品标为非活跃（修复 P2-07）。
     #[serde(default)]
     pub registered_at_seq: u64,
+    /// 最近一次状态变更（登记或停用）单调序号：防止旧快照重新激活已停用记录。
+    #[serde(default)]
+    pub updated_at_seq: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedOwnedMedia {
     #[serde(default)]
+    last_seq: u64,
+    #[serde(default)]
     entries: HashMap<String, OwnedMediaRecord>,
+}
+
+impl PersistedOwnedMedia {
+    fn effective_max_seq(&self) -> u64 {
+        self.entries
+            .values()
+            .map(|r| r.registered_at_seq.max(r.updated_at_seq))
+            .max()
+            .unwrap_or(0)
+            .max(self.last_seq)
+    }
 }
 
 pub struct OwnedMediaRegistry {
@@ -162,16 +178,27 @@ impl OwnedMediaRegistry {
         let _ = std::fs::create_dir_all(&imports_dir);
         let file_path = data_dir.join("owned_media.json");
         let lock_path = data_dir.join("owned_media.lock");
-        let _flock = lock_file_exclusive(&lock_path, Duration::from_secs(10)).ok();
+        let _flock = match lock_file_exclusive(&lock_path, Duration::from_secs(10)) {
+            Ok(guard) => guard,
+            Err(e) => {
+                tracing::error!(
+                    "owned_media.lock 获取失败，已标记引用表不完整以禁止破坏性清理: {e}"
+                );
+                return Self {
+                    file_path,
+                    lock_path,
+                    imports_dir,
+                    inner: Mutex::new(PersistedOwnedMedia::default()),
+                    seq: AtomicU64::new(0),
+                    load_failed: true,
+                };
+            }
+        };
         match load_ledger_json::<PersistedOwnedMedia>(&file_path) {
             Ok(opt) => {
-                let persisted = opt.unwrap_or_default();
-                let max_seq = persisted
-                    .entries
-                    .values()
-                    .map(|r| r.registered_at_seq)
-                    .max()
-                    .unwrap_or(0);
+                let mut persisted = opt.unwrap_or_default();
+                let max_seq = persisted.effective_max_seq();
+                persisted.last_seq = max_seq;
                 Self {
                     file_path,
                     lock_path,
@@ -211,6 +238,9 @@ impl OwnedMediaRegistry {
         path: &Path,
         app_managed_copy: bool,
     ) -> Result<u64, String> {
+        if self.load_failed {
+            return Err("owned_media.json 启动加载失败，已拒绝写入未持久化的归属记录".into());
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -219,27 +249,31 @@ impl OwnedMediaRegistry {
         let path_str = path.to_string_lossy().to_string();
         let mut guard = self.inner.lock().expect("owned_media lock");
 
-        // 幂等无变更短路：路径、受管标志与活跃位均未变化时零写盘且保留原 `created_at`（修复新 P2）
-        if let Some(existing) = guard.entries.get(media_id) {
-            if existing.path == path_str
+        let _flock = lock_file_exclusive(&self.lock_path, Duration::from_secs(10))?;
+        let (mut staged, from_disk) = match load_ledger_json::<PersistedOwnedMedia>(&self.file_path)? {
+            Some(disk) => (disk, true),
+            None if guard.entries.is_empty() && guard.last_seq == 0 => {
+                (PersistedOwnedMedia::default(), false)
+            }
+            None => {
+                return Err(
+                    "owned_media.json 磁盘账本异常缺失且内存非空，已拒绝覆盖或清理".into(),
+                );
+            }
+        };
+        // Another instance may have deactivated the cached entry. Only trust the locked ledger.
+        if let Some(existing) = staged.entries.get(media_id) {
+            if from_disk
+                && existing.path == path_str
                 && existing.app_managed_copy == is_really_app_copy
                 && existing.active_in_library
             {
+                let floor = staged.effective_max_seq();
+                self.seq.fetch_max(floor, Ordering::SeqCst);
+                *guard = staged;
                 return Ok(self.current_seq());
             }
         }
-
-        let _flock = if !self.load_failed {
-            Some(lock_file_exclusive(&self.lock_path, Duration::from_secs(10))?)
-        } else {
-            None
-        };
-        let mut staged = if !self.load_failed {
-            load_ledger_json::<PersistedOwnedMedia>(&self.file_path)?
-                .unwrap_or_else(|| guard.clone())
-        } else {
-            guard.clone()
-        };
 
         let created_at = staged
             .entries
@@ -247,14 +281,10 @@ impl OwnedMediaRegistry {
             .map(|e| e.created_at)
             .filter(|&ts| ts > 0)
             .unwrap_or(now);
-        let disk_max = staged
-            .entries
-            .values()
-            .map(|r| r.registered_at_seq)
-            .max()
-            .unwrap_or(0);
+        let disk_max = staged.effective_max_seq();
         let next_seq = (self.seq.fetch_add(1, Ordering::SeqCst) + 1).max(disk_max.saturating_add(1));
         self.seq.fetch_max(next_seq, Ordering::SeqCst);
+        staged.last_seq = staged.last_seq.max(next_seq);
 
         staged.entries.insert(
             media_id.to_string(),
@@ -265,11 +295,10 @@ impl OwnedMediaRegistry {
                 active_in_library: true,
                 created_at,
                 registered_at_seq: next_seq,
+                updated_at_seq: next_seq,
             },
         );
-        if !self.load_failed {
-            atomic_write_ledger_json(&self.file_path, &staged)?;
-        }
+        atomic_write_ledger_json(&self.file_path, &staged)?;
         *guard = staged;
         Ok(next_seq)
     }
@@ -282,22 +311,29 @@ impl OwnedMediaRegistry {
         if entries.is_empty() {
             return Ok(0);
         }
+        if self.load_failed {
+            return Err("owned_media.json 启动加载失败，已拒绝写入未持久化的归属记录".into());
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut guard = self.inner.lock().expect("owned_media lock");
-        let _flock = if !self.load_failed {
-            Some(lock_file_exclusive(&self.lock_path, Duration::from_secs(10))?)
-        } else {
-            None
+        let _flock = lock_file_exclusive(&self.lock_path, Duration::from_secs(10))?;
+        let mut staged = match load_ledger_json::<PersistedOwnedMedia>(&self.file_path)? {
+            Some(disk) => disk,
+            None if guard.entries.is_empty() && guard.last_seq == 0 => {
+                PersistedOwnedMedia::default()
+            }
+            None => {
+                return Err(
+                    "owned_media.json 磁盘账本异常缺失且内存非空，已拒绝覆盖或清理".into(),
+                );
+            }
         };
-        let mut staged = if !self.load_failed {
-            load_ledger_json::<PersistedOwnedMedia>(&self.file_path)?
-                .unwrap_or_else(|| guard.clone())
-        } else {
-            guard.clone()
-        };
+        // The file lock spans the batch, so a single floor covers all subsequent increments.
+        let disk_max = staged.effective_max_seq();
+        self.seq.fetch_max(disk_max, Ordering::SeqCst);
         let mut added = 0usize;
         for (media_id, path, app_managed_copy) in entries {
             if staged.entries.contains_key(&media_id) {
@@ -306,6 +342,7 @@ impl OwnedMediaRegistry {
             let is_really_app_copy =
                 app_managed_copy && is_direct_file_in_dir(&path, &self.imports_dir);
             let next_seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            staged.last_seq = staged.last_seq.max(next_seq);
             staged.entries.insert(
                 media_id.clone(),
                 OwnedMediaRecord {
@@ -315,14 +352,13 @@ impl OwnedMediaRegistry {
                     active_in_library: true,
                     created_at: now,
                     registered_at_seq: next_seq,
+                    updated_at_seq: next_seq,
                 },
             );
             added += 1;
         }
         if added > 0 {
-            if !self.load_failed {
-                atomic_write_ledger_json(&self.file_path, &staged)?;
-            }
+            atomic_write_ledger_json(&self.file_path, &staged)?;
             *guard = staged;
         }
         Ok(added)
@@ -347,28 +383,57 @@ impl OwnedMediaRegistry {
         let Ok(_flock) = lock_file_exclusive(&self.lock_path, Duration::from_secs(10)) else {
             return false;
         };
-        let mut staged = load_ledger_json::<PersistedOwnedMedia>(&self.file_path)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| guard.clone());
+        let mut staged = match load_ledger_json::<PersistedOwnedMedia>(&self.file_path) {
+            Ok(Some(disk)) => disk,
+            Ok(None) => {
+                // Fail closed: 已有内存登记或历史序号但磁盘账本消失时，禁止用内存旧快照重建并撤销条目
+                if !guard.entries.is_empty() || guard.last_seq > 0 {
+                    return false;
+                }
+                PersistedOwnedMedia::default()
+            }
+            Err(_) => {
+                // Fail closed: 跨进程或磁盘读取失败时严禁用内存旧快照覆盖账本
+                return false;
+            }
+        };
+        let disk_max = staged.effective_max_seq();
+        self.seq.fetch_max(disk_max, Ordering::SeqCst);
+        let mut staged_last_seq = staged.last_seq.max(disk_max);
         let mut changed = false;
         for (id, rec) in staged.entries.iter_mut() {
             let in_ui = active_ids.contains(id);
             if in_ui {
-                if !rec.active_in_library {
+                let latest_entry_seq = rec.registered_at_seq.max(rec.updated_at_seq);
+                if !rec.active_in_library
+                    && client_observed_seq > 0
+                    && client_observed_seq >= latest_entry_seq
+                {
+                    let react_seq = (self.seq.fetch_add(1, Ordering::SeqCst) + 1)
+                        .max(staged_last_seq.saturating_add(1));
+                    self.seq.fetch_max(react_seq, Ordering::SeqCst);
+                    staged_last_seq = staged_last_seq.max(react_seq);
                     rec.active_in_library = true;
+                    rec.updated_at_seq = react_seq;
                     changed = true;
                 }
             } else if rec.active_in_library {
-                // 任何在前端观测序号之后登记的新条目，即使 UI 保存延迟超过 5 秒也绝不撤销（修复 P2-07）
-                let protected_by_seq = rec.registered_at_seq > client_observed_seq;
+                // 任何在前端观测序号之后登记或重新激活的条目，即使 UI 保存延迟超过 5 秒也绝不撤销
+                let protected_by_seq =
+                    rec.registered_at_seq.max(rec.updated_at_seq) > client_observed_seq;
                 let protected_by_grace = now.saturating_sub(rec.created_at) < 5;
                 if !protected_by_seq && !protected_by_grace {
+                    let deact_seq = (self.seq.fetch_add(1, Ordering::SeqCst) + 1)
+                        .max(staged_last_seq.saturating_add(1));
+                    self.seq.fetch_max(deact_seq, Ordering::SeqCst);
+                    staged_last_seq = staged_last_seq.max(deact_seq);
                     rec.active_in_library = false;
+                    rec.updated_at_seq = deact_seq;
                     changed = true;
                 }
             }
         }
+        staged.last_seq = staged_last_seq;
         if changed {
             if atomic_write_ledger_json(&self.file_path, &staged).is_ok() {
                 *guard = staged;
@@ -425,19 +490,16 @@ impl OwnedMediaRegistry {
         let _flock = lock_file_exclusive(&self.lock_path, Duration::from_secs(10))?;
         let mut staged = match load_ledger_json::<PersistedOwnedMedia>(&self.file_path)? {
             Some(disk) => disk,
-            None if guard.entries.is_empty() => PersistedOwnedMedia::default(),
+            None if guard.entries.is_empty() && guard.last_seq == 0 => {
+                PersistedOwnedMedia::default()
+            }
             None => {
                 return Err(
                     "owned_media.json 磁盘账本缺失且内存非空，已拒绝破坏性删除受管媒体副本".into(),
                 );
             }
         };
-        let disk_max = staged
-            .entries
-            .values()
-            .map(|r| r.registered_at_seq)
-            .max()
-            .unwrap_or(0);
+        let disk_max = staged.effective_max_seq();
         let mut seen = HashSet::new();
         let mut mutated = false;
         let mut removed_count = 0usize;
@@ -488,8 +550,9 @@ impl OwnedMediaRegistry {
         }
 
         if mutated {
-            atomic_write_ledger_json(&self.file_path, &staged)?;
             let next_seq = self.current_seq().max(disk_max).saturating_add(1);
+            staged.last_seq = staged.last_seq.max(next_seq);
+            atomic_write_ledger_json(&self.file_path, &staged)?;
             self.seq.fetch_max(next_seq, Ordering::SeqCst);
         }
         *guard = staged;
@@ -521,8 +584,17 @@ impl OwnedMediaRegistry {
         }
         let mut guard = self.inner.lock().expect("owned_media lock");
         let _flock = lock_file_exclusive(&self.lock_path, Duration::from_secs(10))?;
-        let staged = load_ledger_json::<PersistedOwnedMedia>(&self.file_path)?
-            .unwrap_or_else(|| guard.clone());
+        let staged = match load_ledger_json::<PersistedOwnedMedia>(&self.file_path)? {
+            Some(disk) => disk,
+            None if guard.entries.is_empty() && guard.last_seq == 0 => {
+                PersistedOwnedMedia::default()
+            }
+            None => {
+                return Err(
+                    "owned_media.json 磁盘账本异常缺失且内存非空，已拒绝覆盖或清理".into(),
+                );
+            }
+        };
         *guard = staged.clone();
         Ok(staged
             .entries
@@ -764,6 +836,8 @@ pub struct PersistedUiState {
     pub media_items: Vec<MediaDescriptor>,
     pub tasks: Vec<PersistedTask>,
     pub selected_id: Option<String>,
+    #[serde(default)]
+    pub owned_media_seq: Option<u64>,
 }
 
 fn migrate_loaded_settings(mut settings: AppSettings) -> (AppSettings, bool) {
@@ -1021,6 +1095,7 @@ mod tests {
                     active_in_library: true,
                     created_at: 0,
                     registered_at_seq: 1,
+                    updated_at_seq: 1,
                 },
             );
         }
@@ -1043,6 +1118,11 @@ mod tests {
         assert!(!present.exists());
         assert_eq!(reg.current_seq(), 3);
         let reloaded = OwnedMediaRegistry::load(&dir);
+        assert_eq!(
+            reloaded.current_seq(),
+            3,
+            "persisted last_seq must survive restart even after deleting highest-seq entries"
+        );
         for registry in [&reg, &reloaded] {
             assert!(registry.is_managed_copy("outside"));
             assert!(registry.is_managed_copy("directory"));
@@ -1162,11 +1242,35 @@ mod tests {
         assert!(!reg.sync_active_library_ids(&empty, old_snap_seq));
         assert!(reg.is_active_normalized_path(&normalize_path_key(&p_fresh)));
 
+        // Deactivation & reactivation both bump updated_at_seq; stale or zero-seq snapshots cannot flip state.
+        let latest_seq = reg.current_seq();
+        assert!(reg.sync_active_library_ids(&empty, latest_seq));
+        assert!(!reg.is_active_normalized_path(&normalize_path_key(&p_fresh)));
+        assert!(!reg.sync_active_library_ids(&active, 0));
+        assert!(!reg.sync_active_library_ids(&active, old_snap_seq));
+        assert!(!reg.is_active_normalized_path(&normalize_path_key(&p_fresh)));
+        let after_deact_seq = reg.current_seq();
+        assert!(after_deact_seq > latest_seq);
+        assert!(reg.sync_active_library_ids(&active, after_deact_seq));
+        assert!(reg.is_active_normalized_path(&normalize_path_key(&p_fresh)));
+        let after_react_seq = reg.current_seq();
+        assert!(after_react_seq > after_deact_seq);
+        assert!(!reg.sync_active_library_ids(&empty, after_deact_seq));
+        assert!(reg.is_active_normalized_path(&normalize_path_key(&p_fresh)));
+
+        // Missing ledger on disk while memory is non-empty MUST fail closed on cleanup and registration.
+        std::fs::remove_file(&reg.file_path).unwrap();
+        let _ = std::fs::remove_file(dir.join("data/owned_media.json.bak"));
+        assert!(reg.collect_active_normalized_paths_from_disk().is_err());
+        assert!(reg.register_media("local:fresh1", &p_fresh, true).is_err());
+        assert!(!reg.sync_active_library_ids(&active, reg.current_seq()));
+
         // Fail-closed test: corrupted owned_media.json on disk refuses remove_by_media_ids AND preserves file!
         std::fs::write(&reg.file_path, b"{corrupt_json").unwrap();
         let _ = std::fs::remove_file(dir.join("data/owned_media.json.bak"));
         let corrupt_reg = OwnedMediaRegistry::load(&data_dir);
         assert!(!corrupt_reg.is_healthy());
+        assert!(corrupt_reg.register_media("local:unpersisted", &p_fresh, true).is_err());
         assert!(corrupt_reg.remove_by_media_ids(&["local:fresh1".to_string()]).is_err());
         assert!(p_fresh.exists(), "fail-closed remove MUST preserve managed file when ledger is unhealthy");
 

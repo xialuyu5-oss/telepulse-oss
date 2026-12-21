@@ -1547,25 +1547,25 @@ pub fn extract_x_status_id(url: &str) -> Option<&str> {
 
 pub fn build_format_selector(quality: &str) -> &'static str {
     match clamp_oss_quality(quality) {
-        "480" => "bv*[height<=480][ext=mp4]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/b",
-        "720" => "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
-        _ => "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
+        "480" => "bv*[height<=480][ext=mp4]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/bv*[width<=480][height<=854]+ba/b[width<=480][height<=854]/b[height<=?480][width<=?854]",
+        "720" => "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/bv*[width<=720][height<=1280]+ba/b[width<=720][height<=1280]/b[height<=?720][width<=?1280]",
+        _ => "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/bv*[width<=1080][height<=1920]+ba/b[width<=1080][height<=1920]/b[height<=?1080][width<=?1920]",
     }
 }
 
 pub fn build_platform_format_selector(platform_id: &str, quality: &str) -> &'static str {
     if platform_id == "youtube" {
         return match clamp_oss_quality(quality) {
-            "480" => "bv*[height<=480]+ba/b[height<=480]/b",
-            "720" => "bv*[height<=720]+ba/b[height<=720]/b",
-            _ => "bv*[height<=1080]+ba/b[height<=1080]/b",
+            "480" => "bv*[height<=480]+ba/b[height<=480]/bv*[width<=480][height<=854]+ba/b[width<=480][height<=854]/b[height<=?480][width<=?854]",
+            "720" => "bv*[height<=720]+ba/b[height<=720]/bv*[width<=720][height<=1280]+ba/b[width<=720][height<=1280]/b[height<=?720][width<=?1280]",
+            _ => "bv*[height<=1080]+ba/b[height<=1080]/bv*[width<=1080][height<=1920]+ba/b[width<=1080][height<=1920]/b[height<=?1080][width<=?1920]",
         };
     }
     if platform_id == "vimeo" {
         return match clamp_oss_quality(quality) {
-            "480" => "b[protocol=https][height<=480]/b[protocol=http][height<=480]/b[protocol=https]/bv*[height<=480]+ba/b[height<=480]/b",
-            "720" => "b[protocol=https][height<=720]/b[protocol=http][height<=720]/b[protocol=https]/bv*[height<=720]+ba/b[height<=720]/b",
-            _ => "b[protocol=https][height<=1080]/b[protocol=http][height<=1080]/b[protocol=https]/bv*[height<=1080]+ba/b[height<=1080]/b",
+            "480" => "b[protocol=https][height<=480]/b[protocol=http][height<=480]/bv*[height<=480]+ba/b[height<=480]/b[protocol=https][width<=480][height<=854]/bv*[width<=480][height<=854]+ba/b[width<=480][height<=854]/b[height<=?480][width<=?854]",
+            "720" => "b[protocol=https][height<=720]/b[protocol=http][height<=720]/bv*[height<=720]+ba/b[height<=720]/b[protocol=https][width<=720][height<=1280]/bv*[width<=720][height<=1280]+ba/b[width<=720][height<=1280]/b[height<=?720][width<=?1280]",
+            _ => "b[protocol=https][height<=1080]/b[protocol=http][height<=1080]/bv*[height<=1080]+ba/b[height<=1080]/b[protocol=https][width<=1080][height<=1920]/bv*[width<=1080][height<=1920]+ba/b[width<=1080][height<=1920]/b[height<=?1080][width<=?1920]",
         };
     }
     build_format_selector(quality)
@@ -5512,16 +5512,23 @@ mod tests {
     fn youtube_format_selector_and_403_error_message() {
         assert_eq!(
             build_platform_format_selector("youtube", "2160"),
-            "bv*[height<=1080]+ba/b[height<=1080]/b"
+            "bv*[height<=1080]+ba/b[height<=1080]/bv*[width<=1080][height<=1920]+ba/b[width<=1080][height<=1920]/b[height<=?1080][width<=?1920]"
         );
         assert_eq!(
             build_platform_format_selector("youtube", "720"),
-            "bv*[height<=720]+ba/b[height<=720]/b"
+            "bv*[height<=720]+ba/b[height<=720]/bv*[width<=720][height<=1280]+ba/b[width<=720][height<=1280]/b[height<=?720][width<=?1280]"
         );
         assert_eq!(
             build_platform_format_selector("bilibili", "1080"),
-            "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"
+            "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/bv*[width<=1080][height<=1920]+ba/b[width<=1080][height<=1920]/b[height<=?1080][width<=?1920]"
         );
+        for (plat, q) in [("youtube", "2160"), ("bilibili", "1080"), ("vimeo", "1080")] {
+            let sel = build_platform_format_selector(plat, q);
+            assert!(
+                !sel.ends_with("/b") && !sel.contains("/b/") && !sel.contains("[protocol=https]/"),
+                "selector for {plat}/{q} must not contain unrestricted fallback: {sel}"
+            );
+        }
         assert!(is_stale_partial_http_error(
             "ERROR: unable to download video data: HTTP Error 403: Forbidden"
         ));

@@ -670,7 +670,10 @@ fn migrate_legacy_ui_state_into_owned_media(
     if !batch.is_empty() {
         let _ = owned_media.migrate_legacy_entries_batch(batch);
     }
-    let snap_seq = owned_media.current_seq();
+    let snap_seq = ui_state
+        .owned_media_seq
+        .unwrap_or(0)
+        .min(owned_media.current_seq());
     owned_media.sync_active_library_ids(&active_ids, snap_seq);
 }
 
@@ -887,7 +890,8 @@ async fn save_ui_state_cmd(
         .min(state.owned_media.current_seq());
     let data_dir = state.data_dir.clone();
     let owned_media = Arc::clone(&state.owned_media);
-    let ui_clone = ui_state.clone();
+    let mut ui_clone = ui_state.clone();
+    ui_clone.owned_media_seq = Some(client_observed_seq);
     tokio::task::spawn_blocking(move || save_ui_state(&data_dir, &ui_clone))
         .await
         .map_err(|e| format!("保存界面状态任务异常: {e}"))??;

@@ -1008,7 +1008,7 @@ export function GlassDrawer({
       <aside
         aria-label={ariaLabel || 'Inspector'}
         data-shortcut-isolated="true"
-        className={cn('flex shrink-0 flex-col border-l border-line bg-panel transition-all duration-200', className)}
+        className={cn('flex shrink-0 flex-col border-s border-line bg-panel transition-all duration-200', className)}
         style={{ width }}
       >
         {children}
@@ -1040,9 +1040,9 @@ export function GlassDrawer({
         data-focus-scope="true"
         tabIndex={-1}
         className={cn(
-          'fixed top-[54px] right-3.5 bottom-3.5 z-[60] flex max-w-[calc(100vw-28px)] flex-col overflow-hidden rounded-[22px] border outline-none tp-glass-drawer',
+          'fixed top-[54px] end-3.5 bottom-3.5 z-[60] flex max-w-[calc(100vw-28px)] flex-col overflow-hidden rounded-[22px] border outline-none tp-glass-drawer',
           'transition-[translate,scale,opacity] duration-[360ms] ease-[cubic-bezier(0.22,1.03,0.28,1)]',
-          entered ? 'translate-x-0 scale-100 opacity-100' : 'pointer-events-none translate-x-[calc(100%+24px)] scale-[0.984] opacity-0',
+          entered ? 'translate-x-0 scale-100 opacity-100' : 'pointer-events-none translate-x-[calc(100%+24px)] rtl:-translate-x-[calc(100%+24px)] scale-[0.984] opacity-0',
           className,
         )}
         style={{ width }}

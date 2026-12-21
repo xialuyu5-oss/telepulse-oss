@@ -27,6 +27,9 @@ const VAULT_DIR_NAME: &str = ".tp_oss_vault";
 const VAULT_FILE_NAME: &str = "q02.bin";
 const VAULT_KEY_FILE_NAME: &str = "daily_quota.key";
 const VAULT_LOCK_NAME: &str = ".q02.lock";
+const SENTINEL_DIR_NAME: &str = ".tp_oss_state";
+const SENTINEL_FILE_NAME: &str = "init_v1.bin";
+const SENTINEL_MAGIC: &[u8] = b"TPOSS_INIT_V1";
 const RECORD_VERSION: u32 = 1;
 const INNER_MAGIC: &[u8; 4] = b"TPQ1";
 const AAD_LABEL: &[u8] = b"TelePulse-OSS-Quota-v1";
@@ -61,40 +64,91 @@ struct QuotaLedgerRecord {
 pub struct DailyQuotaVault {
     vault_path: PathBuf,
     lock_path: PathBuf,
+    sentinel_path: Option<PathBuf>,
     key_bytes: [u8; 32],
+    missing_tampered: bool,
     mem_lock: Mutex<()>,
 }
 
 impl DailyQuotaVault {
     pub fn open_default() -> Result<Self, String> {
-        let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
-        Self::open_at(base.join(VAULT_DIR_NAME))
+        let local_base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+        let sentinel_base = dirs::config_dir().unwrap_or_else(|| local_base.clone());
+        let sentinel_path = sentinel_base.join(SENTINEL_DIR_NAME).join(SENTINEL_FILE_NAME);
+        Self::open_with_sentinel_at(
+            local_base.join(VAULT_DIR_NAME),
+            Some(sentinel_path),
+            current_unix_secs(),
+        )
     }
 
+    #[allow(dead_code)]
     pub fn open_at(vault_dir: PathBuf) -> Result<Self, String> {
         Self::open_at_with_time(vault_dir, current_unix_secs())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_at_with_time(vault_dir: PathBuf, now_unix: u64) -> Result<Self, String> {
+        Self::open_with_sentinel_at(vault_dir, None, now_unix)
+    }
+
+    pub fn open_with_sentinel_at(
+        vault_dir: PathBuf,
+        sentinel_path: Option<PathBuf>,
+        now_unix: u64,
+    ) -> Result<Self, String> {
         ensure_hidden_vault_dir(&vault_dir)?;
         let vault_path = vault_dir.join(VAULT_FILE_NAME);
         let key_path = vault_dir.join(VAULT_KEY_FILE_NAME);
         let lock_path = vault_dir.join(VAULT_LOCK_NAME);
-        let key_bytes = load_or_migrate_vault_key(&key_path, &vault_path, &lock_path)?;
+
+        let _file_lock = lock_file_exclusive(&lock_path, Duration::from_secs(5))?;
+        hide_windows_path(&lock_path);
+        let sentinel_seen = sentinel_path.as_deref().is_some_and(Path::exists);
+        let prior_init = key_path.exists() || sentinel_seen;
+        if prior_init && !vault_path.exists() {
+            let key_bytes = if key_path.exists() {
+                read_protected_secret_bytes(&key_path)
+                    .ok()
+                    .and_then(|raw| raw.try_into().ok())
+                    .unwrap_or([0u8; 32])
+            } else {
+                [0u8; 32]
+            };
+            return Ok(Self {
+                vault_path,
+                lock_path,
+                sentinel_path,
+                key_bytes,
+                missing_tampered: true,
+                mem_lock: Mutex::new(()),
+            });
+        }
+
+        let key_bytes = load_or_migrate_vault_key_locked(&key_path, &vault_path)?;
         let vault = Self {
             vault_path,
             lock_path,
+            sentinel_path,
             key_bytes,
+            missing_tampered: false,
             mem_lock: Mutex::new(()),
         };
-        vault.ensure_initialized_at(now_unix)?;
+        vault.ensure_initialized_locked(now_unix)?;
+        if let Some(ref sp) = vault.sentinel_path {
+            if !sp.exists() {
+                if let Some(parent) = sp.parent() {
+                    ensure_hidden_vault_dir(parent)?;
+                }
+                write_protected_secret_bytes(sp, SENTINEL_MAGIC)?;
+                hide_windows_path(sp);
+            }
+        }
         Ok(vault)
     }
 
-    fn ensure_initialized_at(&self, now_unix: u64) -> Result<(), String> {
+    fn ensure_initialized_locked(&self, now_unix: u64) -> Result<(), String> {
         let _mem = self.mem_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _file_lock = lock_file_exclusive(&self.lock_path, Duration::from_secs(5))?;
-        hide_windows_path(&self.lock_path);
         if !self.vault_path.exists() {
             let day = beijing_day_index(now_unix);
             let mut rec = QuotaLedgerRecord {
@@ -211,7 +265,7 @@ impl DailyQuotaVault {
         hide_windows_path(&self.lock_path);
 
         let rec = self.read_and_roll_unlocked(now_unix)?;
-        if persist_watermark || !self.vault_path.exists() {
+        if persist_watermark {
             self.write_record_locked(&rec)?;
         }
         Ok(rec)
@@ -293,19 +347,17 @@ impl DailyQuotaVault {
 
     fn read_and_roll_unlocked(&self, now_unix: u64) -> Result<QuotaLedgerRecord, String> {
         let cur_day = beijing_day_index(now_unix);
-        if !self.vault_path.exists() {
-            let mut rec = QuotaLedgerRecord {
-                version: RECORD_VERSION,
-                daily_limit: DAILY_VIDEO_LIMIT,
-                day_index: cur_day,
-                max_seen_unix: now_unix,
-                max_seen_day: cur_day,
-                consumed_keys: Vec::new(),
-                url_key_aliases: HashMap::new(),
-                mac_hex: String::new(),
-            };
-            rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
-            return Ok(rec);
+        if self.missing_tampered || !self.vault_path.exists() {
+            return Err(
+                "DAILY_LIMIT_TAMPERED::检测到本地加密额度账本缺失或被移除，今日提取已锁定".into(),
+            );
+        }
+        if let Some(ref sp) = self.sentinel_path {
+            if !sp.exists() {
+                return Err(
+                    "DAILY_LIMIT_TAMPERED::检测到本地额度初始化凭据被移除，今日提取已锁定".into(),
+                );
+            }
         }
 
         let protected = read_protected_secret_bytes(&self.vault_path).map_err(|e| {
@@ -402,13 +454,10 @@ fn generate_csprng_key() -> Result<[u8; 32], String> {
     Ok(key)
 }
 
-fn load_or_migrate_vault_key(
+fn load_or_migrate_vault_key_locked(
     key_path: &Path,
     vault_path: &Path,
-    lock_path: &Path,
 ) -> Result<[u8; 32], String> {
-    let _file_lock = lock_file_exclusive(lock_path, Duration::from_secs(5))?;
-    hide_windows_path(lock_path);
     if key_path.exists() {
         let raw = read_protected_secret_bytes(key_path)?;
         if raw.len() != 32 {
@@ -837,5 +886,57 @@ mod tests {
             .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_q02_or_entire_vault_dir_with_sentinel_fails_closed() {
+        let root = temp_vault_dir("sentinel_tamper");
+        let vault_dir = root.join("vault");
+        let sentinel_path = root.join("state").join(SENTINEL_FILE_NAME);
+        let now = 1_765_000_000u64;
+
+        let vault =
+            DailyQuotaVault::open_with_sentinel_at(vault_dir.clone(), Some(sentinel_path.clone()), now)
+                .unwrap();
+        assert!(sentinel_path.exists(), "sentinel file must be created on first init");
+
+        let k1 = canonical_video_key(None, "https://example.com/q1.mp4");
+        let k2 = canonical_video_key(None, "https://example.com/q2.mp4");
+        let k3 = canonical_video_key(None, "https://example.com/q3.mp4");
+        vault.record_video_consumption_at(&k1, now).unwrap();
+        vault.record_video_consumption_at(&k2, now + 5).unwrap();
+
+        // 1. Delete q02.bin at runtime -> immediate fail-closed lock
+        std::fs::remove_file(&vault.vault_path).unwrap();
+        let snap_rt = vault.snapshot_at(now + 10);
+        assert_eq!(snap_rt.daily_remaining, 0);
+        assert!(snap_rt.status_warning.is_some());
+        assert!(vault
+            .record_video_consumption_at(&k3, now + 10)
+            .unwrap_err()
+            .starts_with("DAILY_LIMIT_TAMPERED::"));
+
+        // 2. Reopen with daily_quota.key present & q02.bin missing -> Ok(vault) but locked
+        let reopened_key_only =
+            DailyQuotaVault::open_with_sentinel_at(vault_dir.clone(), Some(sentinel_path.clone()), now + 20)
+                .unwrap();
+        assert_eq!(reopened_key_only.snapshot_at(now + 20).daily_remaining, 0);
+        assert!(reopened_key_only
+            .record_video_consumption_at(&k3, now + 20)
+            .unwrap_err()
+            .starts_with("DAILY_LIMIT_TAMPERED::"));
+
+        // 3. Delete entire vault_dir while external sentinel survives -> Ok(vault) but locked
+        std::fs::remove_dir_all(&vault_dir).unwrap();
+        let reopened_wiped =
+            DailyQuotaVault::open_with_sentinel_at(vault_dir.clone(), Some(sentinel_path.clone()), now + 30)
+                .unwrap();
+        assert_eq!(reopened_wiped.snapshot_at(now + 30).daily_remaining, 0);
+        assert!(reopened_wiped
+            .record_video_consumption_at(&k3, now + 30)
+            .unwrap_err()
+            .starts_with("DAILY_LIMIT_TAMPERED::"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
