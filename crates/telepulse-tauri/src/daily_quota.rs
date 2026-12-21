@@ -87,7 +87,7 @@ impl DailyQuotaVault {
             key_bytes,
             mem_lock: Mutex::new(()),
         };
-        let _ = vault.ensure_initialized_at(now_unix);
+        vault.ensure_initialized_at(now_unix)?;
         Ok(vault)
     }
 

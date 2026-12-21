@@ -136,7 +136,7 @@ export const Sidebar = memo(function Sidebar() {
                 s.navigate('workbench')
               }}
               className={cn(
-                'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body transition-colors',
+                'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-start text-body transition-colors',
                 s.sourceFilter === 'platform:telegram' ? 'bg-tint-2 text-fg' : 'hover:bg-tint-1',
               )}
             >
@@ -210,7 +210,7 @@ export const Sidebar = memo(function Sidebar() {
                     s.navigate('workbench')
                   }}
                   className={cn(
-                    'flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-micro font-medium transition-colors',
+                    'flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-start text-micro font-medium transition-colors',
                     s.sourceFilter === 'region:domestic' ? 'bg-tint-2 text-fg' : 'text-fg-3 hover:bg-tint-1 hover:text-fg-2',
                   )}
                 >
@@ -219,7 +219,7 @@ export const Sidebar = memo(function Sidebar() {
                     {t('sidebar.directTag')}
                   </span>
                   {showCounts && domesticTotal > 0 && (
-                    <span className={cn('ml-auto font-mono text-[10px] tabular-nums', s.sourceFilter === 'region:domestic' ? 'text-fg-2' : 'text-fg-3')}>
+                  <span className={cn('ms-auto font-mono text-[10px] tabular-nums', s.sourceFilter === 'region:domestic' ? 'text-fg-2' : 'text-fg-3')}>
                       {domesticTotal}
                     </span>
                   )}
@@ -246,7 +246,7 @@ export const Sidebar = memo(function Sidebar() {
                             s.navigate('workbench')
                           }}
                           className={cn(
-                            'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs transition-colors',
+                            'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-start text-xs transition-colors',
                             active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
                           )}
                         >
@@ -272,7 +272,7 @@ export const Sidebar = memo(function Sidebar() {
                     s.navigate('workbench')
                   }}
                   className={cn(
-                    'flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-micro font-medium transition-colors',
+                    'flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-start text-micro font-medium transition-colors',
                     s.sourceFilter === 'region:overseas' ? 'bg-tint-2 text-fg' : 'text-fg-3 hover:bg-tint-1 hover:text-fg-2',
                   )}
                 >
@@ -281,7 +281,7 @@ export const Sidebar = memo(function Sidebar() {
                     {t('sidebar.proxyTag')}
                   </span>
                   {showCounts && overseasTotal > 0 && (
-                    <span className={cn('ml-auto font-mono text-[10px] tabular-nums', s.sourceFilter === 'region:overseas' ? 'text-fg-2' : 'text-fg-3')}>
+                  <span className={cn('ms-auto font-mono text-[10px] tabular-nums', s.sourceFilter === 'region:overseas' ? 'text-fg-2' : 'text-fg-3')}>
                       {overseasTotal}
                     </span>
                   )}
@@ -309,7 +309,7 @@ export const Sidebar = memo(function Sidebar() {
                             s.navigate('workbench')
                           }}
                           className={cn(
-                            'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs transition-colors',
+                            'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-start text-xs transition-colors',
                             active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
                           )}
                         >
@@ -330,7 +330,7 @@ export const Sidebar = memo(function Sidebar() {
                         s.navigate('workbench')
                       }}
                       className={cn(
-                        'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs transition-colors',
+                        'flex h-7 w-full items-center gap-2.5 rounded-lg px-2.5 text-start text-xs transition-colors',
                         s.sourceFilter === 'platform:web' ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
                       )}
                     >
@@ -342,7 +342,7 @@ export const Sidebar = memo(function Sidebar() {
                   <button
                     type="button"
                     onClick={() => s.openSettings('accounts')}
-                    className="flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-left text-micro text-fg-3 transition-colors hover:bg-tint-1 hover:text-fg-2"
+                    className="flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-start text-micro text-fg-3 transition-colors hover:bg-tint-1 hover:text-fg-2"
                   >
                     <span className={cn('h-1.5 w-1.5 rounded-full', s.multiPlatform.available ? 'bg-ok' : 'bg-warn')} />
                     <span className="truncate">
@@ -515,7 +515,7 @@ function NavItem({
           )}
         >
           <Icon size={18} />
-          {badge && (
+          {!!badge && (
             <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--color-accent-btn)] px-1 text-[10px] font-semibold text-[var(--color-accent-ink)] tabular-nums">
               {badge}
             </span>
@@ -533,10 +533,10 @@ function NavItem({
         active ? 'bg-tint-2 text-fg' : 'text-fg-2 hover:bg-tint-1 hover:text-fg',
       )}
     >
-      {active && <span className="absolute top-2 bottom-2 -left-2.5 w-[3px] rounded-r-full bg-accent" />}
+      {active && <span className="absolute top-2 bottom-2 -start-2.5 w-[3px] rounded-e-full bg-accent" />}
       <Icon size={17} className={active ? 'text-accent-fg' : 'text-fg-3 group-hover:text-fg-2'} />
-      <span className="flex-1 text-left font-medium">{label}</span>
-      {badge && (
+      <span className="flex-1 text-start font-medium">{label}</span>
+      {!!badge && (
         <span className="rounded-full bg-accent/20 px-1.5 text-micro leading-[18px] font-semibold text-accent-fg tabular-nums">{badge}</span>
       )}
     </button>
@@ -571,7 +571,7 @@ function SourceItem({
       <button
         type="button"
         onClick={onClick}
-        className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+        className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-start focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
       >
         <Icon size={14} className={cn('shrink-0', active ? 'text-accent-fg' : 'text-fg-3')} />
         <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -633,7 +633,7 @@ function TransferWidget({ wide }: { wide: boolean }) {
       <button
         type="button"
         onClick={() => s.setQueueDrawerOpen(true)}
-        className="mx-2.5 mb-2.5 flex items-center gap-2.5 rounded-xl border border-line bg-surface/80 px-3 py-2.5 text-left text-micro text-fg-3 transition-colors hover:border-line-strong hover:bg-surface"
+        className="mx-2.5 mb-2.5 flex items-center gap-2.5 rounded-xl border border-line bg-surface/80 px-3 py-2.5 text-start text-micro text-fg-3 transition-colors hover:border-line-strong hover:bg-surface"
       >
         <ArrowDownToLine size={14} className="text-fg-4" />
         <span className="flex-1 truncate">{isZh ? '传输队列空闲' : 'Queue idle'}</span>
@@ -645,7 +645,7 @@ function TransferWidget({ wide }: { wide: boolean }) {
     <button
       type="button"
       onClick={() => s.setQueueDrawerOpen(true)}
-      className="mx-2.5 mb-2.5 rounded-xl border border-line tp-glass-bar p-3 text-left transition-colors hover:border-line-strong"
+      className="mx-2.5 mb-2.5 rounded-xl border border-line tp-glass-bar p-3 text-start transition-colors hover:border-line-strong"
     >
       <div className="flex items-center justify-between text-micro text-fg-3">
         <span className="flex items-center gap-1.5">

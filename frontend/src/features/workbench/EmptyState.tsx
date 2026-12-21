@@ -11,6 +11,7 @@ export function EmptyState() {
   const isZh = locale.startsWith('zh')
   const fileRef = useRef<HTMLInputElement>(null)
   const tryLink = (url: string) => {
+    if (s.parsing) return
     s.setLinkText(url)
     s.parse(url)
   }
@@ -22,8 +23,8 @@ export function EmptyState() {
     }
   }
   return (
-    <div className="touch-scroll flex flex-1 items-center justify-center overflow-y-auto px-4 py-4 sm:px-8">
-      <div className="flex w-full max-w-[660px] flex-col items-center text-center animate-slide-up">
+    <div className="touch-scroll flex flex-1 justify-center overflow-y-auto px-4 py-4 sm:px-8">
+      <div className="my-auto flex w-full max-w-[660px] flex-col items-center text-center animate-slide-up">
         <input
           ref={fileRef}
           type="file"
@@ -80,7 +81,7 @@ export function EmptyState() {
             </button>
           ))}
         </div>
-        {!s.isMobileLayout && (
+        {!s.isMobileLayout && s.settings.clipboard_watch && (
           <div className="mt-2.5 flex items-center gap-1.5 text-micro text-fg-3">
             {isZh ? (
               <>
@@ -190,6 +191,7 @@ function ActionCard({
   return (
     <button
       type="button"
+      disabled={loading}
       onClick={onClick}
       onPointerMove={(e) => {
         if (e.pointerType !== 'mouse') return
@@ -212,7 +214,7 @@ function ActionCard({
         }
         e.currentTarget.removeAttribute('data-card-lit')
       }}
-      className="group relative flex flex-col gap-1.5 overflow-hidden rounded-2xl border border-line bg-surface p-4 text-left tp-card-shadow transition-[border-color,background-color] duration-200 hover:border-line-strong hover:bg-raised"
+      className="group relative flex flex-col gap-1.5 overflow-hidden rounded-2xl border border-line bg-surface p-4 text-left tp-card-shadow transition-[border-color,background-color] duration-200 hover:border-line-strong hover:bg-raised disabled:opacity-70 disabled:cursor-wait"
     >
       <span className="ql-card-light" aria-hidden />
       <div className="flex items-center justify-between">

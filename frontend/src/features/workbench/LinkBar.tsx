@@ -17,14 +17,15 @@ export function LinkBar() {
   const ok = links.filter((l) => l.supported)
   const busy = !!s.parsing
   const maskedInput = s.privacyMode && !focused && !!s.linkText.trim()
+  const visibleLinks = maskedInput ? [] : links
   const submit = () => {
-    if (ok.length && !busy) s.parse(s.linkText)
+    if (ok.length && !busy) s.parse(ok.map((l) => l.url).join(' '))
   }
 
   return (
     <div className="@container">
       <div className="flex items-center gap-1.5 rounded-2xl border border-line bg-surface p-1.5 pl-2 transition-[border-color,box-shadow] duration-200 focus-within:border-fg/45 focus-within:shadow-[0_0_0_3px_var(--color-tint-2)] sm:gap-2 sm:p-2 sm:pl-2.5">
-        {(!s.isMobileLayout || links.length > 0) && <DetectChip links={links} />}
+        {(!s.isMobileLayout || visibleLinks.length > 0) && <DetectChip links={visibleLinks} />}
         <input
           ref={inputRef}
           type="text"
@@ -33,7 +34,7 @@ export function LinkBar() {
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           onChange={(e) => s.setLinkText(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && submit()}
+          onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && submit()}
           onPaste={(e) => {
             const txt = e.clipboardData.getData('text')
             if (/\n/.test(txt)) {
@@ -85,7 +86,7 @@ export function LinkBar() {
           {busy ? t('linkbar.parsing') : s.isMobileLayout ? t('linkbar.parseShort') : t('linkbar.parseNow')}
         </Button>
       </div>
-      <Helper links={links} />
+      <Helper links={visibleLinks} clipboardWatch={s.settings.clipboard_watch} />
     </div>
   )
 }
@@ -135,7 +136,7 @@ function DetectChip({ links }: { links: DetectedLink[] }) {
   )
 }
 
-function Helper({ links }: { links: DetectedLink[] }) {
+function Helper({ links, clipboardWatch }: { links: DetectedLink[]; clipboardWatch: boolean }) {
   const { locale } = useI18n()
   const isZh = locale.startsWith('zh')
   const wrap = 'mt-2 flex h-5 items-center gap-1.5 overflow-hidden px-2 text-micro whitespace-nowrap'
@@ -154,10 +155,12 @@ function Helper({ links }: { links: DetectedLink[] }) {
           <code className="tp-readout text-[11px] font-medium text-fg-2">youtu.be / x.com</code>
           <span className="text-fg-4">{isZh ? '海外代理分流' : 'Global Sites'}</span>
         </span>
-        <span className="ml-auto hidden items-center gap-1.5 2xl:flex">
-          <Kbd>Ctrl</Kbd>
-          <Kbd>V</Kbd> {isZh ? '随时粘贴' : 'paste anywhere'}
-        </span>
+        {clipboardWatch && (
+          <span className="ml-auto hidden items-center gap-1.5 2xl:flex">
+            <Kbd>Ctrl</Kbd>
+            <Kbd>V</Kbd> {isZh ? '随时粘贴' : 'paste anywhere'}
+          </span>
+        )}
       </div>
     )
   }

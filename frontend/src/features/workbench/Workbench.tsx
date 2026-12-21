@@ -126,8 +126,9 @@ export function Workbench() {
         return
       }
       const text = e.clipboardData?.getData('text') ?? ''
-      if (!detectLinks(text).length) return
-      const clean = text.split(/\s+/).filter(Boolean).join(' ')
+      const allowed = detectLinks(text).filter((l) => l.supported)
+      if (!allowed.length) return
+      const clean = allowed.map((l) => l.url).join(' ')
       actions.current.setLinkText(clean)
       actions.current.parse(clean)
     }
@@ -393,6 +394,7 @@ export function Workbench() {
               type="button"
               onClick={() => {
                 setStatus('all')
+                s.setSourceFilter(null)
                 s.promoteHistoryToSession(resumableInterruptedIds)
               }}
               className="group inline-flex h-7 items-center gap-2 rounded-lg border border-warn/30 bg-warn/10 px-2.5 text-micro text-warn transition-colors hover:border-warn/50 hover:bg-warn/16"
@@ -405,7 +407,7 @@ export function Workbench() {
             </button>
           )}
 
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <div className="ms-auto flex flex-wrap items-center gap-1.5">
             {!inHistory && s.currentMediaIds.length > 0 && (
               <Button size="xs" variant="ghost" icon={Archive} onClick={() => s.archiveSessionToHistory()}>
                 {t('wb.archiveSessionBtn')}
@@ -462,7 +464,7 @@ export function Workbench() {
                   </button>
                 </span>
               )}
-              <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+              <div className="ms-auto flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
                 <Button
                   size="sm"
                   variant="ghost"

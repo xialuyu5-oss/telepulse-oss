@@ -188,14 +188,14 @@ export const MediaCard = memo(function MediaCard({
         )}
 
         {media.selfDestruct && (
-          <div className="absolute inset-0 flex items-center justify-center transition-opacity group-hover:opacity-0">
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
             <span className="flex items-center gap-1.5 rounded-full bg-black/75 px-2.5 py-1 text-micro text-white/85">
               <Timer size={12} />
               {isZh ? '限时视频 · 预览已模糊' : 'Timed video · Blurred'}
             </span>
           </div>
         )}
-        <div className="absolute inset-0 flex items-center justify-center gap-2 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100">
           <HoverAction
             icon={isImage ? Eye : Play}
             label={
@@ -216,7 +216,7 @@ export const MediaCard = memo(function MediaCard({
           {!s.isMobileLayout && s.workbenchScope === 'history' && (
             <HoverAction
               icon={CornerUpLeft}
-              label={t('wb.migrateUnfinishedBtn')}
+              label={t('wb.promoteOne')}
               onClick={() => s.promoteHistoryToSession([media.id])}
             />
           )}
@@ -253,7 +253,7 @@ function HoverAction({ icon: Icon, label, onClick, disabled }: { icon: LucideIco
         disabled={disabled}
         onClick={stop(onClick)}
         onDoubleClick={(e) => e.stopPropagation()}
-        className="flex h-9 w-9 items-center justify-center rounded-full bg-black/70 text-white ring-1 ring-white/20 transition-colors hover:bg-white hover:text-black hover:ring-white disabled:opacity-40 disabled:hover:bg-black/70 disabled:hover:text-white disabled:hover:ring-white/20"
+        className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-full bg-black/70 text-white ring-1 ring-white/20 transition-colors hover:bg-white hover:text-black hover:ring-white disabled:opacity-40 disabled:hover:bg-black/70 disabled:hover:text-white disabled:hover:ring-white/20"
       >
         <Icon size={16} />
       </button>

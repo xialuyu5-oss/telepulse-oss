@@ -471,22 +471,26 @@ export function Progress({
   size = 'sm',
   className,
 }: {
-  value: number
+  value: number | null
   status?: TaskStatus
   resumeAt?: number
   size?: 'xs' | 'sm' | 'md'
   className?: string
 }) {
   const h = size === 'xs' ? 'h-1' : size === 'sm' ? 'h-1.5' : 'h-2'
-  const ratio = clamp(value, 0, 1)
+  const ratio = value === null ? null : clamp(value, 0, 1)
   return (
     <div className={cn('relative w-full overflow-hidden rounded-full bg-tint-2', h, className)}>
       {status === 'queued' && <div className="absolute inset-0 stripes opacity-30" />}
-      <div
-        className={cn('h-full w-full origin-left rounded-full transition-transform duration-200 ease-linear', FILL[status])}
-        style={{ transform: `scaleX(${ratio})` }}
-      />
-      {resumeAt != null && resumeAt > 0.01 && resumeAt < 0.99 && status !== 'done' && (
+      {ratio === null ? (
+        <div className={cn('absolute inset-y-0 left-0 w-1/4 animate-indeterminate rounded-full', FILL[status])} />
+      ) : (
+        <div
+          className={cn('h-full w-full origin-left rounded-full transition-transform duration-200 ease-linear', FILL[status])}
+          style={{ transform: `scaleX(${ratio})` }}
+        />
+      )}
+      {ratio !== null && resumeAt != null && resumeAt > 0.01 && resumeAt < 0.99 && status !== 'done' && (
         <span className="absolute inset-y-0 w-[2px] bg-canvas" style={{ left: `calc(${resumeAt * 100}% - 1px)` }} />
       )}
     </div>
@@ -1037,7 +1041,7 @@ export function GlassDrawer({
         tabIndex={-1}
         className={cn(
           'fixed top-[54px] right-3.5 bottom-3.5 z-[60] flex max-w-[calc(100vw-28px)] flex-col overflow-hidden rounded-[22px] border outline-none tp-glass-drawer',
-          'transition-[transform,opacity] duration-[360ms] ease-[cubic-bezier(0.22,1.03,0.28,1)]',
+          'transition-[translate,scale,opacity] duration-[360ms] ease-[cubic-bezier(0.22,1.03,0.28,1)]',
           entered ? 'translate-x-0 scale-100 opacity-100' : 'pointer-events-none translate-x-[calc(100%+24px)] scale-[0.984] opacity-0',
           className,
         )}

@@ -2,7 +2,7 @@ import { memo } from 'react'
 import { ArrowDownToLine, ExternalLink, FolderOpen, Pause, Play, RotateCcw, X } from 'lucide-react'
 import { Button, Chip, GlassDrawer, IconButton, Progress, useDrawerPresence } from '@/components/ui'
 import { formatBytes } from '@/lib/format'
-import { maskPrivacyTitle, scrubPrivacyDiagnostic } from '@/lib/privacy'
+import { isImageMimeOrName, maskPrivacyTitle, scrubPrivacyDiagnostic } from '@/lib/privacy'
 import { filePath, useAppStore, useTasks } from '@/store'
 
 const MB = 1024 ** 2
@@ -18,13 +18,14 @@ function TransferQueueDrawerBody() {
   const s = useAppStore()
   const tasks = useTasks()
 
-  const active = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued')
+  const downloading = tasks.filter((t) => t.status === 'downloading')
+  const queued = tasks.filter((t) => t.status === 'queued')
   const resumable = tasks.filter((t) => t.status === 'paused' || t.status === 'failed')
-  const done = tasks.filter((t) => t.status === 'done').slice(0, 6)
-  const list = [...active, ...resumable, ...done].slice(0, 16)
-  const speed = tasks
-    .filter((t) => t.status === 'downloading')
-    .reduce((acc, t) => acc + t.speed, 0)
+  const done = tasks.filter((t) => t.status === 'done')
+  const list = [...downloading, ...queued.slice(0, 6), ...resumable.slice(0, 8), ...done.slice(0, 4)]
+  const hiddenCount = tasks.length - list.length
+  const activeCount = downloading.length + queued.length
+  const speed = downloading.reduce((acc, t) => acc + t.speed, 0)
 
   return (
     <GlassDrawer
@@ -49,15 +50,15 @@ function TransferQueueDrawerBody() {
         <IconButton icon={X} label="关闭队列抽屉" size="sm" onClick={() => s.setQueueDrawerOpen(false)} />
       </div>
 
-      {(active.length > 0 || resumable.length > 0) && (
+      {(activeCount > 0 || resumable.length > 0) && (
         <div className="flex shrink-0 items-center justify-between border-b border-[var(--tp-glass-border)] px-5 py-2.5 text-micro text-fg-2">
           <span>
-            {active.length > 0
-              ? `${active.length} 项正在传输或排队`
+            {activeCount > 0
+              ? `${activeCount} 项正在传输或排队`
               : `${resumable.length} 项已暂停或待重试`}
           </span>
           <div className="flex items-center gap-1.5">
-            <Button size="xs" variant="ghost" icon={Pause} disabled={active.length === 0} onClick={s.pauseAll}>
+            <Button size="xs" variant="ghost" icon={Pause} disabled={activeCount === 0} onClick={s.pauseAll}>
               全部暂停
             </Button>
             <Button size="xs" variant="ghost" icon={Play} disabled={resumable.length === 0} onClick={s.startAll}>
@@ -80,11 +81,12 @@ function TransferQueueDrawerBody() {
           list.map((t) => {
             const m = s.mediaById[t.mediaId]
             const title = m
-              ? maskPrivacyTitle(m.title, s.privacyMode, m.mediaKind === 'image' ? 'image' : 'video')
+              ? maskPrivacyTitle(m.title, s.privacyMode, m.mediaKind === 'image' || isImageMimeOrName(undefined, m.fileName) ? 'image' : 'video')
               : s.privacyMode
                 ? '已隐藏媒体'
                 : t.mediaId
-            const targetPath = t.localPath || (m ? filePath(m, s.downloadDir) : '')
+            const targetPath = t.localPath || m?.localPath || (m ? filePath(m, s.downloadDir) : '')
+            const indeterminate = t.total <= 0 && (t.status === 'downloading' || t.status === 'queued')
             const pct = t.total > 0 ? Math.min(1, t.received / t.total) : t.status === 'done' ? 1 : 0
             const displayError = t.error ? scrubPrivacyDiagnostic(t.error, s.privacyMode) : ''
 
@@ -98,8 +100,12 @@ function TransferQueueDrawerBody() {
                         {formatBytes(t.received)}
                         {t.total > 0 ? ` / ${formatBytes(t.total)}` : ''}
                       </span>
-                      <span>·</span>
-                      <span>{Math.round(pct * 100)}%</span>
+                      {!indeterminate && (
+                        <>
+                          <span>·</span>
+                          <span>{Math.round(pct * 100)}%</span>
+                        </>
+                      )}
                       {t.status === 'downloading' && t.speed > 0 && (
                         <>
                           <span>·</span>
@@ -123,12 +129,13 @@ function TransferQueueDrawerBody() {
                     ) : null}
                   </div>
                 </div>
-                <Progress value={pct} status={t.status} resumeAt={t.resumeAt} size="xs" className="mt-2.5" />
+                <Progress value={indeterminate ? null : pct} status={t.status} resumeAt={t.resumeAt} size="xs" className="mt-2.5" />
                 {displayError && <div className="mt-1.5 truncate text-micro text-bad">{displayError}</div>}
               </div>
             )
           })
         )}
+        {hiddenCount > 0 && <div className="text-center text-micro text-fg-3">+{hiddenCount}</div>}
       </div>
 
       <div className="shrink-0 border-t border-[var(--tp-glass-border)] p-4">

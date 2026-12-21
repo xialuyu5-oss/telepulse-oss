@@ -60,17 +60,19 @@ function HistoryDrawerBody() {
   }, [tasks])
 
   const counts = useMemo(() => {
+    let all = 0
     let domestic = 0
     let overseas = 0
     let done = 0
     for (const id of s.historyMediaIds) {
       const m = s.mediaById[id]
       if (!m) continue
+      all += 1
       if (isDomesticExternalPlatform(m.platform)) domestic += 1
       if (isOverseasExternalPlatform(m.platform)) overseas += 1
       if (hasLocalFile(taskByMedia.get(id), m)) done += 1
     }
-    return { all: s.historyMediaIds.length, domestic, overseas, done }
+    return { all, domestic, overseas, done }
   }, [s.historyMediaIds, s.mediaById, taskByMedia])
 
   const filtered = useMemo(() => {
@@ -173,7 +175,7 @@ function HistoryDrawerBody() {
           ? 'grid grid-cols-[repeat(auto-fit,minmax(min(100%,380px),1fr))] content-start gap-2.5'
           : 'space-y-2.5',
       )}>
-        {s.historyMediaIds.length === 0 ? (
+        {counts.all === 0 ? (
           <div className="flex h-full min-h-[220px] flex-col items-center justify-center gap-2 px-6 text-center">
             <History size={24} className="text-fg-4" />
             <div className="text-body font-medium text-fg-2">{t('wb.historyEmptyTitle')}</div>
@@ -216,7 +218,7 @@ function HistoryDrawerBody() {
                       decoding="async"
                       draggable={false}
                       className={cn(
-                        'h-full w-full object-cover transition-[transform,filter] duration-200',
+                        'h-full w-full object-cover transition-[scale,filter] duration-200',
                         m.selfDestruct && 'scale-110 blur-lg brightness-75',
                         s.privacyMode && 'scale-110 blur-xl brightness-75',
                         !m.selfDestruct && s.privacyMode && s.privacyHoverPeek && 'group-hover:scale-100 group-hover:blur-none group-hover:brightness-100',
@@ -301,7 +303,7 @@ function HistoryDrawerBody() {
           variant="ghost"
           size="md"
           icon={Trash2}
-          disabled={s.historyMediaIds.length === 0}
+          disabled={counts.all === 0}
           onClick={s.clearHistoryArchive}
         >
           {t('wb.clearHistoryBtn')}
