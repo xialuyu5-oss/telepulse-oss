@@ -3509,23 +3509,35 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const archiveAndClearActiveTelegramCatalog = (deleteArchiveForUid?: number) => {
+  const archiveAndClearActiveTelegramCatalog = (prevOwnerHint: number | null, deleteArchiveForUid?: number) => {
     const partitions = readTgPartitions()
     if (typeof deleteArchiveForUid === 'number') {
       const delKey = String(deleteArchiveForUid)
       delete tgAccountArchivesRef.current[delKey]
       delete partitions[delKey]
       writeTgPartitions(partitions)
-      if (catalogOwnerTgUidRef.current === deleteArchiveForUid || activeTgUserIdRef.current === deleteArchiveForUid) {
+      if (
+        catalogOwnerTgUidRef.current === deleteArchiveForUid ||
+        activeTgUserIdRef.current === deleteArchiveForUid ||
+        (catalogOwnerTgUidRef.current === null && prevOwnerHint === deleteArchiveForUid)
+      ) {
         clearLiveTelegramCatalog()
         catalogOwnerTgUidRef.current = null
       }
+      queueMicrotask(() => persistUiStateNow())
       return
     }
-    const key = resolveExplicitArchiveKey(catalogOwnerTgUidRef.current, activeTgUserIdRef.current)
+    if (activeTgUserIdRef.current !== null && prevOwnerHint !== null && activeTgUserIdRef.current !== prevOwnerHint) {
+      return
+    }
+    const key = resolveExplicitArchiveKey(
+      catalogOwnerTgUidRef.current ?? prevOwnerHint,
+      activeTgUserIdRef.current,
+    )
     archiveLiveTelegramToKey(key)
     clearLiveTelegramCatalog()
     catalogOwnerTgUidRef.current = null
+    queueMicrotask(() => persistUiStateNow())
   }
 
   const transitionTelegramAccountCatalog = (prevKey: string, nextKey: string) => {
@@ -3613,9 +3625,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const seq = ++connectSeqRef.current
     pauseAll()
     const run = savedConfigSaveChainRef.current.then(async () => {
+      const prevOwner = catalogOwnerTgUidRef.current ?? activeTgUserIdRef.current
       const res = await backend.beginAddTelegramAccount()
       const applied = applyAuthResultRef.current(res)
-      if (applied) archiveAndClearActiveTelegramCatalog()
+      if (applied) archiveAndClearActiveTelegramCatalog(prevOwner)
       return { res, applied }
     })
     savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
@@ -3683,17 +3696,42 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const removeSavedTelegramAccount = async (userId: number) => {
-    const wasActivePreview = activeTgUserIdRef.current === userId || live.current.account?.userId === userId
-    if (wasActivePreview) {
-      const ok = await confirmAccountChangeIfNeeded(
-        '移除当前 Telegram 账号？',
-        '确认移除账号',
-        '移除当前账号会退出登录并暂停任务，原 Telegram 列表与断点将按 UID 归档，已下载的本地文件不会被删除。',
-      )
+    const wasActivePreview =
+      activeTgUserIdRef.current === userId ||
+      catalogOwnerTgUidRef.current === userId ||
+      live.current.account?.userId === userId
+    const hasArchive = !!tgAccountArchivesRef.current[String(userId)]
+    if (wasActivePreview || hasArchive) {
+      const ok = await new Promise<boolean>((resolve) => {
+        let settled = false
+        const done = (accepted: boolean) => {
+          if (settled) return
+          settled = true
+          pendingDialogCancelRef.current = null
+          resolve(accepted)
+        }
+        pendingDialogCancelRef.current = () => {
+          queueMicrotask(() => done(false))
+        }
+        setDialog({
+          kind: 'confirm',
+          cancelLabel: '取消',
+          title: wasActivePreview ? '移除当前 Telegram 账号？' : '移除已存账号槽位？',
+          message: wasActivePreview
+            ? '移除当前账号会退出登录并暂停任务，同时清除该账号的本地归档列表；已下载的本地文件不会被删除。'
+            : '移除该账号会同时清除其在 ui_state.json 中的本地归档列表；已下载的本地文件不会被删除。',
+          suggestions: ['本地已下载视频与导出剪辑不受影响'],
+          primary: {
+            label: '移除并删除归档',
+            run: () => done(true),
+          },
+        })
+      })
       if (!ok) return
     }
     const seq = ++connectSeqRef.current
     const run = savedConfigSaveChainRef.current.then(async () => {
+      const prevOwner = catalogOwnerTgUidRef.current ?? activeTgUserIdRef.current
       const wasActive =
         activeTgUserIdRef.current === userId ||
         catalogOwnerTgUidRef.current === userId ||
@@ -3701,7 +3739,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (wasActive) pauseAll()
       const res = await backend.removeSavedTelegramAccount(userId)
       const applied = applyAuthResultRef.current(res)
-      if (applied) archiveAndClearActiveTelegramCatalog(userId)
+      if (applied) archiveAndClearActiveTelegramCatalog(prevOwner, userId)
       return { res, applied, wasActive }
     })
     savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
@@ -3741,9 +3779,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const seq = ++connectSeqRef.current
       pauseAll()
       const run = savedConfigSaveChainRef.current.then(async () => {
+        const prevOwner = catalogOwnerTgUidRef.current ?? activeTgUserIdRef.current
         const res = await backend.logoutTelegram()
         const applied = applyAuthResultRef.current(res)
-        if (applied) archiveAndClearActiveTelegramCatalog()
+        if (applied) archiveAndClearActiveTelegramCatalog(prevOwner)
         return { res, applied }
       })
       savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})

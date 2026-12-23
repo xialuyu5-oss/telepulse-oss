@@ -732,17 +732,15 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
         migrate_legacy_ui_state_into_owned_media(&state.data_dir, &state.owned_media, &ui_state);
         if !state.owned_media.is_load_failed() {
             for t in &mut ui_state.tasks {
-                t.local_path = state
-                    .owned_media
-                    .resolve_path_for_media_id(&t.media_id)
-                    .map(|p| p.to_string_lossy().to_string());
+                if let Some(p) = state.owned_media.resolve_path_for_media_id(&t.media_id) {
+                    t.local_path = Some(p.to_string_lossy().to_string());
+                }
             }
             for arch in ui_state.tg_account_archives.values_mut() {
                 for t in &mut arch.tasks {
-                    t.local_path = state
-                        .owned_media
-                        .resolve_path_for_media_id(&t.media_id)
-                        .map(|p| p.to_string_lossy().to_string());
+                    if let Some(p) = state.owned_media.resolve_path_for_media_id(&t.media_id) {
+                        t.local_path = Some(p.to_string_lossy().to_string());
+                    }
                 }
             }
         }

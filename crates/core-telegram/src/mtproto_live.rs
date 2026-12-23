@@ -1128,6 +1128,9 @@ impl LiveMtProtoManager {
         let cfg = self
             .load_saved_config()
             .ok_or_else(|| "请先填写 API ID / API Hash 并连接配置".to_string())?;
+        if cfg.api_id == FORBIDDEN_BUILTIN_API_ID {
+            return Err("API_CREDENTIALS_REQUIRED::已停用内置 API ID (2040)，请在连接向导中填写个人 API 凭据".to_string());
+        }
         let _op_guard = self.auth_op_lock.lock().await;
         let req_seq = self
             .connect_req_seq
@@ -1216,6 +1219,9 @@ impl LiveMtProtoManager {
         let cfg = self
             .load_saved_config()
             .ok_or_else(|| "缺少 API ID / API Hash 配置，请先完成连接配置".to_string())?;
+        if cfg.api_id == FORBIDDEN_BUILTIN_API_ID {
+            return Err("API_CREDENTIALS_REQUIRED::已停用内置 API ID (2040)，请在连接向导中填写个人 API 凭据".to_string());
+        }
         let req_seq = self
             .connect_req_seq
             .fetch_add(1, Ordering::SeqCst)
