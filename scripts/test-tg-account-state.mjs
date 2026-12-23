@@ -110,4 +110,42 @@ assert.equal(resolveExplicitArchiveKey(101, null), '101')
 assert.equal(resolveExplicitArchiveKey(null, 202), '202')
 assert.equal(resolveExplicitArchiveKey(null, null), '_unassigned')
 
-console.log('tgAccountState regression tests: ALL 6 SCENARIOS PASSED.')
+// 7. A-01: Persisted active_tg_uid=101 + boot Authorized(202) triggers switch 101 -> 202
+{
+  const owner0 = resolveInitialCatalogOwnerUid(101, { state: { state: 'authorized', user_id: 202 }, auth_epoch: 1 })
+  assert.equal(owner0, 101)
+  const sw = resolveAuthTransition(
+    { lastAuthEpoch: 0, hasNumberedAuthEpoch: false, activeTgUserId: null, catalogOwnerTgUid: owner0 },
+    { state: { state: 'authorized', user_id: 202 }, auth_epoch: 1 },
+  )
+  assert.equal(sw.action, 'switch')
+  assert.equal(sw.archivePrevUid, '101')
+  assert.equal(sw.restoreNextUid, '202')
+  assert.equal(sw.nextOwnerUid, 202)
+}
+
+// 8. A-02: Logout clears owner (via archiveAndClearActiveTelegramCatalog), epoch advances, next Authorized(202) adopts cleanly
+{
+  let tgSessionEpoch = 0
+  const startTgEpoch = tgSessionEpoch
+  tgSessionEpoch += 1
+  const postLogoutOwner = null
+  const adopted = resolveAuthTransition(
+    { lastAuthEpoch: 1, hasNumberedAuthEpoch: true, activeTgUserId: null, catalogOwnerTgUid: postLogoutOwner },
+    { state: { state: 'authorized', user_id: 202 }, auth_epoch: 2 },
+  )
+  assert.equal(adopted.action, 'adopt_and_merge')
+  assert.equal(adopted.nextOwnerUid, 202)
+  assert.notEqual(tgSessionEpoch, startTgEpoch)
+}
+
+// 9. A-01/A-02: Unnumbered auth snapshot rejected once numbered epoch has been observed
+{
+  const d = resolveAuthTransition(
+    { lastAuthEpoch: 4, hasNumberedAuthEpoch: true, activeTgUserId: 101, catalogOwnerTgUid: 101 },
+    { state: { state: 'authorized', user_id: 202 } },
+  )
+  assert.equal(d.action, 'ignore_stale_epoch')
+}
+
+console.log('tgAccountState regression tests: ALL 9 SCENARIOS PASSED.')

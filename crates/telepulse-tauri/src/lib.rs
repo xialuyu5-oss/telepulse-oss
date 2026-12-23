@@ -1716,12 +1716,11 @@ async fn connect_telegram_cmd(
     };
     let snap = state.runtime.connect_telegram(cfg).await?;
     if !req_dl_dir.is_empty() {
-        let next_settings = {
-            let mut guard = state.settings.lock().expect("settings lock");
-            guard.download_dir = req_dl_dir;
-            guard.clone()
-        };
-        let _ = save_settings(&state.data_dir, &next_settings);
+        let mut next_settings = state.settings.lock().expect("settings lock").clone();
+        next_settings.download_dir = req_dl_dir.clone();
+        save_settings(&state.data_dir, &next_settings)?;
+        let mut guard = state.settings.lock().expect("settings lock");
+        guard.download_dir = req_dl_dir;
     }
     Ok(AuthEventPayload {
         state: snap.state,

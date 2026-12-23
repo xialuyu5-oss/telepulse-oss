@@ -606,6 +606,17 @@ impl DailyQuotaVault {
                         && cur_day >= disk_rec.max_seen_day
                     {
                         if cur_day > disk_rec.day_index {
+                            let prev_day = disk_rec.day_index;
+                            if !disk_rec.consumed_keys.is_empty() {
+                                disk_rec.future_locked_days.insert(prev_day);
+                                while disk_rec.future_locked_days.len() > 366 {
+                                    if let Some(oldest) = disk_rec.future_locked_days.iter().next().copied() {
+                                        disk_rec.future_locked_days.remove(&oldest);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
                             disk_rec.day_index = cur_day;
                             disk_rec.url_key_aliases.clear();
                             if disk_rec.future_locked_days.remove(&cur_day) {
@@ -615,7 +626,6 @@ impl DailyQuotaVault {
                             } else {
                                 disk_rec.consumed_keys.clear();
                             }
-                            disk_rec.future_locked_days.retain(|&d| d > cur_day);
                         }
                         disk_rec.max_seen_unix = disk_rec.max_seen_unix.max(now_unix);
                         disk_rec.max_seen_day = disk_rec.max_seen_day.max(cur_day);
@@ -744,6 +754,17 @@ impl DailyQuotaVault {
         }
 
         if cur_day > rec.day_index {
+            let prev_day = rec.day_index;
+            if !rec.consumed_keys.is_empty() {
+                rec.future_locked_days.insert(prev_day);
+                while rec.future_locked_days.len() > 366 {
+                    if let Some(oldest) = rec.future_locked_days.iter().next().copied() {
+                        rec.future_locked_days.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
             rec.day_index = cur_day;
             rec.url_key_aliases.clear();
             if rec.future_locked_days.remove(&cur_day) {
@@ -753,7 +774,6 @@ impl DailyQuotaVault {
             } else {
                 rec.consumed_keys.clear();
             }
-            rec.future_locked_days.retain(|&d| d > cur_day);
         }
         rec.max_seen_unix = rec.max_seen_unix.max(now_unix);
         rec.max_seen_day = rec.max_seen_day.max(cur_day);
@@ -1553,6 +1573,25 @@ mod tests {
         assert_eq!(degraded.snapshot_at(plus_one).daily_remaining, 0);
         assert_eq!(
             degraded.snapshot_at(plus_one + 86_400).daily_remaining,
+            DAILY_VIDEO_LIMIT
+        );
+
+        // 6. A-09: Multi-day clock jump (D -> D+1 (1 video) -> D+2 (1 video) -> repair back to D -> jump to D+1)
+        //    must STILL keep D+1 locked!
+        let m_base = day_after + 10 * 86_400;
+        let m_plus_1 = m_base + 86_400;
+        let m_plus_2 = m_base + 2 * 86_400;
+        let km1 = canonical_video_key(None, "https://example.com/multi1.mp4");
+        let km2 = canonical_video_key(None, "https://example.com/multi2.mp4");
+        degraded.record_video_consumption_at(&km1, m_plus_1).unwrap();
+        degraded.record_video_consumption_at(&km2, m_plus_2).unwrap();
+        degraded
+            .reset_damaged_ledger_with_trusted_time_at(m_base, Some(m_base))
+            .unwrap();
+        assert_eq!(degraded.snapshot_at(m_plus_1).daily_remaining, 0);
+        assert_eq!(degraded.snapshot_at(m_plus_2).daily_remaining, 0);
+        assert_eq!(
+            degraded.snapshot_at(m_plus_2 + 86_400).daily_remaining,
             DAILY_VIDEO_LIMIT
         );
 

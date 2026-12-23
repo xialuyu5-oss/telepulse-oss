@@ -825,8 +825,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const persistUiStateNow = () => {
-    if (!canPersistRef.current || !backend.isTauri()) return
+  const persistUiStateNow = (): Promise<boolean> => {
+    if (!canPersistRef.current || !backend.isTauri()) return Promise.resolve(false)
     const items: RustMediaDescriptor[] = []
     for (const id of live.current.mediaIds) {
       const d = live.current.rawMap[id]
@@ -857,7 +857,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const rev = ++saveRevRef.current
     const epoch = uiSessionEpochRef.current
     const observedSeq = ownedMediaSeqRef.current
-    void backend
+    return backend
       .saveUiState(
         {
           media_items: items,
@@ -870,6 +870,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         rev,
         observedSeq,
       )
+      .then(() => true)
       .catch((err) => {
         const now = Date.now()
         if (now - lastSaveErrToastAt.current > 8_000) {
@@ -881,6 +882,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             body: String(err),
           })
         }
+        return false
       })
   }
 
@@ -912,12 +914,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     let active = true
     const unlisteners: (() => void)[] = []
 
+    const bind = <T,>(ev: string, cb: (payload: T) => void) =>
+      backend
+        .on<T>(ev, cb)
+        .then((un) => {
+          if (!active) {
+            un()
+          } else {
+            unlisteners.push(un)
+          }
+        })
+        .catch((err) => {
+          console.error(`[TelePulse] 订阅事件 ${ev} 失败:`, err)
+        })
+
     const init = async () => {
       if (!backend.isTauri()) {
         setBootstrapped(true)
         return
       }
       try {
+        await bind<AuthEventPayload>('telepulse://auth-changed', (p) => {
+          if (!active) return
+          if (!bootHydratedRef.current) {
+            queuedAuthEventsRef.current.push(p)
+            return
+          }
+          applyAuthResultRef.current(p)
+        })
+        if (!active) return
+
         const boot = await backend.getBootstrapState()
         if (!active) return
 
@@ -929,15 +955,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           auth_epoch: boot.auth_epoch,
         })
         catalogOwnerTgUidRef.current = initialOwnerUid
-        activeTgUserIdRef.current =
-          boot.auth_state.state === 'authorized' ? boot.auth_state.user_id : null
-        if (typeof boot.auth_epoch === 'number') {
-          hasNumberedAuthEpochRef.current = true
-          lastAuthEpochRef.current = boot.auth_epoch
-        }
-        setAuthState(boot.auth_state)
-        setHomeDc(boot.home_dc)
-        setSavedAccounts(boot.saved_accounts ?? [])
+        activeTgUserIdRef.current = null
+        hasNumberedAuthEpochRef.current = false
+        lastAuthEpochRef.current = 0
         setSavedConfig(boot.saved_config)
         setBridgeAddr(boot.bridge_addr)
         setMemory(boot.memory)
@@ -1057,7 +1077,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         live.current.rawMap = rMap
         live.current.tasks = restoredTasks
         live.current.localPaths = lPaths
+        live.current.selectedId = null
         bootHydratedRef.current = true
+        applyAuthResultRef.current({
+          state: boot.auth_state,
+          home_dc: boot.home_dc,
+          saved_accounts: boot.saved_accounts ?? [],
+          auth_epoch: boot.auth_epoch,
+        })
         const queued = queuedAuthEventsRef.current.splice(0)
         for (const ev of queued) {
           applyAuthResultRef.current(ev)
@@ -1081,30 +1108,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     void init()
 
-    const bind = <T,>(ev: string, cb: (payload: T) => void) =>
-      backend
-        .on<T>(ev, cb)
-        .then((un) => {
-          if (!active) {
-            un()
-          } else {
-            unlisteners.push(un)
-          }
-        })
-        .catch((err) => {
-          console.error(`[TelePulse] 订阅事件 ${ev} 失败:`, err)
-        })
-
     void Promise.allSettled([
-      bind<AuthEventPayload>('telepulse://auth-changed', (p) => {
-        if (!active) return
-        if (!bootHydratedRef.current) {
-          queuedAuthEventsRef.current.push(p)
-          return
-        }
-        applyAuthResultRef.current(p)
-      }),
-
       bind<TransferProgressEvent[]>('telepulse://progress-batch', (updates) => {
         if (!active || !updates.length) return
         const byMedia = new Map(updates.map((u) => [u.media_id, u]))
@@ -2003,22 +2007,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
     void (async () => {
       const startTgEpoch = tgSessionEpochRef.current
+      const startOwnerUid = catalogOwnerTgUidRef.current
+      const isStaleTg = () =>
+        tgSessionEpochRef.current !== startTgEpoch ||
+        (startOwnerUid !== null && catalogOwnerTgUidRef.current !== startOwnerUid)
       const allResolved: RustMediaDescriptor[] = []
       const perLinkBatches: ResolvedBatch[] = []
       let lastErr: string | null = null
       let lastErrIsTelegram = false
       for (const l of targets) {
-        if (l.platform === 'telegram' && tgSessionEpochRef.current !== startTgEpoch) {
+        if (l.platform === 'telegram' && isStaleTg()) {
           continue
         }
         try {
           const items = await backend.resolveLink(l.url)
-          if (l.platform === 'telegram' && tgSessionEpochRef.current !== startTgEpoch) {
+          if (l.platform === 'telegram' && isStaleTg()) {
             continue
           }
           const linkIds: string[] = []
           for (const it of items) {
-            if (!isNonTelegramMediaId(it.media_id) && tgSessionEpochRef.current !== startTgEpoch) {
+            if (!isNonTelegramMediaId(it.media_id) && isStaleTg()) {
               continue
             }
             if (!linkIds.includes(it.media_id)) linkIds.push(it.media_id)
@@ -2039,7 +2047,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             })
           }
         } catch (err) {
-          if (l.platform === 'telegram' && tgSessionEpochRef.current !== startTgEpoch) continue
+          if (l.platform === 'telegram' && isStaleTg()) continue
           lastErr = String(err)
           lastErrIsTelegram = l.platform === 'telegram'
         }
@@ -2049,7 +2057,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       let commitResolved = allResolved
       let commitPerLinkBatches = perLinkBatches
       let commitTargets = targets
-      if (tgSessionEpochRef.current !== startTgEpoch) {
+      if (isStaleTg()) {
         if (lastErrIsTelegram) lastErr = null
         commitResolved = allResolved.filter((d) => isNonTelegramMediaId(d.media_id))
         commitPerLinkBatches = perLinkBatches
@@ -3509,7 +3517,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  const archiveAndClearActiveTelegramCatalog = (prevOwnerHint: number | null, deleteArchiveForUid?: number) => {
+  const archiveAndClearActiveTelegramCatalog = (prevOwnerHint: number | null, deleteArchiveForUid?: number): Promise<boolean> => {
     const partitions = readTgPartitions()
     if (typeof deleteArchiveForUid === 'number') {
       const delKey = String(deleteArchiveForUid)
@@ -3521,15 +3529,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         activeTgUserIdRef.current === deleteArchiveForUid ||
         (catalogOwnerTgUidRef.current === null && prevOwnerHint === deleteArchiveForUid)
       ) {
+        tgSessionEpochRef.current += 1
         clearLiveTelegramCatalog()
         catalogOwnerTgUidRef.current = null
       }
-      queueMicrotask(() => persistUiStateNow())
-      return
+      return persistUiStateNow()
     }
     if (activeTgUserIdRef.current !== null && prevOwnerHint !== null && activeTgUserIdRef.current !== prevOwnerHint) {
-      return
+      return Promise.resolve(true)
     }
+    tgSessionEpochRef.current += 1
     const key = resolveExplicitArchiveKey(
       catalogOwnerTgUidRef.current ?? prevOwnerHint,
       activeTgUserIdRef.current,
@@ -3537,7 +3546,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     archiveLiveTelegramToKey(key)
     clearLiveTelegramCatalog()
     catalogOwnerTgUidRef.current = null
-    queueMicrotask(() => persistUiStateNow())
+    return persistUiStateNow()
   }
 
   const transitionTelegramAccountCatalog = (prevKey: string, nextKey: string) => {
@@ -3552,6 +3561,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const applyAuthResult = (res: AuthEventPayload, latMs?: number): boolean => {
+    const prevOwnerUid = catalogOwnerTgUidRef.current
     const decision = resolveAuthTransition(
       {
         lastAuthEpoch: lastAuthEpochRef.current,
@@ -3579,6 +3589,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setHomeDc(res.home_dc)
     if (res.saved_accounts) setSavedAccounts(res.saved_accounts)
     if (latMs !== undefined) setLatencyMs(latMs)
+    if (catalogOwnerTgUidRef.current !== prevOwnerUid) {
+      queueMicrotask(() => {
+        void persistUiStateNow()
+      })
+    }
     return true
   }
   applyAuthResultRef.current = applyAuthResult
@@ -3700,7 +3715,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       activeTgUserIdRef.current === userId ||
       catalogOwnerTgUidRef.current === userId ||
       live.current.account?.userId === userId
-    const hasArchive = !!tgAccountArchivesRef.current[String(userId)]
+    const hasArchive =
+      !!tgAccountArchivesRef.current[String(userId)] || !!readTgPartitions()[String(userId)]
     if (wasActivePreview || hasArchive) {
       const ok = await new Promise<boolean>((resolve) => {
         let settled = false
@@ -3739,17 +3755,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (wasActive) pauseAll()
       const res = await backend.removeSavedTelegramAccount(userId)
       const applied = applyAuthResultRef.current(res)
-      if (applied) archiveAndClearActiveTelegramCatalog(prevOwner, userId)
-      return { res, applied, wasActive }
+      const persisted = await archiveAndClearActiveTelegramCatalog(prevOwner, userId)
+      return { res, applied, wasActive, persisted }
     })
     savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
     try {
-      const { applied, wasActive } = await run
-      if (connectSeqRef.current !== seq || !applied) return
+      const { applied, wasActive, persisted } = await run
+      if (connectSeqRef.current !== seq) return
+      if (!applied) {
+        await persistUiStateNow()
+      }
       pushToast({
         kind: 'inline',
-        tone: 'info',
+        tone: persisted || !canPersistRef.current ? 'info' : 'bad',
         title: wasActive ? '已退出并移除当前账号' : '已移除已存账号槽位',
+        body:
+          !persisted && canPersistRef.current
+            ? '本地归档列表落盘失败，请稍后重试或检查磁盘权限'
+            : undefined,
       })
     } catch (e) {
       if (connectSeqRef.current !== seq) return
