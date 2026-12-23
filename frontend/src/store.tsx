@@ -10,6 +10,7 @@ import {
   type DownloadFailedEvent,
   type DownloadFinishedEvent,
   type PersistedTask,
+  type PersistedTgAccountArchive,
   type RustAppSettings,
   type RustAuthState,
   type RustMediaDescriptor,
@@ -789,6 +790,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const hasNumberedAuthEpochRef = useRef(false)
   const tgSessionEpochRef = useRef(0)
   const activeTgUserIdRef = useRef<number | null>(null)
+  const tgAccountArchivesRef = useRef<Record<string, PersistedTgAccountArchive>>({})
+  const pendingDialogCancelRef = useRef<(() => void) | null>(null)
   const applyAuthResultRef = useRef<(res: AuthEventPayload, latMs?: number) => boolean>(() => false)
   const canPersistRef = useRef(false)
   const uiSessionEpochRef = useRef(0)
@@ -847,6 +850,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           media_items: items,
           tasks: persistedTasks,
           selected_id: live.current.selectedId,
+          tg_account_archives: tgAccountArchivesRef.current,
         },
         epoch,
         rev,
@@ -905,6 +909,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
         setPlatformOs(boot.platform_os || 'windows')
         setIsMobileOs(!!boot.is_mobile)
+        tgAccountArchivesRef.current = { ...(boot.ui_state.tg_account_archives ?? {}) }
+        activeTgUserIdRef.current =
+          boot.auth_state.state === 'authorized' ? boot.auth_state.user_id : null
         applyAuthResultRef.current({
           state: boot.auth_state,
           home_dc: boot.home_dc,
@@ -921,7 +928,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (boot.quota) setQuota(boot.quota)
         setDiskFreeBytes(boot.disk_free_bytes)
 
-        const dlDir = boot.saved_config?.download_dir || 'Downloads\\TelePulse OSS'
+        const dlDir =
+          boot.settings.download_dir?.trim() ||
+          boot.saved_config?.download_dir ||
+          'Downloads\\TelePulse OSS'
         setDownloadDir(dlDir)
         if (boot.saved_config?.proxy_url) {
           setProxy(proxyUrlToConfig(boot.saved_config.proxy_url))
@@ -939,9 +949,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
         const rMap: Record<string, RustMediaDescriptor> = {}
         const ids: string[] = []
-        for (const d of boot.ui_state.media_items) {
-          rMap[d.media_id] = d
-          ids.push(d.media_id)
+        const bootUidKey =
+          boot.auth_state.state === 'authorized' ? String(boot.auth_state.user_id) : null
+        const bootArch = bootUidKey ? tgAccountArchivesRef.current[bootUidKey] : undefined
+        if (bootUidKey && bootArch) {
+          delete tgAccountArchivesRef.current[bootUidKey]
+        }
+        const mergedMedia = [
+          ...boot.ui_state.media_items,
+          ...(bootArch?.media_items ?? []),
+        ]
+        for (const d of mergedMedia) {
+          if (!rMap[d.media_id]) {
+            rMap[d.media_id] = d
+            ids.push(d.media_id)
+          }
         }
         setRawMap(rMap)
         setMediaIds(ids)
@@ -952,8 +974,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
         const lPaths: Record<string, string> = { ...(boot.local_paths || {}) }
         const fMeta: Record<string, { sizeBytes: number; modifiedMs: number }> = {}
-        const restoredTasks: DownloadTask[] = boot.ui_state.tasks
-          .filter((t) => rMap[t.media_id])
+        const seenTaskIds = new Set<string>()
+        const restoredTasks: DownloadTask[] = [
+          ...boot.ui_state.tasks,
+          ...(bootArch?.tasks ?? []),
+        ]
+          .filter((t) => {
+            if (!rMap[t.media_id] || seenTaskIds.has(t.id)) return false
+            seenTaskIds.add(t.id)
+            return true
+          })
           .map((t) => {
             if (t.local_path) lPaths[t.media_id] = t.local_path
             if (t.finished_at) fMeta[t.media_id] = { sizeBytes: t.total || 0, modifiedMs: t.finished_at }
@@ -3094,14 +3124,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const handleSetDownloadDir = (dir: string) => {
+    const prevDir = live.current.downloadDir
+    const prevCfg = live.current.savedConfig
     setDownloadDir(dir)
-    const cfg = live.current.savedConfig
-    if (cfg) {
-      const nextCfg = { ...cfg, download_dir: dir }
+    if (prevCfg) {
+      const nextCfg = { ...prevCfg, download_dir: dir }
+      live.current.savedConfig = nextCfg
       setSavedConfig(nextCfg)
-      void backend.connectTelegram(nextCfg).catch(() => {})
     }
-    void backend.getDiskFreeBytes(dir).then(setDiskFreeBytes).catch(() => {})
+    void backend
+      .setDownloadDir(dir)
+      .then((savedDir) => {
+        setDownloadDir(savedDir)
+        setSettings((prev) => ({ ...prev, download_dir: savedDir }))
+        const curCfg = live.current.savedConfig
+        if (curCfg) {
+          const nextCfg = { ...curCfg, download_dir: savedDir }
+          live.current.savedConfig = nextCfg
+          setSavedConfig(nextCfg)
+        }
+        void backend.getDiskFreeBytes(savedDir).then(setDiskFreeBytes).catch(() => {})
+      })
+      .catch((err) => {
+        setDownloadDir(prevDir)
+        live.current.savedConfig = prevCfg
+        setSavedConfig(prevCfg)
+        pushToast({
+          kind: 'inline',
+          tone: 'bad',
+          title: '更改下载目录失败',
+          body: scrubPrivacyDiagnostic(String(err), live.current.settings.privacy_mode),
+        })
+      })
   }
 
   const refreshProxies = async () => {
@@ -3153,10 +3207,140 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return '1080'
   }
 
-  const clearTelegramCatalogOnAccountChange = () => {
-    setMediaIds((prev) => prev.filter((id) => isNonTelegramMediaId(id)))
-    setSessionMediaIds((prev) => prev.filter((id) => isNonTelegramMediaId(id)))
-    setTasks((prev) => prev.filter((t) => isNonTelegramMediaId(t.mediaId)))
+  const TG_PARTITIONS_STORAGE_KEY = 'telepulse.oss.tg_ui_partitions.v1'
+  const readTgPartitions = (): Record<string, { sessionMediaIds: string[]; batchesById: Record<string, ResolvedBatch> }> => {
+    try {
+      const raw = localStorage.getItem(TG_PARTITIONS_STORAGE_KEY)
+      return raw ? (JSON.parse(raw) as Record<string, { sessionMediaIds: string[]; batchesById: Record<string, ResolvedBatch> }>) : {}
+    } catch {
+      return {}
+    }
+  }
+  const writeTgPartitions = (map: Record<string, { sessionMediaIds: string[]; batchesById: Record<string, ResolvedBatch> }>) => {
+    try {
+      localStorage.setItem(TG_PARTITIONS_STORAGE_KEY, JSON.stringify(map))
+    } catch {}
+  }
+
+  const confirmAccountChangeIfNeeded = (title: string, actionLabel: string, message: string): Promise<boolean> => {
+    const hasTgData =
+      activeTgUserIdRef.current !== null &&
+      (live.current.mediaIds.some((id) => !isNonTelegramMediaId(id)) ||
+        live.current.tasks.some((t) => !isNonTelegramMediaId(t.mediaId)))
+    if (!hasTgData) return Promise.resolve(true)
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const done = (accepted: boolean) => {
+        if (settled) return
+        settled = true
+        pendingDialogCancelRef.current = null
+        resolve(accepted)
+      }
+      pendingDialogCancelRef.current = () => {
+        queueMicrotask(() => done(false))
+      }
+      setDialog({
+        title,
+        message,
+        code: 'TG_ACCOUNT_SWITCH_CONFIRM',
+        suggestions: ['当前账号的 Telegram 媒体列表、任务进度与断点将按账号 UID 自动归档', '切回该账号后会自动恢复其媒体列表、任务与续传入口'],
+        primary: {
+          label: actionLabel,
+          run: () => done(true),
+        },
+      })
+    })
+  }
+
+  const transitionTelegramAccountCatalog = (prevUid: number | null, nextUid: number | null) => {
+    const partitions = readTgPartitions()
+    if (prevUid !== null) {
+      const prevKey = String(prevUid)
+      const archivedItems: RustMediaDescriptor[] = []
+      for (const id of live.current.mediaIds) {
+        if (!isNonTelegramMediaId(id)) {
+          const desc = live.current.rawMap[id]
+          if (desc) archivedItems.push(desc)
+        }
+      }
+      const archivedTasks: PersistedTask[] = live.current.tasks
+        .filter((t) => !isNonTelegramMediaId(t.mediaId))
+        .map((t) => ({
+          id: t.id,
+          media_id: t.mediaId,
+          status: t.status === 'downloading' || t.status === 'queued' ? 'paused' : t.status,
+          received: t.received,
+          total: t.total,
+          queued_at: t.queuedAt,
+          created_at: t.createdAt,
+          finished_at: t.finishedAt ?? null,
+          resume_at: t.resumeAt ?? null,
+          interrupted: t.status === 'downloading' || t.status === 'queued' ? true : !!t.interrupted,
+          error: t.error ?? null,
+          local_path: t.localPath ?? live.current.localPaths[t.mediaId] ?? null,
+          requested_quality: t.requestedQuality ?? null,
+        }))
+      if (archivedItems.length > 0 || archivedTasks.length > 0) {
+        tgAccountArchivesRef.current[prevKey] = {
+          media_items: archivedItems,
+          tasks: archivedTasks,
+        }
+      } else {
+        delete tgAccountArchivesRef.current[prevKey]
+      }
+      const prevSessionIds = live.current.sessionMediaIds.filter((id) => !isNonTelegramMediaId(id))
+      const prevBatches: Record<string, ResolvedBatch> = {}
+      for (const [k, v] of Object.entries(live.current.batchesById)) {
+        if (v.platform === 'telegram' || detectLinks(v.url).some((l) => l.platform === 'telegram') || !v.mediaIds.every(isNonTelegramMediaId)) {
+          prevBatches[k] = v
+        }
+      }
+      partitions[prevKey] = { sessionMediaIds: prevSessionIds, batchesById: prevBatches }
+      writeTgPartitions(partitions)
+    }
+
+    const nextKey = nextUid !== null ? String(nextUid) : null
+    const restoredArch = nextKey ? tgAccountArchivesRef.current[nextKey] : undefined
+    if (nextKey && restoredArch) {
+      delete tgAccountArchivesRef.current[nextKey]
+    }
+    const restoredPart = nextKey ? partitions[nextKey] : undefined
+    const restoredItems = restoredArch?.media_items ?? []
+    const restoredIds = restoredItems.map((d) => d.media_id)
+    const restoredRaw: Record<string, RustMediaDescriptor> = {}
+    for (const d of restoredItems) restoredRaw[d.media_id] = d
+    const restoredLocalPaths: Record<string, string> = {}
+    const restoredMeta: Record<string, { sizeBytes: number; modifiedMs: number }> = {}
+    const restoredTasks: DownloadTask[] = (restoredArch?.tasks ?? [])
+      .filter((t) => restoredRaw[t.media_id])
+      .map((t) => {
+        if (t.local_path) restoredLocalPaths[t.media_id] = t.local_path
+        if (t.finished_at) restoredMeta[t.media_id] = { sizeBytes: t.total || 0, modifiedMs: t.finished_at }
+        return {
+          id: t.id,
+          mediaId: t.media_id,
+          status: (t.status as TaskStatus) || 'paused',
+          received: t.received,
+          total: t.total,
+          speed: 0,
+          queuedAt: t.queued_at,
+          createdAt: t.created_at,
+          finishedAt: t.finished_at ?? undefined,
+          resumeAt: t.resume_at ?? undefined,
+          interrupted: t.interrupted,
+          error: t.error ?? undefined,
+          localPath: t.local_path ?? undefined,
+          requestedQuality: clampOssWebQuality(t.requested_quality),
+          history: [],
+        }
+      })
+
+    setMediaIds((prev) => [...prev.filter((id) => isNonTelegramMediaId(id)), ...restoredIds])
+    setSessionMediaIds((prev) => [
+      ...prev.filter((id) => isNonTelegramMediaId(id)),
+      ...(restoredPart?.sessionMediaIds ?? []).filter((id) => restoredRaw[id]),
+    ])
+    setTasks((prev) => [...prev.filter((t) => isNonTelegramMediaId(t.mediaId)), ...restoredTasks])
     for (const k of [...thumbStateRef.current.keys()]) {
       if (!isNonTelegramMediaId(k)) thumbStateRef.current.delete(k)
     }
@@ -3164,13 +3348,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     for (const [k, v] of Object.entries(live.current.rawMap)) {
       if (isNonTelegramMediaId(k)) nextRaw[k] = v
     }
+    Object.assign(nextRaw, restoredRaw)
     live.current.rawMap = nextRaw
     setRawMap((prev) => {
       const next: Record<string, RustMediaDescriptor> = {}
       for (const [k, v] of Object.entries(prev)) {
         if (isNonTelegramMediaId(k)) next[k] = v
       }
-      return next
+      return { ...next, ...restoredRaw }
     })
     setCoverUrls((prev) => {
       const next: Record<string, string> = {}
@@ -3184,14 +3369,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       for (const [k, v] of Object.entries(prev)) {
         if (isNonTelegramMediaId(k)) next[k] = v
       }
-      return next
+      return { ...next, ...restoredLocalPaths }
     })
     setFileMetaById((prev) => {
       const next: Record<string, { sizeBytes: number; modifiedMs: number }> = {}
       for (const [k, v] of Object.entries(prev)) {
         if (isNonTelegramMediaId(k)) next[k] = v
       }
-      return next
+      return { ...next, ...restoredMeta }
     })
     setBatchesById((prev) => {
       const next: Record<string, ResolvedBatch> = {}
@@ -3200,6 +3385,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (v.mediaIds.length >= 2 && v.mediaIds.every(isNonTelegramMediaId)) {
           next[k] = v
         }
+      }
+      if (restoredPart?.batchesById) {
+        Object.assign(next, restoredPart.batchesById)
       }
       saveStoredBatches(next)
       live.current.batchesById = next
@@ -3230,10 +3418,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     } else if (hasNumberedAuthEpochRef.current) {
       return false
     }
+    const prevUid = activeTgUserIdRef.current
     const nextUid = res.state.state === 'authorized' ? res.state.user_id : null
-    if (activeTgUserIdRef.current !== null && activeTgUserIdRef.current !== nextUid) {
+    if (prevUid !== nextUid && (prevUid !== null || nextUid !== null)) {
       tgSessionEpochRef.current += 1
-      clearTelegramCatalogOnAccountChange()
+      transitionTelegramAccountCatalog(prevUid, nextUid)
     }
     activeTgUserIdRef.current = nextUid
     setAuthState(res.state)
@@ -3274,6 +3463,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       openOnboarding('config')
       return
     }
+    const ok = await confirmAccountChangeIfNeeded(
+      '切换并添加新的 Telegram 账号？',
+      '归档当前列表并添加',
+      '添加新账号会暂时暂停当前账号的下载任务，并将其 Telegram 列表、任务与断点按 UID 归档保存。切回原账号后可恢复。',
+    )
+    if (!ok) return
     const seq = ++connectSeqRef.current
     pauseAll()
     const run = savedConfigSaveChainRef.current.then(async () => {
@@ -3304,6 +3499,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const switchTelegramAccount = async (userId: number) => {
+    const ok = await confirmAccountChangeIfNeeded(
+      '切换 Telegram 账号？',
+      '归档并切换账号',
+      '切换账号会暂时暂停当前账号的 Telegram 任务并按 UID 归档其列表与断点，目标账号的归档列表将自动恢复。',
+    )
+    if (!ok) return
     const seq = ++connectSeqRef.current
     pauseAll()
     const run = savedConfigSaveChainRef.current.then(async () => {
@@ -3340,6 +3541,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const removeSavedTelegramAccount = async (userId: number) => {
+    const wasActivePreview = activeTgUserIdRef.current === userId || live.current.account?.userId === userId
+    if (wasActivePreview) {
+      const ok = await confirmAccountChangeIfNeeded(
+        '移除当前 Telegram 账号？',
+        '确认移除账号',
+        '移除当前账号会退出登录并暂停任务，原 Telegram 列表与断点将按 UID 归档，已下载的本地文件不会被删除。',
+      )
+      if (!ok) return
+    }
     const seq = ++connectSeqRef.current
     const run = savedConfigSaveChainRef.current.then(async () => {
       const wasActive = activeTgUserIdRef.current === userId || live.current.account?.userId === userId
@@ -3375,34 +3585,42 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const logout = () => {
-    const seq = ++connectSeqRef.current
-    pauseAll()
-    const run = savedConfigSaveChainRef.current.then(async () => {
-      const res = await backend.logoutTelegram()
-      const applied = applyAuthResultRef.current(res)
-      return { res, applied }
-    })
-    savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
-    void run
-      .then(({ applied }) => {
-        if (connectSeqRef.current !== seq || !applied) return
-        showBanner({
-          tone: 'warning',
-          sticky: true,
-          title: '已退出登录',
-          detail: '解析私密群组与收藏夹需要重新登录 Telegram，已下载的本地文件与断点不受影响。',
-          action: { label: '重新登录', run: () => openOnboarding('login') },
-        })
+    void (async () => {
+      const ok = await confirmAccountChangeIfNeeded(
+        '退出当前 Telegram 账号？',
+        '归档并退出登录',
+        '退出登录会暂停当前账号的 Telegram 下载任务，并将列表、任务与断点按 UID 归档；重新登录后可恢复，已下载文件不受影响。',
+      )
+      if (!ok) return
+      const seq = ++connectSeqRef.current
+      pauseAll()
+      const run = savedConfigSaveChainRef.current.then(async () => {
+        const res = await backend.logoutTelegram()
+        const applied = applyAuthResultRef.current(res)
+        return { res, applied }
       })
-      .catch((e) => {
-        if (connectSeqRef.current !== seq) return
-        pushToast({
-          kind: 'inline',
-          tone: 'bad',
-          title: '退出登录失败，请稍后重试',
-          body: scrubPrivacyDiagnostic(String(e), live.current.settings.privacy_mode),
+      savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
+      void run
+        .then(({ applied }) => {
+          if (connectSeqRef.current !== seq || !applied) return
+          showBanner({
+            tone: 'warning',
+            sticky: true,
+            title: '已退出登录',
+            detail: '解析私密群组与收藏夹需要重新登录 Telegram，已下载的本地文件与断点已按账号归档保留。',
+            action: { label: '重新登录', run: () => openOnboarding('login') },
+          })
         })
-      })
+        .catch((e) => {
+          if (connectSeqRef.current !== seq) return
+          pushToast({
+            kind: 'inline',
+            tone: 'bad',
+            title: '退出登录失败，请稍后重试',
+            body: scrubPrivacyDiagnostic(String(e), live.current.settings.privacy_mode),
+          })
+        })
+    })()
   }
 
   const applyQuota = (snap: DailyQuotaSnapshot) => setQuota(snap)
@@ -3635,7 +3853,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     archiveSessionToHistory,
     clearHistoryArchive,
     openDialog: setDialog,
-    closeDialog: () => setDialog(null),
+    closeDialog: () => {
+      setDialog(null)
+      pendingDialogCancelRef.current?.()
+    },
     reveal,
     openFile,
     playStream,

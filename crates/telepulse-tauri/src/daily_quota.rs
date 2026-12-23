@@ -27,6 +27,8 @@ const VAULT_DIR_NAME: &str = ".tp_oss_vault";
 const VAULT_FILE_NAME: &str = "q02.bin";
 const VAULT_KEY_FILE_NAME: &str = "daily_quota.key";
 const VAULT_LOCK_NAME: &str = ".q02.lock";
+const REPAIR_LOCK_FILE_NAME: &str = "repair_lock.bin";
+const LEGACY_BACKUP_FILE_NAME: &str = "q02.bin.legacy.bak";
 const SENTINEL_DIR_NAME: &str = ".tp_oss_state";
 const SENTINEL_FILE_NAME: &str = "init_v1.bin";
 const SENTINEL_MAGIC: &[u8] = b"TPOSS_INIT_V1";
@@ -61,12 +63,20 @@ struct QuotaLedgerRecord {
     mac_hex: String,
 }
 
-pub struct DailyQuotaVault {
-    vault_path: PathBuf,
-    lock_path: PathBuf,
-    sentinel_path: Option<PathBuf>,
+struct VaultInner {
     key_bytes: [u8; 32],
     missing_tampered: bool,
+    repair_locked_day: Option<u64>,
+    degraded_error: Option<String>,
+}
+
+pub struct DailyQuotaVault {
+    vault_path: PathBuf,
+    key_path: PathBuf,
+    lock_path: PathBuf,
+    repair_lock_path: PathBuf,
+    sentinel_path: Option<PathBuf>,
+    inner: Mutex<VaultInner>,
     mem_lock: Mutex<()>,
 }
 
@@ -80,6 +90,42 @@ impl DailyQuotaVault {
             Some(sentinel_path),
             current_unix_secs(),
         )
+    }
+
+    pub fn open_default_or_degraded() -> Self {
+        match Self::open_default() {
+            Ok(v) => v,
+            Err(err) => {
+                let local_base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+                let sentinel_base = dirs::config_dir().unwrap_or_else(|| local_base.clone());
+                let vault_dir = local_base.join(VAULT_DIR_NAME);
+                let sentinel_path = sentinel_base.join(SENTINEL_DIR_NAME).join(SENTINEL_FILE_NAME);
+                Self::open_degraded(vault_dir, Some(sentinel_path), err, current_unix_secs())
+            }
+        }
+    }
+
+    pub fn open_degraded(
+        vault_dir: PathBuf,
+        sentinel_path: Option<PathBuf>,
+        err: String,
+        now_unix: u64,
+    ) -> Self {
+        let cur_day = beijing_day_index(now_unix);
+        Self {
+            vault_path: vault_dir.join(VAULT_FILE_NAME),
+            key_path: vault_dir.join(VAULT_KEY_FILE_NAME),
+            lock_path: vault_dir.join(VAULT_LOCK_NAME),
+            repair_lock_path: vault_dir.join(REPAIR_LOCK_FILE_NAME),
+            sentinel_path,
+            inner: Mutex::new(VaultInner {
+                key_bytes: [0u8; 32],
+                missing_tampered: true,
+                repair_locked_day: Some(cur_day),
+                degraded_error: Some(err),
+            }),
+            mem_lock: Mutex::new(()),
+        }
     }
 
     #[allow(dead_code)]
@@ -101,12 +147,35 @@ impl DailyQuotaVault {
         let vault_path = vault_dir.join(VAULT_FILE_NAME);
         let key_path = vault_dir.join(VAULT_KEY_FILE_NAME);
         let lock_path = vault_dir.join(VAULT_LOCK_NAME);
+        let repair_lock_path = vault_dir.join(REPAIR_LOCK_FILE_NAME);
+        let cur_day = beijing_day_index(now_unix);
 
         let _file_lock = lock_file_exclusive(&lock_path, Duration::from_secs(5))?;
         hide_windows_path(&lock_path);
         let sentinel_seen = sentinel_path.as_deref().is_some_and(Path::exists);
         let prior_init = key_path.exists() || sentinel_seen;
+
         if prior_init && !vault_path.exists() {
+            let locked_day = read_repair_locked_day(&repair_lock_path).unwrap_or(cur_day);
+            if cur_day > locked_day {
+                let fresh_key =
+                    rebuild_fresh_vault_locked(&vault_path, &key_path, sentinel_path.as_deref(), &repair_lock_path, now_unix, false)?;
+                return Ok(Self {
+                    vault_path,
+                    key_path,
+                    lock_path,
+                    repair_lock_path,
+                    sentinel_path,
+                    inner: Mutex::new(VaultInner {
+                        key_bytes: fresh_key,
+                        missing_tampered: false,
+                        repair_locked_day: None,
+                        degraded_error: None,
+                    }),
+                    mem_lock: Mutex::new(()),
+                });
+            }
+            let _ = write_repair_locked_day(&repair_lock_path, locked_day);
             let key_bytes = if key_path.exists() {
                 read_protected_secret_bytes(&key_path)
                     .ok()
@@ -117,21 +186,79 @@ impl DailyQuotaVault {
             };
             return Ok(Self {
                 vault_path,
+                key_path,
                 lock_path,
+                repair_lock_path,
                 sentinel_path,
-                key_bytes,
-                missing_tampered: true,
+                inner: Mutex::new(VaultInner {
+                    key_bytes,
+                    missing_tampered: true,
+                    repair_locked_day: Some(locked_day),
+                    degraded_error: None,
+                }),
                 mem_lock: Mutex::new(()),
             });
         }
 
-        let key_bytes = load_or_migrate_vault_key_locked(&key_path, &vault_path)?;
+        let key_res = load_or_migrate_vault_key_locked(&key_path, &vault_path, now_unix);
+        let key_bytes = match key_res {
+            Ok(k) => k,
+            Err(err) => {
+                let locked_day = read_repair_locked_day(&repair_lock_path).unwrap_or(cur_day);
+                if cur_day > locked_day {
+                    let fresh_key = rebuild_fresh_vault_locked(
+                        &vault_path,
+                        &key_path,
+                        sentinel_path.as_deref(),
+                        &repair_lock_path,
+                        now_unix,
+                        false,
+                    )?;
+                    return Ok(Self {
+                        vault_path,
+                        key_path,
+                        lock_path,
+                        repair_lock_path,
+                        sentinel_path,
+                        inner: Mutex::new(VaultInner {
+                            key_bytes: fresh_key,
+                            missing_tampered: false,
+                            repair_locked_day: None,
+                            degraded_error: None,
+                        }),
+                        mem_lock: Mutex::new(()),
+                    });
+                }
+                let _ = write_repair_locked_day(&repair_lock_path, locked_day);
+                return Ok(Self {
+                    vault_path,
+                    key_path,
+                    lock_path,
+                    repair_lock_path,
+                    sentinel_path,
+                    inner: Mutex::new(VaultInner {
+                        key_bytes: [0u8; 32],
+                        missing_tampered: true,
+                        repair_locked_day: Some(locked_day),
+                        degraded_error: Some(err),
+                    }),
+                    mem_lock: Mutex::new(()),
+                });
+            }
+        };
+
         let vault = Self {
             vault_path,
+            key_path,
             lock_path,
+            repair_lock_path,
             sentinel_path,
-            key_bytes,
-            missing_tampered: false,
+            inner: Mutex::new(VaultInner {
+                key_bytes,
+                missing_tampered: false,
+                repair_locked_day: None,
+                degraded_error: None,
+            }),
             mem_lock: Mutex::new(()),
         };
         vault.ensure_initialized_locked(now_unix)?;
@@ -150,6 +277,7 @@ impl DailyQuotaVault {
     fn ensure_initialized_locked(&self, now_unix: u64) -> Result<(), String> {
         let _mem = self.mem_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.vault_path.exists() {
+            let key_bytes = self.inner.lock().unwrap_or_else(|e| e.into_inner()).key_bytes;
             let day = beijing_day_index(now_unix);
             let mut rec = QuotaLedgerRecord {
                 version: RECORD_VERSION,
@@ -161,10 +289,94 @@ impl DailyQuotaVault {
                 url_key_aliases: HashMap::new(),
                 mac_hex: String::new(),
             };
-            rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
-            self.write_record_locked(&rec)?;
+            rec.mac_hex = compute_record_mac(&key_bytes, &rec);
+            self.write_record_locked(&key_bytes, &rec)?;
         }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_damaged_ledger(&self) -> Result<DailyQuotaSnapshot, String> {
+        self.reset_damaged_ledger_with_trusted_time_at(current_unix_secs(), None)
+    }
+
+    pub fn reset_damaged_ledger_with_trusted_time(
+        &self,
+        trusted_unix: Option<u64>,
+    ) -> Result<DailyQuotaSnapshot, String> {
+        self.reset_damaged_ledger_with_trusted_time_at(current_unix_secs(), trusted_unix)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reset_damaged_ledger_at(&self, now_unix: u64) -> Result<DailyQuotaSnapshot, String> {
+        self.reset_damaged_ledger_with_trusted_time_at(now_unix, None)
+    }
+
+    pub fn reset_damaged_ledger_with_trusted_time_at(
+        &self,
+        now_unix: u64,
+        trusted_unix: Option<u64>,
+    ) -> Result<DailyQuotaSnapshot, String> {
+        let _mem = self.mem_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = self.vault_path.parent() {
+            ensure_hidden_vault_dir(parent)?;
+        }
+        let _file_lock = lock_file_exclusive(&self.lock_path, Duration::from_secs(5))?;
+        hide_windows_path(&self.lock_path);
+        let cur_day = beijing_day_index(now_unix);
+
+        // 若磁盘仍存在可正常解密的历史账本，且当前本地时间落后于已记录水位：
+        // 在无外部可信时间证明的前提下绝不允许清零水位，防止「回拨时间 -> 修复 -> 恢复时间」绕过每日限额！
+        if let (Ok(raw_key), Ok(protected)) = (
+            read_protected_secret_bytes(&self.key_path),
+            read_protected_secret_bytes(&self.vault_path),
+        ) {
+            if let Ok(existing_key) = <[u8; 32]>::try_from(raw_key.as_slice()) {
+                if let Ok(existing_rec) = unseal_record(&existing_key, &protected) {
+                    let watermark_ahead = now_unix.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
+                        < existing_rec.max_seen_unix
+                        || cur_day < existing_rec.max_seen_day;
+                    if watermark_ahead {
+                        let trusted_agrees = trusted_unix.is_some_and(|t| {
+                            t.abs_diff(now_unix) <= CLOCK_SKEW_TOLERANCE_SECS
+                        });
+                        if !trusted_agrees {
+                            return Err(
+                                "DAILY_LIMIT_CLOCK::检测到有效账本的时间水位高于当前系统时间；为防止时间回拨绕过，请先恢复准确系统时间后再试"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let effective_now = trusted_unix.unwrap_or(now_unix);
+        let effective_day = beijing_day_index(effective_now);
+        let fresh_key = rebuild_fresh_vault_locked(
+            &self.vault_path,
+            &self.key_path,
+            self.sentinel_path.as_deref(),
+            &self.repair_lock_path,
+            effective_now,
+            true,
+        )?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.key_bytes = fresh_key;
+        inner.missing_tampered = false;
+        inner.repair_locked_day = None;
+        inner.degraded_error = None;
+        Ok(DailyQuotaSnapshot {
+            daily_limit: DAILY_VIDEO_LIMIT,
+            daily_used: DAILY_VIDEO_LIMIT,
+            daily_remaining: 0,
+            day_label: format_beijing_date(effective_day),
+            reset_hint: "北京时间 00:00 自动重置".into(),
+            encrypted_vault_active: true,
+            status_warning: Some(
+                "账本已修复：今日额度按已用满锁定，北京时间次日 00:00 自动恢复".into(),
+            ),
+        })
     }
 
     pub fn snapshot(&self) -> DailyQuotaSnapshot {
@@ -187,15 +399,23 @@ impl DailyQuotaVault {
                     status_warning: None,
                 }
             }
-            Err(err) => DailyQuotaSnapshot {
-                daily_limit: DAILY_VIDEO_LIMIT,
-                daily_used: DAILY_VIDEO_LIMIT,
-                daily_remaining: 0,
-                day_label,
-                reset_hint: "北京时间 00:00 自动重置".into(),
-                encrypted_vault_active: true,
-                status_warning: Some(strip_error_prefix(&err)),
-            },
+            Err(err) => {
+                let degraded = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .degraded_error
+                    .is_some();
+                DailyQuotaSnapshot {
+                    daily_limit: DAILY_VIDEO_LIMIT,
+                    daily_used: DAILY_VIDEO_LIMIT,
+                    daily_remaining: 0,
+                    day_label,
+                    reset_hint: "北京时间 00:00 自动重置".into(),
+                    encrypted_vault_active: !degraded,
+                    status_warning: Some(strip_error_prefix(&err)),
+                }
+            }
         }
     }
 
@@ -233,19 +453,19 @@ impl DailyQuotaVault {
         let _file_lock = lock_file_exclusive(&self.lock_path, Duration::from_secs(5))?;
         hide_windows_path(&self.lock_path);
 
-        let mut rec = self.read_and_roll_unlocked(now_unix)?;
+        let (key_bytes, mut rec) = self.read_and_roll_unlocked(now_unix)?;
         if !rec.consumed_keys.iter().any(|k| k == &norm_key) {
             if (rec.consumed_keys.len() as u32) >= DAILY_VIDEO_LIMIT {
-                rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
-                let _ = self.write_record_locked(&rec);
+                rec.mac_hex = compute_record_mac(&key_bytes, &rec);
+                let _ = self.write_record_locked(&key_bytes, &rec);
                 return Err(format!(
                     "DAILY_LIMIT_REACHED::开源精简版每日最多提取 {DAILY_VIDEO_LIMIT} 个不同视频，今日额度已用完（北京时间 00:00 自动重置）"
                 ));
             }
             rec.consumed_keys.push(norm_key);
         }
-        rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
-        self.write_record_locked(&rec)?;
+        rec.mac_hex = compute_record_mac(&key_bytes, &rec);
+        self.write_record_locked(&key_bytes, &rec)?;
 
         let used = (rec.consumed_keys.len() as u32).min(DAILY_VIDEO_LIMIT);
         Ok(DailyQuotaSnapshot {
@@ -264,9 +484,9 @@ impl DailyQuotaVault {
         let _file_lock = lock_file_exclusive(&self.lock_path, Duration::from_secs(5))?;
         hide_windows_path(&self.lock_path);
 
-        let rec = self.read_and_roll_unlocked(now_unix)?;
+        let (key_bytes, rec) = self.read_and_roll_unlocked(now_unix)?;
         if persist_watermark {
-            self.write_record_locked(&rec)?;
+            self.write_record_locked(&key_bytes, &rec)?;
         }
         Ok(rec)
     }
@@ -316,7 +536,7 @@ impl DailyQuotaVault {
             return;
         };
         hide_windows_path(&self.lock_path);
-        let Ok(mut rec) = self.read_and_roll_unlocked(now_unix) else {
+        let Ok((key_bytes, mut rec)) = self.read_and_roll_unlocked(now_unix) else {
             return;
         };
         let entry = rec.url_key_aliases.entry(clean_url).or_default();
@@ -340,38 +560,151 @@ impl DailyQuotaVault {
             }
         }
         if changed {
-            rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
-            let _ = self.write_record_locked(&rec);
+            rec.mac_hex = compute_record_mac(&key_bytes, &rec);
+            let _ = self.write_record_locked(&key_bytes, &rec);
         }
     }
 
-    fn read_and_roll_unlocked(&self, now_unix: u64) -> Result<QuotaLedgerRecord, String> {
+    fn try_recover_next_day_or_lock(
+        &self,
+        cur_day: u64,
+        now_unix: u64,
+        err_msg: String,
+    ) -> Result<([u8; 32], QuotaLedgerRecord), String> {
+        // 先在已持独占文件锁下重新读取磁盘密钥与账本：若另一实例已完成重建，直接采用磁盘权威状态，绝不二次覆盖抹掉已用额度！
+        if let (Ok(raw_key), Ok(protected)) = (
+            read_protected_secret_bytes(&self.key_path),
+            read_protected_secret_bytes(&self.vault_path),
+        ) {
+            if let Ok(disk_key) = <[u8; 32]>::try_from(raw_key.as_slice()) {
+                if let Ok(mut disk_rec) = unseal_record(&disk_key, &protected) {
+                    if now_unix.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) >= disk_rec.max_seen_unix
+                        && cur_day >= disk_rec.max_seen_day
+                    {
+                        if cur_day > disk_rec.day_index {
+                            disk_rec.day_index = cur_day;
+                            disk_rec.consumed_keys.clear();
+                            disk_rec.url_key_aliases.clear();
+                        }
+                        disk_rec.max_seen_unix = disk_rec.max_seen_unix.max(now_unix);
+                        disk_rec.max_seen_day = disk_rec.max_seen_day.max(cur_day);
+                        disk_rec.mac_hex = compute_record_mac(&disk_key, &disk_rec);
+                        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.key_bytes = disk_key;
+                        inner.missing_tampered = false;
+                        inner.repair_locked_day = None;
+                        inner.degraded_error = None;
+                        return Ok((disk_key, disk_rec));
+                    }
+                }
+            }
+        }
+        let locked_day = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .repair_locked_day
+                .or_else(|| read_repair_locked_day(&self.repair_lock_path))
+                .unwrap_or(cur_day)
+        };
+        if cur_day > locked_day {
+            if let Some(parent) = self.vault_path.parent() {
+                let _ = ensure_hidden_vault_dir(parent);
+            }
+            if let Ok(fresh_key) = rebuild_fresh_vault_locked(
+                &self.vault_path,
+                &self.key_path,
+                self.sentinel_path.as_deref(),
+                &self.repair_lock_path,
+                now_unix,
+                false,
+            ) {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.key_bytes = fresh_key;
+                inner.missing_tampered = false;
+                inner.repair_locked_day = None;
+                inner.degraded_error = None;
+                let mut rec = QuotaLedgerRecord {
+                    version: RECORD_VERSION,
+                    daily_limit: DAILY_VIDEO_LIMIT,
+                    day_index: cur_day,
+                    max_seen_unix: now_unix,
+                    max_seen_day: cur_day,
+                    consumed_keys: Vec::new(),
+                    url_key_aliases: HashMap::new(),
+                    mac_hex: String::new(),
+                };
+                rec.mac_hex = compute_record_mac(&fresh_key, &rec);
+                return Ok((fresh_key, rec));
+            }
+        }
+        let _ = write_repair_locked_day(&self.repair_lock_path, locked_day);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.missing_tampered = true;
+            inner.repair_locked_day = Some(locked_day);
+        }
+        Err(err_msg)
+    }
+
+    fn read_and_roll_unlocked(
+        &self,
+        now_unix: u64,
+    ) -> Result<([u8; 32], QuotaLedgerRecord), String> {
         let cur_day = beijing_day_index(now_unix);
-        if self.missing_tampered || !self.vault_path.exists() {
-            return Err(
-                "DAILY_LIMIT_TAMPERED::检测到本地加密额度账本缺失或被移除，今日提取已锁定".into(),
+        let (key_bytes, missing_tampered, degraded_error) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                inner.key_bytes,
+                inner.missing_tampered,
+                inner.degraded_error.clone(),
+            )
+        };
+        if missing_tampered || !self.vault_path.exists() {
+            let detail = degraded_error
+                .map(|e| format!(" ({})", strip_error_prefix(&e)))
+                .unwrap_or_default();
+            return self.try_recover_next_day_or_lock(
+                cur_day,
+                now_unix,
+                format!(
+                    "DAILY_LIMIT_TAMPERED::检测到本地加密额度账本异常或缺失，今日提取已锁定（北京时间次日 00:00 自动恢复）{detail}"
+                ),
             );
         }
         if let Some(ref sp) = self.sentinel_path {
             if !sp.exists() {
-                return Err(
-                    "DAILY_LIMIT_TAMPERED::检测到本地额度初始化凭据被移除，今日提取已锁定".into(),
+                return self.try_recover_next_day_or_lock(
+                    cur_day,
+                    now_unix,
+                    "DAILY_LIMIT_TAMPERED::检测到本地额度初始化凭据被移除，今日提取已锁定（北京时间次日 00:00 自动恢复）".into(),
                 );
             }
         }
 
-        let protected = read_protected_secret_bytes(&self.vault_path).map_err(|e| {
-            format!(
-                "DAILY_LIMIT_TAMPERED::无法解密本地加密额度文件，今日提取已锁定 ({e})"
-            )
-        })?;
-        let mut rec = unseal_record(&self.key_bytes, &protected)?;
+        let protected = match read_protected_secret_bytes(&self.vault_path) {
+            Ok(b) => b,
+            Err(e) => {
+                return self.try_recover_next_day_or_lock(
+                    cur_day,
+                    now_unix,
+                    format!(
+                        "DAILY_LIMIT_TAMPERED::无法解密本地加密额度文件，今日提取已锁定（北京时间次日 00:00 自动恢复） ({e})"
+                    ),
+                );
+            }
+        };
+        let mut rec = match unseal_record(&key_bytes, &protected) {
+            Ok(r) => r,
+            Err(e) => {
+                return self.try_recover_next_day_or_lock(cur_day, now_unix, e);
+            }
+        };
 
         if now_unix.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) < rec.max_seen_unix
             || cur_day < rec.max_seen_day
         {
             return Err(
-                "DAILY_LIMIT_CLOCK::检测到系统时间回拨，今日额度已锁定，请恢复准确系统时间后重试"
+                "DAILY_LIMIT_CLOCK::检测到系统时间回拨，今日额度已锁定，请恢复准确系统时间后在设置中修复账本"
                     .into(),
             );
         }
@@ -383,12 +716,16 @@ impl DailyQuotaVault {
         }
         rec.max_seen_unix = rec.max_seen_unix.max(now_unix);
         rec.max_seen_day = rec.max_seen_day.max(cur_day);
-        rec.mac_hex = compute_record_mac(&self.key_bytes, &rec);
-        Ok(rec)
+        rec.mac_hex = compute_record_mac(&key_bytes, &rec);
+        Ok((key_bytes, rec))
     }
 
-    fn write_record_locked(&self, rec: &QuotaLedgerRecord) -> Result<(), String> {
-        let sealed = seal_record(&self.key_bytes, rec)?;
+    fn write_record_locked(
+        &self,
+        key_bytes: &[u8; 32],
+        rec: &QuotaLedgerRecord,
+    ) -> Result<(), String> {
+        let sealed = seal_record(key_bytes, rec)?;
         write_protected_secret_bytes(&self.vault_path, &sealed)?;
         hide_windows_path(&self.vault_path);
         Ok(())
@@ -454,9 +791,70 @@ fn generate_csprng_key() -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+fn read_repair_locked_day(path: &Path) -> Option<u64> {
+    let raw = read_protected_secret_bytes(path).ok()?;
+    let s = String::from_utf8(raw).ok()?;
+    s.trim().parse::<u64>().ok()
+}
+
+fn write_repair_locked_day(path: &Path, day: u64) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = ensure_hidden_vault_dir(parent);
+    }
+    write_protected_secret_bytes(path, day.to_string().as_bytes())?;
+    hide_windows_path(path);
+    Ok(())
+}
+
+fn rebuild_fresh_vault_locked(
+    vault_path: &Path,
+    key_path: &Path,
+    sentinel_path: Option<&Path>,
+    repair_lock_path: &Path,
+    now_unix: u64,
+    mark_today_consumed: bool,
+) -> Result<[u8; 32], String> {
+    let fresh_key = generate_csprng_key()?;
+    let cur_day = beijing_day_index(now_unix);
+    let consumed_keys = if mark_today_consumed {
+        (0..DAILY_VIDEO_LIMIT)
+            .map(|i| format!("__REPAIR_LOCK_{i}__"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut rec = QuotaLedgerRecord {
+        version: RECORD_VERSION,
+        daily_limit: DAILY_VIDEO_LIMIT,
+        day_index: cur_day,
+        max_seen_unix: now_unix,
+        max_seen_day: cur_day,
+        consumed_keys,
+        url_key_aliases: HashMap::new(),
+        mac_hex: String::new(),
+    };
+    rec.mac_hex = compute_record_mac(&fresh_key, &rec);
+    let sealed = seal_record(&fresh_key, &rec)?;
+    // 先写加密账本再写密钥与初始化标记，避免中断后残留半套文件导致锁死
+    write_protected_secret_bytes(vault_path, &sealed)?;
+    hide_windows_path(vault_path);
+    write_protected_secret_bytes(key_path, &fresh_key)?;
+    hide_windows_path(key_path);
+    if let Some(sp) = sentinel_path {
+        if let Some(parent) = sp.parent() {
+            ensure_hidden_vault_dir(parent)?;
+        }
+        write_protected_secret_bytes(sp, SENTINEL_MAGIC)?;
+        hide_windows_path(sp);
+    }
+    let _ = std::fs::remove_file(repair_lock_path);
+    Ok(fresh_key)
+}
+
 fn load_or_migrate_vault_key_locked(
     key_path: &Path,
     vault_path: &Path,
+    now_unix: u64,
 ) -> Result<[u8; 32], String> {
     if key_path.exists() {
         let raw = read_protected_secret_bytes(key_path)?;
@@ -471,20 +869,43 @@ fn load_or_migrate_vault_key_locked(
     let fresh_key = generate_csprng_key()?;
     if vault_path.exists() {
         let legacy_key = derive_vault_key(vault_path);
-        if let Ok(protected) = read_protected_secret_bytes(vault_path) {
+        let legacy_bak = vault_path.with_file_name(LEGACY_BACKUP_FILE_NAME);
+        let protected = read_protected_secret_bytes(vault_path)
+            .or_else(|_| read_protected_secret_bytes(&legacy_bak));
+        if let Ok(protected) = protected {
             if let Ok(mut rec) = unseal_record(&legacy_key, &protected) {
+                // 迁移前先保留旧账本备份，仅在重加密账本与新密钥均落盘成功后才删除备份
+                let _ = write_protected_secret_bytes(&legacy_bak, &protected);
+                hide_windows_path(&legacy_bak);
                 rec.mac_hex = compute_record_mac(&fresh_key, &rec);
                 let re_sealed = seal_record(&fresh_key, &rec)?;
-                write_protected_secret_bytes(key_path, &fresh_key)?;
-                hide_windows_path(key_path);
                 write_protected_secret_bytes(vault_path, &re_sealed)?;
                 hide_windows_path(vault_path);
+                write_protected_secret_bytes(key_path, &fresh_key)?;
+                hide_windows_path(key_path);
+                let _ = std::fs::remove_file(&legacy_bak);
                 return Ok(fresh_key);
             }
         }
         return Err("DAILY_LIMIT_TAMPERED::旧版配额密钥验证失败，拒绝静默重置".into());
     }
 
+    // 首次初始化：先落盘加密账本再落盘密钥，减少断电/中断造成的半初始化状态
+    let day = beijing_day_index(now_unix);
+    let mut rec = QuotaLedgerRecord {
+        version: RECORD_VERSION,
+        daily_limit: DAILY_VIDEO_LIMIT,
+        day_index: day,
+        max_seen_unix: now_unix,
+        max_seen_day: day,
+        consumed_keys: Vec::new(),
+        url_key_aliases: HashMap::new(),
+        mac_hex: String::new(),
+    };
+    rec.mac_hex = compute_record_mac(&fresh_key, &rec);
+    let sealed = seal_record(&fresh_key, &rec)?;
+    write_protected_secret_bytes(vault_path, &sealed)?;
+    hide_windows_path(vault_path);
     write_protected_secret_bytes(key_path, &fresh_key)?;
     hide_windows_path(key_path);
     Ok(fresh_key)
@@ -626,6 +1047,57 @@ fn unseal_record(key_bytes: &[u8; 32], framed: &[u8]) -> Result<QuotaLedgerRecor
         );
     }
     Ok(rec)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// 解析 HTTP `Date` 响应头（RFC 7231 IMF-fixdate，例如 `"Wed, 23 Dec 2026 00:45:00 GMT"`）。
+pub fn parse_http_date_unix(raw: &str) -> Option<u64> {
+    let after_comma = raw.trim().split_once(',').map(|(_, r)| r).unwrap_or(raw).trim();
+    let mut parts = after_comma.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next().unwrap_or("GMT");
+    if tz != "GMT" && tz != "UTC" {
+        return None;
+    }
+    let mut tp = hms.split(':');
+    let hour: u64 = tp.next()?.parse().ok()?;
+    let min: u64 = tp.next()?.parse().ok()?;
+    let sec: u64 = tp.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 || year < 1970 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64).saturating_mul(86_400) + hour * 3600 + min * 60 + sec.min(59))
 }
 
 fn current_unix_secs() -> u64 {
@@ -852,7 +1324,10 @@ mod tests {
         // 2. Open migrates legacy vault onto fresh CSPRNG daily_quota.key
         let vault = DailyQuotaVault::open_at_with_time(dir.clone(), now + 5).unwrap();
         assert!(key_path.exists(), "CSPRNG key file must be persisted");
-        assert_ne!(vault.key_bytes, legacy_key);
+        assert_ne!(
+            vault.inner.lock().unwrap().key_bytes,
+            legacy_key
+        );
 
         vault.record_url_aliases_at(
             "https://t.me/chan/100",
@@ -936,6 +1411,79 @@ mod tests {
             .record_video_consumption_at(&k3, now + 30)
             .unwrap_err()
             .starts_with("DAILY_LIMIT_TAMPERED::"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn op56_p1_09_missing_or_corrupt_recovers_next_beijing_day_and_manual_repair_handles_clock_skew() {
+        let root = temp_vault_dir("op56_p1_09_recovery");
+        let vault_dir = root.join("vault");
+        let sentinel_path = root.join("state").join(SENTINEL_FILE_NAME);
+        let now = 1_765_000_000u64;
+
+        let vault = DailyQuotaVault::open_with_sentinel_at(
+            vault_dir.clone(),
+            Some(sentinel_path.clone()),
+            now,
+        )
+        .unwrap();
+        let k1 = canonical_video_key(None, "https://example.com/r1.mp4");
+        vault.record_video_consumption_at(&k1, now).unwrap();
+
+        // 1. Delete q02.bin -> locked same day, auto-recovers next Beijing day
+        std::fs::remove_file(&vault.vault_path).unwrap();
+        assert_eq!(vault.snapshot_at(now + 10).daily_remaining, 0);
+        let next_day = now + 86_400;
+        let recovered_snap = vault.snapshot_at(next_day);
+        assert_eq!(recovered_snap.daily_remaining, DAILY_VIDEO_LIMIT);
+        assert!(recovered_snap.status_warning.is_none());
+
+        // 2. Corrupt daily_quota.key -> open_with_sentinel_at still returns Ok (non-fatal startup)
+        std::fs::write(&vault.key_path, b"BAD_KEY").unwrap();
+        let degraded = DailyQuotaVault::open_with_sentinel_at(
+            vault_dir.clone(),
+            Some(sentinel_path.clone()),
+            next_day + 5,
+        )
+        .unwrap();
+        assert_eq!(degraded.snapshot_at(next_day + 5).daily_remaining, 0);
+        assert!(degraded.snapshot_at(next_day + 5).status_warning.is_some());
+
+        // 3. Manual repair resets damaged/clock-skewed ledger, locks today 2/2, recovers next day
+        let repaired = degraded.reset_damaged_ledger_at(next_day + 10).unwrap();
+        assert_eq!(repaired.daily_remaining, 0);
+        assert_eq!(repaired.daily_used, DAILY_VIDEO_LIMIT);
+        let day_after = next_day + 86_400;
+        let after_snap = degraded.snapshot_at(day_after);
+        assert_eq!(after_snap.daily_remaining, DAILY_VIDEO_LIMIT);
+        assert!(after_snap.status_warning.is_none());
+
+        // 4. Simulate +400d future clock watermark:
+        //    - Local repair without trusted time MUST refuse to lower watermark (prevents rollback -> repair -> restore bypass!)
+        //    - Repair with verified trusted time recovers, locks today 2/2, and unlocks next day!
+        let far_future = day_after + 400 * 86_400;
+        let _ = degraded.snapshot_at(far_future);
+        degraded.record_video_consumption_at(&k1, far_future).unwrap();
+        assert!(degraded.snapshot_at(day_after + 10).status_warning.is_some());
+        assert!(degraded
+            .reset_damaged_ledger_at(day_after + 20)
+            .unwrap_err()
+            .starts_with("DAILY_LIMIT_CLOCK::"));
+        let fixed_clock = degraded
+            .reset_damaged_ledger_with_trusted_time_at(day_after + 20, Some(day_after + 20))
+            .unwrap();
+        assert_eq!(fixed_clock.daily_remaining, 0);
+        assert_eq!(
+            degraded.snapshot_at(day_after + 86_400).daily_remaining,
+            DAILY_VIDEO_LIMIT
+        );
+
+        assert_eq!(
+            parse_http_date_unix("Wed, 23 Dec 2026 00:45:00 GMT"),
+            Some(1_797_986_700)
+        );
+        assert_eq!(parse_http_date_unix("invalid"), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

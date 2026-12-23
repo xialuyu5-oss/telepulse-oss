@@ -113,6 +113,14 @@ impl TelePulseRuntime {
         self.telegram.load_saved_config()
     }
 
+    pub fn update_saved_download_dir(&self, download_dir: &str) -> Result<(), String> {
+        if let Some(mut cfg) = self.telegram.load_saved_config() {
+            cfg.download_dir = download_dir.to_string();
+            self.telegram.save_config(&cfg)?;
+        }
+        Ok(())
+    }
+
     pub fn list_saved_accounts(&self) -> Vec<SavedTelegramAccount> {
         self.telegram.list_saved_accounts()
     }

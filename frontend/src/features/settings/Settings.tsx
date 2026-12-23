@@ -25,7 +25,7 @@ import { backend, proxyConfigToUrl } from '@/lib/backend'
 import { formatBytes } from '@/lib/format'
 import { LOCALE_OPTIONS, normalizeLocale, useI18n, type MessageKey } from '@/lib/i18n'
 import { DC_LOCATION, DOMESTIC_PLATFORMS, OVERSEAS_PLATFORMS, PlatformGlyph, isDomesticExternalPlatform } from '@/lib/platforms'
-import { maskPrivacyAccount, maskPrivacyPath } from '@/lib/privacy'
+import { maskPrivacyAccount, maskPrivacyPath, scrubPrivacyDiagnostic } from '@/lib/privacy'
 import { cn } from '@/lib/utils'
 import { PLAYER_NAMES, useAppStore, type SettingsSection } from '@/store'
 import type { CacheStatsPayload, PlatformId, PlayerId } from '@/types'
@@ -621,6 +621,35 @@ function Accounts() {
           <Chip tone={s.quota.daily_remaining === 0 || s.quota.status_warning ? 'warn' : 'ok'} size="xs">
             剩余 {s.quota.daily_remaining} / {s.quota.daily_limit}
           </Chip>
+          {s.quota.status_warning && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                void backend
+                  .resetDailyQuotaVault()
+                  .then((snap) => {
+                    s.applyQuota(snap)
+                    s.pushToast({
+                      kind: 'inline',
+                      tone: 'ok',
+                      title: '额度账本已重建修复',
+                      body: snap.status_warning ?? '今日额度按已用满锁定，北京时间次日 00:00 自动恢复。',
+                    })
+                  })
+                  .catch((err) => {
+                    s.pushToast({
+                      kind: 'inline',
+                      tone: 'bad',
+                      title: '修复额度账本失败',
+                      body: scrubPrivacyDiagnostic(String(err), s.privacyMode),
+                    })
+                  })
+              }}
+            >
+              修复异常账本
+            </Button>
+          )}
           <Button size="sm" variant="primary" onClick={() => s.setQuotaOpen(true)}>
             查看配额详情
           </Button>

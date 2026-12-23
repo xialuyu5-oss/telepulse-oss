@@ -61,6 +61,8 @@ pub struct AppSettings {
     pub boss_auto_privacy: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default)]
+    pub download_dir: String,
 }
 
 fn default_boss_hotkey() -> String {
@@ -114,6 +116,7 @@ impl Default for AppSettings {
             boss_hotkey: default_boss_hotkey(),
             boss_auto_privacy: true,
             theme: default_theme(),
+            download_dir: String::new(),
         }
     }
 }
@@ -832,12 +835,21 @@ pub struct PersistedTask {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PersistedTgAccountArchive {
+    pub media_items: Vec<MediaDescriptor>,
+    pub tasks: Vec<PersistedTask>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistedUiState {
     pub media_items: Vec<MediaDescriptor>,
     pub tasks: Vec<PersistedTask>,
     pub selected_id: Option<String>,
     #[serde(default)]
     pub owned_media_seq: Option<u64>,
+    #[serde(default)]
+    pub tg_account_archives: HashMap<String, PersistedTgAccountArchive>,
 }
 
 fn migrate_loaded_settings(mut settings: AppSettings) -> (AppSettings, bool) {

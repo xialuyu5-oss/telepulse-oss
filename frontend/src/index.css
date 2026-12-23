@@ -295,8 +295,8 @@
 @utility tp-glass-drawer {
   background: var(--tp-glass-drawer);
   border-color: var(--tp-glass-border);
-  backdrop-filter: blur(32px) saturate(185%) contrast(103%);
   -webkit-backdrop-filter: blur(32px) saturate(185%) contrast(103%);
+  backdrop-filter: blur(32px) saturate(185%) contrast(103%);
   box-shadow:
     inset 1.25px 1.25px 0 var(--tp-glass-rim-hi),
     inset -1px -1px 0 var(--tp-glass-rim-lo),
@@ -325,8 +325,8 @@
 @utility tp-glass-popover {
   background: var(--tp-glass-popover);
   border-color: var(--tp-glass-border);
-  backdrop-filter: blur(22px) saturate(165%);
   -webkit-backdrop-filter: blur(22px) saturate(165%);
+  backdrop-filter: blur(22px) saturate(165%);
   box-shadow:
     inset 1px 1px 0 var(--tp-glass-rim-hi),
     0 18px 44px -12px rgb(0 0 0 / 0.32);

@@ -301,7 +301,8 @@ pub fn launch_player(
 
     let effective_target = {
         let t = target.trim();
-        if t.starts_with("http://") || t.starts_with("https://") {
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("tg://") {
             t.to_string()
         } else {
             #[cfg(target_os = "windows")]
@@ -337,7 +338,16 @@ fn encode_utf16_z(s: &str) -> Result<Vec<u16>, String> {
 pub fn open_with_os_default(target: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let trimmed = strip_win32_verbatim_prefix(target);
+        let raw_t = target.trim();
+        let lower = raw_t.to_ascii_lowercase();
+        let trimmed = if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("tg://")
+        {
+            raw_t.to_string()
+        } else {
+            strip_win32_verbatim_prefix(raw_t)
+        };
         if trimmed.is_empty() {
             return Err("打开目标为空".into());
         }

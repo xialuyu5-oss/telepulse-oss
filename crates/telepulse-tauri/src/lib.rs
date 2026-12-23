@@ -248,6 +248,24 @@ struct AppState {
     is_boss_hidden: AtomicBool,
 }
 
+fn resolve_active_download_dir(state: &AppState) -> String {
+    let from_settings = state
+        .settings
+        .lock()
+        .expect("settings lock")
+        .download_dir
+        .clone();
+    if !from_settings.trim().is_empty() {
+        return from_settings;
+    }
+    state
+        .runtime
+        .load_saved_config()
+        .map(|c| c.download_dir)
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| state.default_download_dir.clone())
+}
+
 fn ensure_authorized_local_path(state: &AppState, raw_path: &str) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -257,12 +275,7 @@ fn ensure_authorized_local_path(state: &AppState, raw_path: &str) -> Result<Path
     let canon = std::fs::canonicalize(p)
         .map_err(|_| format!("未找到目标文件或目录: {trimmed}"))?;
 
-    let dl_dir = state
-        .runtime
-        .load_saved_config()
-        .map(|c| c.download_dir)
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| state.default_download_dir.clone());
+    let dl_dir = resolve_active_download_dir(state);
     let dl_path = PathBuf::from(&dl_dir);
     let def_dl_path = PathBuf::from(&state.default_download_dir);
 
@@ -621,14 +634,23 @@ fn migrate_legacy_ui_state_into_owned_media(
 ) {
     let imports_dir = data_dir.join("imports");
     let verified_mtproto = load_verified_mtproto_completed_paths(data_dir);
-    let active_ids: HashSet<String> = ui_state
+    let mut active_ids: HashSet<String> = ui_state
         .media_items
         .iter()
         .map(|m| m.media_id.0.clone())
         .collect();
+    for arch in ui_state.tg_account_archives.values() {
+        for m in &arch.media_items {
+            active_ids.insert(m.media_id.0.clone());
+        }
+    }
 
     let mut batch: Vec<(String, PathBuf, bool)> = Vec::new();
-    for t in &ui_state.tasks {
+    let all_tasks = ui_state
+        .tasks
+        .iter()
+        .chain(ui_state.tg_account_archives.values().flat_map(|a| a.tasks.iter()));
+    for t in all_tasks {
         if let Some(ref lp) = t.local_path {
             if owned_media.resolve_path_for_media_id(&t.media_id).is_some() {
                 continue;
@@ -685,23 +707,31 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
     let saved_accounts = auth_snap.saved_accounts;
     let auth_epoch = auth_snap.auth_epoch;
     let mut saved_config = state.runtime.load_saved_config();
-    let download_dir = saved_config
-        .as_ref()
-        .map(|c| c.download_dir.clone())
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| state.default_download_dir.clone());
+    let download_dir = resolve_active_download_dir(&state);
     if let Some(ref mut cfg) = saved_config {
-        if cfg.download_dir.trim().is_empty() {
-            cfg.download_dir = download_dir.clone();
-        }
+        cfg.download_dir = download_dir.clone();
     }
 
     let settings = state.settings.lock().expect("settings lock").clone();
-    let ui_state = try_load_ui_state(&state.data_dir, &download_dir)?;
+    let mut ui_state = try_load_ui_state(&state.data_dir, &download_dir)?;
     state
         .ext_downloads
         .warm_descriptor_hints(&ui_state.media_items);
     migrate_legacy_ui_state_into_owned_media(&state.data_dir, &state.owned_media, &ui_state);
+    for t in &mut ui_state.tasks {
+        t.local_path = state
+            .owned_media
+            .resolve_path_for_media_id(&t.media_id)
+            .map(|p| p.to_string_lossy().to_string());
+    }
+    for arch in ui_state.tg_account_archives.values_mut() {
+        for t in &mut arch.tasks {
+            t.local_path = state
+                .owned_media
+                .resolve_path_for_media_id(&t.media_id)
+                .map(|p| p.to_string_lossy().to_string());
+        }
+    }
     // 清理无硬链接卷拷贝发布中途断电可能残留的半成品标记（不影响任何既有成品）
     let _ = core_ports::fs_persist::cleanup_incomplete_copy_markers(Path::new(&download_dir));
     let _ = core_ports::fs_persist::cleanup_incomplete_copy_markers(&state.data_dir.join("imports"));
@@ -793,6 +823,44 @@ async fn get_quota_status_cmd(
     state: State<'_, Arc<AppState>>,
 ) -> Result<DailyQuotaSnapshot, String> {
     Ok(state.daily_quota.snapshot())
+}
+
+async fn fetch_trusted_http_unix_time(state: &AppState) -> Option<u64> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy_url) = resolve_effective_proxy(state).await {
+        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    let client = builder.build().ok()?;
+    for url in [
+        "https://www.cloudflare.com",
+        "https://www.microsoft.com",
+        "https://www.apple.com",
+    ] {
+        if let Ok(resp) = client.head(url).send().await {
+            if let Some(date_hdr) = resp
+                .headers()
+                .get(reqwest::header::DATE)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(ts) = daily_quota::parse_http_date_unix(date_hdr) {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+async fn reset_daily_quota_vault_cmd(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DailyQuotaSnapshot, String> {
+    let trusted_unix = fetch_trusted_http_unix_time(&state).await;
+    state.daily_quota.reset_damaged_ledger_with_trusted_time(trusted_unix)
 }
 
 #[tauri::command]
@@ -1579,17 +1647,58 @@ async fn test_proxy_connection_cmd(proxy_url: Option<String>) -> ProxyTestResult
 }
 
 #[tauri::command]
+async fn set_download_dir_cmd(
+    download_dir: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let trimmed = download_dir.trim().to_string();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+        return Err("下载目录路径无效".into());
+    }
+    let state_arc = Arc::clone(&*state);
+    let saved = trimmed.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&saved).map_err(|e| format!("无法创建下载目录: {e}"))?;
+        let next_settings = {
+            let mut guard = state_arc.settings.lock().expect("settings lock");
+            guard.download_dir = saved.clone();
+            guard.clone()
+        };
+        save_settings(&state_arc.data_dir, &next_settings)?;
+        if let Err(e) = state_arc.runtime.update_saved_download_dir(&saved) {
+            tracing::warn!("同步更新 credentials.json 下载目录失败: {e}");
+        }
+        Ok::<String, String>(saved)
+    })
+    .await
+    .map_err(|e| format!("保存下载目录任务异常: {e}"))?
+}
+
+#[tauri::command]
 async fn connect_telegram_cmd(
     req: ConnectRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AuthEventPayload, String> {
+    let req_dl_dir = req.download_dir.trim().to_string();
     let cfg = SavedConnectionConfig {
         api_id: req.api_id,
         api_hash: req.api_hash,
         proxy_url: req.proxy_url,
-        download_dir: req.download_dir,
+        download_dir: if req_dl_dir.is_empty() {
+            resolve_active_download_dir(&state)
+        } else {
+            req_dl_dir.clone()
+        },
     };
     let snap = state.runtime.connect_telegram(cfg).await?;
+    if !req_dl_dir.is_empty() {
+        let next_settings = {
+            let mut guard = state.settings.lock().expect("settings lock");
+            guard.download_dir = req_dl_dir;
+            guard.clone()
+        };
+        let _ = save_settings(&state.data_dir, &next_settings);
+    }
     Ok(AuthEventPayload {
         state: snap.state,
         home_dc: snap.home_dc,
@@ -2131,9 +2240,18 @@ fn build_cache_protection_set(state: &AppState, download_dir: &str) -> CacheProt
             let by_id: HashMap<String, &MediaDescriptor> = ui
                 .media_items
                 .iter()
+                .chain(
+                    ui.tg_account_archives
+                        .values()
+                        .flat_map(|a| a.media_items.iter()),
+                )
                 .map(|m| (m.media_id.0.clone(), m))
                 .collect();
-            for t in &ui.tasks {
+            let all_tasks = ui
+                .tasks
+                .iter()
+                .chain(ui.tg_account_archives.values().flat_map(|a| a.tasks.iter()));
+            for t in all_tasks {
                 if let Some(ref lp) = t.local_path {
                     prot.referenced_local_paths
                         .insert(normalize_path_key(Path::new(lp)));
@@ -2173,12 +2291,7 @@ fn build_cache_protection_set(state: &AppState, download_dir: &str) -> CacheProt
 
 #[tauri::command]
 async fn get_cache_stats_cmd(state: State<'_, Arc<AppState>>) -> Result<CacheStatsPayload, String> {
-    let dl_dir = state
-        .runtime
-        .load_saved_config()
-        .map(|c| c.download_dir)
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| state.default_download_dir.clone());
+    let dl_dir = resolve_active_download_dir(&state);
     let state_arc = Arc::clone(&*state);
     tokio::task::spawn_blocking(move || {
         let prot = build_cache_protection_set(&state_arc, &dl_dir);
@@ -2198,12 +2311,7 @@ async fn clear_app_cache_cmd(
     include_incomplete_parts: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CacheClearResult, String> {
-    let dl_dir = state
-        .runtime
-        .load_saved_config()
-        .map(|c| c.download_dir)
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or_else(|| state.default_download_dir.clone());
+    let dl_dir = resolve_active_download_dir(&state);
     let state_arc = Arc::clone(&*state);
     tokio::task::spawn_blocking(move || {
         // 全局锁序：state.file_lifecycle_lock → OS file_lifecycle.lock → owned_media.inner → owned_media.lock（修复 R7 P1 #3 & Arch #2）
@@ -2449,12 +2557,7 @@ async fn start_download_cmd(
         let pre_reg = state_arc.ext_downloads.pre_register_run(&media_id);
         tokio::spawn(async move {
             let settings = state_arc.settings.lock().expect("settings lock").clone();
-            let saved_cfg = state_arc.runtime.load_saved_config();
-            let base_dir = saved_cfg
-                .as_ref()
-                .map(|c| c.download_dir.clone())
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| state_arc.default_download_dir.clone());
+            let base_dir = resolve_active_download_dir(&state_arc);
             let effective_proxy = resolve_effective_proxy(&state_arc).await;
             let msg_id_hint = extract_tg_msg_id(&media_id).unwrap_or(0);
             let (target_dir, target_file_name) = build_target_dir_and_filename(
@@ -2645,11 +2748,7 @@ async fn start_download_cmd(
         }
 
         let settings = state_arc.settings.lock().expect("settings lock").clone();
-        let saved_cfg = state_arc.runtime.load_saved_config();
-        let base_dir = saved_cfg
-            .map(|c| c.download_dir)
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or_else(|| state_arc.default_download_dir.clone());
+        let base_dir = resolve_active_download_dir(&state_arc);
         let (target_dir, target_fname) = build_target_dir_and_filename(
             &base_dir,
             &src_label,
@@ -2887,18 +2986,19 @@ fn cancel_download_cmd(
     state.runtime.cancel_and_purge_media(&MediaId(media_id.clone()));
 
     // 仅当磁盘 `.resume.json` 明确绑定当前 `media_id` 时才做跨重启兜底清理，严禁盲按同名文件名误删其他任务分片
-    if let (Some(cfg), Some(fname)) = (state.runtime.load_saved_config(), file_name) {
+    if let Some(fname) = file_name {
+        let base_dir = resolve_active_download_dir(&state);
         let settings = state.settings.lock().expect("settings lock").clone();
         let mid_hint = extract_tg_msg_id(&media_id).unwrap_or(0);
         let (target_dir, target_fname) = build_target_dir_and_filename(
-            &cfg.download_dir,
+            &base_dir,
             source_label.as_deref().unwrap_or(""),
             mid_hint,
             title.as_deref().unwrap_or(""),
             &fname,
             &settings,
         );
-        let pairs = [(target_dir, target_fname), (cfg.download_dir.clone(), fname)];
+        let pairs = [(target_dir, target_fname), (base_dir, fname)];
         for (dir_s, cand_fname) in pairs {
             let dir = Path::new(&dir_s);
             let mut candidates = vec![cand_fname.clone()];
@@ -2946,14 +3046,7 @@ async fn get_resume_bitmap_cmd(
 ) -> Result<Option<ResumeBitmapInfo>, String> {
     let base_dir = download_dir
         .filter(|d| !d.trim().is_empty())
-        .or_else(|| {
-            state
-                .runtime
-                .load_saved_config()
-                .map(|c| c.download_dir)
-                .filter(|d| !d.trim().is_empty())
-        })
-        .unwrap_or_else(|| state.default_download_dir.clone());
+        .unwrap_or_else(|| resolve_active_download_dir(&state));
     let settings = state.settings.lock().expect("settings lock").clone();
     let mid_hint = media_id
         .as_deref()
@@ -3483,8 +3576,7 @@ pub fn run() {
                 }
             });
 
-            let daily_quota =
-                Arc::new(DailyQuotaVault::open_default().map_err(std::io::Error::other)?);
+            let daily_quota = Arc::new(DailyQuotaVault::open_default_or_degraded());
             let owned_media = Arc::new(OwnedMediaRegistry::load(&data_dir));
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             let boss_hotkey = {
@@ -3530,11 +3622,13 @@ pub fn run() {
             win_set_privacy_title,
             get_bootstrap_state,
             get_quota_status_cmd,
+            reset_daily_quota_vault_cmd,
             get_multi_platform_status_cmd,
             get_diag_logs_cmd,
             clear_diag_logs_cmd,
             open_diag_log_dir_cmd,
             save_app_settings,
+            set_download_dir_cmd,
             save_ui_state_cmd,
             pick_directory,
             pick_executable,

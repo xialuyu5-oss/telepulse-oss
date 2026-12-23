@@ -106,6 +106,7 @@ export interface RustAppSettings {
   boss_hotkey: string
   boss_auto_privacy: boolean
   theme?: 'dark' | 'light' | 'system'
+  download_dir?: string
 }
 
 export interface ImportedLocalMediaPayload {
@@ -132,10 +133,16 @@ export interface PersistedTask {
   requested_quality?: string | null
 }
 
+export interface PersistedTgAccountArchive {
+  media_items: RustMediaDescriptor[]
+  tasks: PersistedTask[]
+}
+
 export interface PersistedUiState {
   media_items: RustMediaDescriptor[]
   tasks: PersistedTask[]
   selected_id: string | null
+  tg_account_archives?: Record<string, PersistedTgAccountArchive>
 }
 
 export interface BootstrapPayload {
@@ -433,6 +440,8 @@ export const backend = {
   getBootstrapState: () => invoke<BootstrapPayload>('get_bootstrap_state'),
   getMultiPlatformStatus: () => invoke<MultiPlatformStatus>('get_multi_platform_status_cmd'),
   saveAppSettings: (settings: RustAppSettings) => invoke<RustAppSettings>('save_app_settings', { settings }),
+  setDownloadDir: (downloadDir: string) =>
+    isTauriEnv() ? invoke<string>('set_download_dir_cmd', { downloadDir }) : Promise.resolve(downloadDir),
   saveUiState: (
     uiState: PersistedUiState,
     sessionEpoch?: number,
@@ -581,6 +590,7 @@ export const backend = {
     }),
 
   getQuotaStatus: () => invoke<DailyQuotaSnapshot>('get_quota_status_cmd'),
+  resetDailyQuotaVault: () => invoke<DailyQuotaSnapshot>('reset_daily_quota_vault_cmd'),
   getCacheStats: () => invoke<CacheStatsPayload>('get_cache_stats_cmd'),
   clearAppCache: (includeIncompleteParts = true) =>
     invoke<CacheClearResult>('clear_app_cache_cmd', { includeIncompleteParts }),

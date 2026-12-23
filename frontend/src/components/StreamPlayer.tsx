@@ -227,12 +227,13 @@ function StreamPlayerInner({
     const v = videoRef.current
     if (!v || !streamUrl || isImage) return
     v.src = streamUrl
+    v.load()
     v.volume = volume
     v.muted = muted
     v.playbackRate = rate
     void v.play().catch(() => {})
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [streamUrl, isImage])
+  }, [streamUrl, isImage, retrySeq])
 
   useEffect(() => {
     const onBossHide = () => {

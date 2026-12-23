@@ -154,6 +154,10 @@ impl TelegramMediaAdapter {
         self.live.load_saved_config()
     }
 
+    pub fn save_config(&self, cfg: &SavedConnectionConfig) -> Result<(), String> {
+        self.live.save_config(cfg)
+    }
+
     pub fn list_saved_accounts(&self) -> Vec<SavedTelegramAccount> {
         self.live.list_saved_accounts()
     }

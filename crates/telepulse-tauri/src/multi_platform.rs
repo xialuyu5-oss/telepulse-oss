@@ -3558,15 +3558,19 @@ async fn resolve_x_via_fxtwitter(
     }
     cmd.arg(&api_url);
 
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("启动 fxtwitter 请求失败: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("fxtwitter HTTP 状态失败: {:?}", out.status.code()));
+    let (status, stdout_bytes, _) = run_hidden_cmd_bounded(
+        cmd,
+        Duration::from_secs(15),
+        4 * 1024 * 1024,
+        128 * 1024,
+        "fxtwitter 请求超时".into(),
+    )
+    .await?;
+    if !status.success() {
+        return Err(format!("fxtwitter HTTP 状态失败: {:?}", status.code()));
     }
     let root: serde_json::Value =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("fxtwitter JSON 失败: {e}"))?;
+        serde_json::from_slice(&stdout_bytes).map_err(|e| format!("fxtwitter JSON 失败: {e}"))?;
     let tweet = root
         .get("tweet")
         .ok_or_else(|| "fxtwitter 返回缺少 tweet".to_string())?;
