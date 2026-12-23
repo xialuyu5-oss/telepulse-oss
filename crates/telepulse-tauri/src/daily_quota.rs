@@ -16,7 +16,7 @@ use core_ports::fs_persist::{
     lock_file_exclusive, read_protected_secret_bytes, write_protected_secret_bytes,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -60,6 +60,8 @@ struct QuotaLedgerRecord {
     consumed_keys: Vec<String>,
     #[serde(default)]
     url_key_aliases: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    future_locked_days: BTreeSet<u64>,
     mac_hex: String,
 }
 
@@ -159,7 +161,7 @@ impl DailyQuotaVault {
             let locked_day = read_repair_locked_day(&repair_lock_path).unwrap_or(cur_day);
             if cur_day > locked_day {
                 let fresh_key =
-                    rebuild_fresh_vault_locked(&vault_path, &key_path, sentinel_path.as_deref(), &repair_lock_path, now_unix, false)?;
+                    rebuild_fresh_vault_locked(&vault_path, &key_path, sentinel_path.as_deref(), &repair_lock_path, now_unix, false, BTreeSet::new())?;
                 return Ok(Self {
                     vault_path,
                     key_path,
@@ -213,6 +215,7 @@ impl DailyQuotaVault {
                         &repair_lock_path,
                         now_unix,
                         false,
+                        BTreeSet::new(),
                     )?;
                     return Ok(Self {
                         vault_path,
@@ -287,6 +290,7 @@ impl DailyQuotaVault {
                 max_seen_day: day,
                 consumed_keys: Vec::new(),
                 url_key_aliases: HashMap::new(),
+                future_locked_days: BTreeSet::new(),
                 mac_hex: String::new(),
             };
             rec.mac_hex = compute_record_mac(&key_bytes, &rec);
@@ -327,6 +331,9 @@ impl DailyQuotaVault {
 
         // 若磁盘仍存在可正常解密的历史账本，且当前本地时间落后于已记录水位：
         // 在无外部可信时间证明的前提下绝不允许清零水位，防止「回拨时间 -> 修复 -> 恢复时间」绕过每日限额！
+        let mut carry_future_days = BTreeSet::new();
+        let effective_now = trusted_unix.unwrap_or(now_unix);
+        let effective_day = beijing_day_index(effective_now);
         if let (Ok(raw_key), Ok(protected)) = (
             read_protected_secret_bytes(&self.key_path),
             read_protected_secret_bytes(&self.vault_path),
@@ -347,12 +354,28 @@ impl DailyQuotaVault {
                             );
                         }
                     }
+                    // R2-P3-03: 保留旧账本中已被消耗的「未来日期」，防止「拨快提取 -> 拨回联网修复 -> 再拨快」循环刷额度
+                    for d in existing_rec.future_locked_days {
+                        if d > effective_day && carry_future_days.len() < 366 {
+                            carry_future_days.insert(d);
+                        }
+                    }
+                    if existing_rec.day_index > effective_day
+                        && !existing_rec.consumed_keys.is_empty()
+                        && carry_future_days.len() < 366
+                    {
+                        carry_future_days.insert(existing_rec.day_index);
+                    }
+                    if existing_rec.max_seen_day > effective_day
+                        && !existing_rec.consumed_keys.is_empty()
+                        && carry_future_days.len() < 366
+                    {
+                        carry_future_days.insert(existing_rec.max_seen_day);
+                    }
                 }
             }
         }
 
-        let effective_now = trusted_unix.unwrap_or(now_unix);
-        let effective_day = beijing_day_index(effective_now);
         let fresh_key = rebuild_fresh_vault_locked(
             &self.vault_path,
             &self.key_path,
@@ -360,6 +383,7 @@ impl DailyQuotaVault {
             &self.repair_lock_path,
             effective_now,
             true,
+            carry_future_days,
         )?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.key_bytes = fresh_key;
@@ -583,12 +607,20 @@ impl DailyQuotaVault {
                     {
                         if cur_day > disk_rec.day_index {
                             disk_rec.day_index = cur_day;
-                            disk_rec.consumed_keys.clear();
                             disk_rec.url_key_aliases.clear();
+                            if disk_rec.future_locked_days.remove(&cur_day) {
+                                disk_rec.consumed_keys = (0..DAILY_VIDEO_LIMIT)
+                                    .map(|i| format!("__FUTURE_LOCK_{i}__"))
+                                    .collect();
+                            } else {
+                                disk_rec.consumed_keys.clear();
+                            }
+                            disk_rec.future_locked_days.retain(|&d| d > cur_day);
                         }
                         disk_rec.max_seen_unix = disk_rec.max_seen_unix.max(now_unix);
                         disk_rec.max_seen_day = disk_rec.max_seen_day.max(cur_day);
                         disk_rec.mac_hex = compute_record_mac(&disk_key, &disk_rec);
+                        let _ = std::fs::remove_file(&self.repair_lock_path);
                         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         inner.key_bytes = disk_key;
                         inner.missing_tampered = false;
@@ -617,6 +649,7 @@ impl DailyQuotaVault {
                 &self.repair_lock_path,
                 now_unix,
                 false,
+                BTreeSet::new(),
             ) {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.key_bytes = fresh_key;
@@ -631,6 +664,7 @@ impl DailyQuotaVault {
                     max_seen_day: cur_day,
                     consumed_keys: Vec::new(),
                     url_key_aliases: HashMap::new(),
+                    future_locked_days: BTreeSet::new(),
                     mac_hex: String::new(),
                 };
                 rec.mac_hex = compute_record_mac(&fresh_key, &rec);
@@ -711,8 +745,15 @@ impl DailyQuotaVault {
 
         if cur_day > rec.day_index {
             rec.day_index = cur_day;
-            rec.consumed_keys.clear();
             rec.url_key_aliases.clear();
+            if rec.future_locked_days.remove(&cur_day) {
+                rec.consumed_keys = (0..DAILY_VIDEO_LIMIT)
+                    .map(|i| format!("__FUTURE_LOCK_{i}__"))
+                    .collect();
+            } else {
+                rec.consumed_keys.clear();
+            }
+            rec.future_locked_days.retain(|&d| d > cur_day);
         }
         rec.max_seen_unix = rec.max_seen_unix.max(now_unix);
         rec.max_seen_day = rec.max_seen_day.max(cur_day);
@@ -813,6 +854,7 @@ fn rebuild_fresh_vault_locked(
     repair_lock_path: &Path,
     now_unix: u64,
     mark_today_consumed: bool,
+    future_locked_days: BTreeSet<u64>,
 ) -> Result<[u8; 32], String> {
     let fresh_key = generate_csprng_key()?;
     let cur_day = beijing_day_index(now_unix);
@@ -831,6 +873,7 @@ fn rebuild_fresh_vault_locked(
         max_seen_day: cur_day,
         consumed_keys,
         url_key_aliases: HashMap::new(),
+        future_locked_days,
         mac_hex: String::new(),
     };
     rec.mac_hex = compute_record_mac(&fresh_key, &rec);
@@ -900,6 +943,7 @@ fn load_or_migrate_vault_key_locked(
         max_seen_day: day,
         consumed_keys: Vec::new(),
         url_key_aliases: HashMap::new(),
+        future_locked_days: BTreeSet::new(),
         mac_hex: String::new(),
     };
     rec.mac_hex = compute_record_mac(&fresh_key, &rec);
@@ -939,7 +983,7 @@ fn mac_canonical_payload(rec: &QuotaLedgerRecord) -> String {
         .map(|(u, ks)| format!("{u}={}", ks.join(";")))
         .collect();
     alias_pairs.sort();
-    format!(
+    let base = format!(
         "v={}|lim={}|day={}|max_u={}|max_d={}|keys={}|aliases={}",
         rec.version,
         rec.daily_limit,
@@ -948,7 +992,13 @@ fn mac_canonical_payload(rec: &QuotaLedgerRecord) -> String {
         rec.max_seen_day,
         rec.consumed_keys.join(","),
         alias_pairs.join("|")
-    )
+    );
+    if rec.future_locked_days.is_empty() {
+        base
+    } else {
+        let fut: Vec<String> = rec.future_locked_days.iter().map(|d| d.to_string()).collect();
+        format!("{base}|future={}", fut.join(","))
+    }
 }
 
 fn compute_record_mac(key_bytes: &[u8; 32], rec: &QuotaLedgerRecord) -> String {
@@ -1315,6 +1365,7 @@ mod tests {
             max_seen_day: beijing_day_index(now),
             consumed_keys: vec![k_single.clone(), k_album1.clone()],
             url_key_aliases: HashMap::new(),
+            future_locked_days: BTreeSet::new(),
             mac_hex: String::new(),
         };
         rec.mac_hex = compute_record_mac(&legacy_key, &rec);
@@ -1484,6 +1535,26 @@ mod tests {
             Some(1_797_986_700)
         );
         assert_eq!(parse_http_date_unix("invalid"), None);
+
+        // 5. R2-P3-03: Clock-forward -> extract 2 -> rollback & trusted repair -> clock-forward again
+        //    must STILL keep that future day locked at 2/2!
+        let base_t = day_after + 2 * 86_400;
+        let plus_one = base_t + 86_400;
+        let kf1 = canonical_video_key(None, "https://example.com/fut1.mp4");
+        let kf2 = canonical_video_key(None, "https://example.com/fut2.mp4");
+        degraded.record_video_consumption_at(&kf1, plus_one).unwrap();
+        degraded.record_video_consumption_at(&kf2, plus_one).unwrap();
+        assert_eq!(degraded.snapshot_at(plus_one).daily_remaining, 0);
+        degraded
+            .reset_damaged_ledger_with_trusted_time_at(base_t, Some(base_t))
+            .unwrap();
+        assert!(!degraded.repair_lock_path.exists());
+        assert_eq!(degraded.snapshot_at(base_t).daily_remaining, 0);
+        assert_eq!(degraded.snapshot_at(plus_one).daily_remaining, 0);
+        assert_eq!(
+            degraded.snapshot_at(plus_one + 86_400).daily_remaining,
+            DAILY_VIDEO_LIMIT
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -131,6 +131,7 @@ function StreamPlayerInner({
   const [streamMode, setStreamMode] = useState<'local' | 'mtproto' | 'proxy'>('mtproto')
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [retrySeq, setRetrySeq] = useState(0)
+  const [preparedSeq, setPreparedSeq] = useState(0)
 
   const [playing, setPlaying] = useState(false)
   const [time, setTime] = useState(0)
@@ -181,6 +182,7 @@ function StreamPlayerInner({
     let alive = true
     setLoading(true)
     setErrorMsg(null)
+    if (retrySeq > 0) setStreamUrl(null)
     void backend
       .prepareStreamPlayback({
         mediaId: media.id,
@@ -193,6 +195,7 @@ function StreamPlayerInner({
         if (!alive) return
         setStreamUrl(res.stream_url)
         setStreamMode((res.mode as 'local' | 'mtproto' | 'proxy') || 'mtproto')
+        setPreparedSeq((n) => n + 1)
       })
       .catch((err) => {
         if (!alive) return
@@ -233,7 +236,7 @@ function StreamPlayerInner({
     v.playbackRate = rate
     void v.play().catch(() => {})
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [streamUrl, isImage, retrySeq])
+  }, [streamUrl, isImage, preparedSeq])
 
   useEffect(() => {
     const onBossHide = () => {

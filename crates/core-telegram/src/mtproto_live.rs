@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const MAX_CACHED_LIVE_DOCS: usize = 512;
 const MAX_CACHED_PHOTOS: usize = 24;
 const MAX_PHOTO_CACHE_BYTES: usize = 48 * 1024 * 1024;
+pub const FORBIDDEN_BUILTIN_API_ID: i32 = 2040;
 
 enum ExtractedLiveMedia {
     Document(Document),
@@ -941,6 +942,10 @@ impl LiveMtProtoManager {
     /// 使用已保存的凭证自动重连并恢复登录态（应用启动时自动调用）
     pub async fn try_restore_saved_session(&self) -> Option<AuthState> {
         let cfg = self.load_saved_config()?;
+        if cfg.api_id == FORBIDDEN_BUILTIN_API_ID {
+            tracing::warn!("检测到已停用的内置 API ID ({FORBIDDEN_BUILTIN_API_ID})，已跳过自动恢复会话");
+            return None;
+        }
         let has_saved = {
             let _g = lock_unpoisoned(&self.accounts_lock);
             let Ok(idx) = self.try_load_accounts_index_locked() else {
@@ -965,6 +970,9 @@ impl LiveMtProtoManager {
         &self,
         mut cfg: SavedConnectionConfig,
     ) -> Result<AuthState, String> {
+        if cfg.api_id == FORBIDDEN_BUILTIN_API_ID {
+            return Err("API_CREDENTIALS_REQUIRED::已停用内置公共 API ID (2040)，请前往 https://my.telegram.org/apps 申请并填写个人 API ID 与 API Hash".into());
+        }
         if cfg.api_id <= 0 || cfg.api_hash.trim().len() < 16 {
             return Err("请填写从 https://my.telegram.org 获取的有效 API ID 与 API Hash".into());
         }
@@ -2337,7 +2345,6 @@ impl LiveMtProtoManager {
         )))
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     async fn fetch_videos_for_target(
         &self,

@@ -239,6 +239,7 @@ struct AppState {
     settings: Mutex<AppSettings>,
     ui_session_counter: std::sync::atomic::AtomicU64,
     ui_save_lock: tokio::sync::Mutex<(u64, u64)>,
+    ui_state_frozen: AtomicBool,
     next_download_run_id: std::sync::atomic::AtomicU64,
     active_download_runs: Mutex<HashMap<String, u64>>,
     /// Telegram 恢复/引用刷新解析阶段的共享取消令牌（覆盖 resolve 到下载启动全链路，修复 P1 #5 / P1-09）
@@ -372,6 +373,7 @@ struct BootstrapPayload {
     concurrency: (usize, usize),
     settings: AppSettings,
     ui_state: PersistedUiState,
+    ui_state_load_error: Option<String>,
     detected_proxies: Vec<DetectedProxy>,
     detected_players: Vec<DetectedPlayer>,
     disk_free_bytes: u64,
@@ -713,23 +715,36 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
     }
 
     let settings = state.settings.lock().expect("settings lock").clone();
-    let mut ui_state = try_load_ui_state(&state.data_dir, &download_dir)?;
+    let (mut ui_state, ui_state_load_error) = match try_load_ui_state(&state.data_dir, &download_dir) {
+        Ok(loaded) => {
+            state.ui_state_frozen.store(false, std::sync::atomic::Ordering::SeqCst);
+            (loaded, None)
+        }
+        Err(err) => {
+            state.ui_state_frozen.store(true, std::sync::atomic::Ordering::SeqCst);
+            (PersistedUiState::default(), Some(err))
+        }
+    };
     state
         .ext_downloads
         .warm_descriptor_hints(&ui_state.media_items);
-    migrate_legacy_ui_state_into_owned_media(&state.data_dir, &state.owned_media, &ui_state);
-    for t in &mut ui_state.tasks {
-        t.local_path = state
-            .owned_media
-            .resolve_path_for_media_id(&t.media_id)
-            .map(|p| p.to_string_lossy().to_string());
-    }
-    for arch in ui_state.tg_account_archives.values_mut() {
-        for t in &mut arch.tasks {
-            t.local_path = state
-                .owned_media
-                .resolve_path_for_media_id(&t.media_id)
-                .map(|p| p.to_string_lossy().to_string());
+    if ui_state_load_error.is_none() {
+        migrate_legacy_ui_state_into_owned_media(&state.data_dir, &state.owned_media, &ui_state);
+        if !state.owned_media.is_load_failed() {
+            for t in &mut ui_state.tasks {
+                t.local_path = state
+                    .owned_media
+                    .resolve_path_for_media_id(&t.media_id)
+                    .map(|p| p.to_string_lossy().to_string());
+            }
+            for arch in ui_state.tg_account_archives.values_mut() {
+                for t in &mut arch.tasks {
+                    t.local_path = state
+                        .owned_media
+                        .resolve_path_for_media_id(&t.media_id)
+                        .map(|p| p.to_string_lossy().to_string());
+                }
+            }
         }
     }
     // 清理无硬链接卷拷贝发布中途断电可能残留的半成品标记（不影响任何既有成品）
@@ -808,6 +823,7 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
         concurrency: state.runtime.download_concurrency(),
         settings,
         ui_state,
+        ui_state_load_error,
         detected_proxies: proxies,
         detected_players,
         disk_free_bytes,
@@ -918,6 +934,8 @@ fn save_app_settings(
     let workers = settings.workers_per_task.clamp(1, 16);
     let hotkey_spec = settings.boss_hotkey.clone();
     let mut guard = state.settings.lock().expect("settings lock");
+    // R2-P2-08: 强制保留权威 download_dir，防止旧 settings 快照覆盖连接向导/目录选择器新设的目录
+    settings.download_dir = guard.download_dir.clone();
     save_settings(&state.data_dir, &settings)?;
     *guard = settings.clone();
     drop(guard);
@@ -935,6 +953,9 @@ async fn save_ui_state_cmd(
     owned_media_seq: Option<u64>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    if state.ui_state_frozen.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("ui_state.json 启动加载失败，已冻结覆盖写入以保护历史记录".into());
+    }
     let mut cursor = state.ui_save_lock.lock().await;
     let (mut active_epoch, mut committed_rev) = *cursor;
     if let Some(ep) = session_epoch {
@@ -1660,11 +1681,16 @@ async fn set_download_dir_cmd(
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&saved).map_err(|e| format!("无法创建下载目录: {e}"))?;
         let next_settings = {
-            let mut guard = state_arc.settings.lock().expect("settings lock");
-            guard.download_dir = saved.clone();
-            guard.clone()
+            let guard = state_arc.settings.lock().expect("settings lock");
+            let mut next = guard.clone();
+            next.download_dir = saved.clone();
+            next
         };
         save_settings(&state_arc.data_dir, &next_settings)?;
+        {
+            let mut guard = state_arc.settings.lock().expect("settings lock");
+            guard.download_dir = saved.clone();
+        }
         if let Err(e) = state_arc.runtime.update_saved_download_dir(&saved) {
             tracing::warn!("同步更新 credentials.json 下载目录失败: {e}");
         }
@@ -3100,6 +3126,21 @@ fn launch_player_cmd(
 
 #[tauri::command]
 fn reveal_in_explorer_cmd(path: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let trimmed = path.trim();
+    if let Ok(canon) = std::fs::canonicalize(Path::new(trimmed)) {
+        if canon.is_dir() {
+            let dl_dir = resolve_active_download_dir(&state);
+            for allowed in [dl_dir, state.default_download_dir.clone()] {
+                if !allowed.trim().is_empty() {
+                    if let Ok(ac) = std::fs::canonicalize(Path::new(&allowed)) {
+                        if canon == ac {
+                            return reveal_in_explorer(&canon.to_string_lossy());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let canon = ensure_authorized_local_path(&state, &path)?;
     reveal_in_explorer(&canon.to_string_lossy())
 }
@@ -3603,6 +3644,7 @@ pub fn run() {
                 settings: Mutex::new(settings),
                 ui_session_counter: std::sync::atomic::AtomicU64::new(1),
                 ui_save_lock: tokio::sync::Mutex::new((0, 0)),
+                ui_state_frozen: AtomicBool::new(false),
                 next_download_run_id: std::sync::atomic::AtomicU64::new(1),
                 active_download_runs: Mutex::new(HashMap::new()),
                 tg_pre_download_cancels: Mutex::new(HashMap::new()),

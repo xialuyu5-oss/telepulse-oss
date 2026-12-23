@@ -142,6 +142,7 @@ export interface PersistedUiState {
   media_items: RustMediaDescriptor[]
   tasks: PersistedTask[]
   selected_id: string | null
+  active_tg_uid?: number | null
   tg_account_archives?: Record<string, PersistedTgAccountArchive>
 }
 
@@ -163,6 +164,7 @@ export interface BootstrapPayload {
   concurrency: [number, number]
   settings: RustAppSettings
   ui_state: PersistedUiState
+  ui_state_load_error?: string | null
   detected_proxies: DetectedProxy[]
   detected_players: DetectedPlayer[]
   disk_free_bytes: number

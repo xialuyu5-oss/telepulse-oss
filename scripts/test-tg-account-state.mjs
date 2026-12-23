@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict'
+import {
+  resolveAuthTransition,
+  resolveExplicitArchiveKey,
+  resolveInitialCatalogOwnerUid,
+} from '../frontend/src/lib/tgAccountState.ts'
+
+// 1. Cold boot: bootstrap returns LoggedOut (epoch=0) with legacy persisted items (active_tg_uid=null),
+//    then background MTProto session restore emits Authorized(101) (epoch=1).
+//    Must ADOPT live items into 101 (NEVER wipe!).
+{
+  const owner0 = resolveInitialCatalogOwnerUid(null, { state: { state: 'logged_out' }, auth_epoch: 0 })
+  assert.equal(owner0, null)
+  const d1 = resolveAuthTransition(
+    { lastAuthEpoch: 0, hasNumberedAuthEpoch: true, activeTgUserId: null, catalogOwnerTgUid: owner0 },
+    { state: { state: 'authorized', user_id: 101 }, auth_epoch: 1 },
+  )
+  assert.equal(d1.action, 'adopt_and_merge')
+  assert.equal(d1.nextOwnerUid, 101)
+  assert.equal(d1.nextActiveUid, 101)
+  assert.equal(d1.mergeUid, '101')
+}
+
+// 2. Cold boot with persisted active_tg_uid=101, bootstrap returns LoggedOut (epoch=0),
+//    then Authorized(101) arrives -> adopts without wipe.
+{
+  const owner0 = resolveInitialCatalogOwnerUid(101, { state: { state: 'logged_out' }, auth_epoch: 0 })
+  assert.equal(owner0, 101)
+  const d2 = resolveAuthTransition(
+    { lastAuthEpoch: 0, hasNumberedAuthEpoch: true, activeTgUserId: null, catalogOwnerTgUid: owner0 },
+    { state: { state: 'authorized', user_id: 101 }, auth_epoch: 1 },
+  )
+  assert.equal(d2.action, 'adopt_and_merge')
+  assert.equal(d2.nextOwnerUid, 101)
+}
+
+// 3. Early auth event queued before hydration (Authorized(101), epoch=1) replayed after bootstrap (LoggedOut, epoch=0).
+//    Then subsequent switch to 202 must trigger 'switch' archiving 101 -> restoring 202!
+{
+  const owner0 = resolveInitialCatalogOwnerUid(null, { state: { state: 'logged_out' }, auth_epoch: 0 })
+  const replayed = resolveAuthTransition(
+    { lastAuthEpoch: 0, hasNumberedAuthEpoch: true, activeTgUserId: null, catalogOwnerTgUid: owner0 },
+    { state: { state: 'authorized', user_id: 101 }, auth_epoch: 1 },
+  )
+  assert.equal(replayed.action, 'adopt_and_merge')
+  const sw = resolveAuthTransition(
+    {
+      lastAuthEpoch: replayed.nextEpoch,
+      hasNumberedAuthEpoch: replayed.hasNumberedEpoch,
+      activeTgUserId: replayed.nextActiveUid,
+      catalogOwnerTgUid: replayed.nextOwnerUid,
+    },
+    { state: { state: 'authorized', user_id: 202 }, auth_epoch: 2 },
+  )
+  assert.equal(sw.action, 'switch')
+  assert.equal(sw.archivePrevUid, '101')
+  assert.equal(sw.restoreNextUid, '202')
+  assert.equal(sw.nextOwnerUid, 202)
+}
+
+// 4. Stale lower auth_epoch event is ignored.
+{
+  const stale = resolveAuthTransition(
+    { lastAuthEpoch: 3, hasNumberedAuthEpoch: true, activeTgUserId: 101, catalogOwnerTgUid: 101 },
+    { state: { state: 'logged_out' }, auth_epoch: 2 },
+  )
+  assert.equal(stale.action, 'ignore_stale_epoch')
+}
+
+// 5. Passive LoggedOut (network drop / proxy edit / offline startup) NEVER clears catalogOwnerTgUid.
+{
+  const keep = resolveAuthTransition(
+    { lastAuthEpoch: 1, hasNumberedAuthEpoch: true, activeTgUserId: 101, catalogOwnerTgUid: 101 },
+    { state: { state: 'logged_out' }, auth_epoch: 2 },
+  )
+  assert.equal(keep.action, 'keep')
+  assert.equal(keep.nextOwnerUid, 101)
+  assert.equal(keep.nextActiveUid, null)
+
+  // Manual reconnect in Onboarding to same account 101 keeps items.
+  const recon = resolveAuthTransition(
+    {
+      lastAuthEpoch: keep.nextEpoch,
+      hasNumberedAuthEpoch: keep.hasNumberedEpoch,
+      activeTgUserId: keep.nextActiveUid,
+      catalogOwnerTgUid: keep.nextOwnerUid,
+    },
+    { state: { state: 'authorized', user_id: 101 }, auth_epoch: 3 },
+  )
+  assert.equal(recon.action, 'adopt_and_merge')
+  assert.equal(recon.nextOwnerUid, 101)
+
+  // Manual connect in Onboarding to DIFFERENT account 202 archives 101 instead of wiping!
+  const diff = resolveAuthTransition(
+    {
+      lastAuthEpoch: keep.nextEpoch,
+      hasNumberedAuthEpoch: keep.hasNumberedEpoch,
+      activeTgUserId: keep.nextActiveUid,
+      catalogOwnerTgUid: keep.nextOwnerUid,
+    },
+    { state: { state: 'authorized', user_id: 202 }, auth_epoch: 3 },
+  )
+  assert.equal(diff.action, 'switch')
+  assert.equal(diff.archivePrevUid, '101')
+  assert.equal(diff.restoreNextUid, '202')
+}
+
+// 6. Explicit archive key never discards items when offline/unassigned.
+assert.equal(resolveExplicitArchiveKey(101, null), '101')
+assert.equal(resolveExplicitArchiveKey(null, 202), '202')
+assert.equal(resolveExplicitArchiveKey(null, null), '_unassigned')
+
+console.log('tgAccountState regression tests: ALL 6 SCENARIOS PASSED.')

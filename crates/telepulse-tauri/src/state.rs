@@ -230,6 +230,10 @@ impl OwnedMediaRegistry {
         !self.load_failed
     }
 
+    pub fn is_load_failed(&self) -> bool {
+        self.load_failed
+    }
+
     pub fn current_seq(&self) -> u64 {
         self.seq.load(Ordering::SeqCst)
     }
@@ -848,6 +852,8 @@ pub struct PersistedUiState {
     pub selected_id: Option<String>,
     #[serde(default)]
     pub owned_media_seq: Option<u64>,
+    #[serde(default)]
+    pub active_tg_uid: Option<i64>,
     #[serde(default)]
     pub tg_account_archives: HashMap<String, PersistedTgAccountArchive>,
 }
