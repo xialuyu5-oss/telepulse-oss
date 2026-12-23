@@ -244,6 +244,7 @@ struct AppState {
     active_download_runs: Mutex<HashMap<String, u64>>,
     /// Telegram 恢复/引用刷新解析阶段的共享取消令牌（覆盖 resolve 到下载启动全链路，修复 P1 #5 / P1-09）
     tg_pre_download_cancels: Mutex<HashMap<String, (u64, CancellationToken)>>,
+    active_tg_target_ids: Mutex<HashMap<String, (u64, String)>>,
     thumb_sem: Arc<tokio::sync::Semaphore>,
     boss_hotkey: BossHotkeyController,
     is_boss_hidden: AtomicBool,
@@ -2518,6 +2519,28 @@ fn cancel_tg_pre_download(state: &AppState, media_id: &str) {
     }
 }
 
+fn record_active_tg_target(state: &AppState, media_id: &str, run_id: u64, target_id: &str) {
+    if let Ok(mut tg) = state.active_tg_target_ids.lock() {
+        tg.insert(media_id.to_string(), (run_id, target_id.to_string()));
+    }
+}
+
+fn clear_active_tg_target_if_current(state: &AppState, media_id: &str, run_id: u64) {
+    if let Ok(mut tg) = state.active_tg_target_ids.lock() {
+        if matches!(tg.get(media_id), Some((rid, _)) if *rid == run_id) {
+            tg.remove(media_id);
+        }
+    }
+}
+
+fn lookup_active_tg_target(state: &AppState, media_id: &str) -> Option<String> {
+    state
+        .active_tg_target_ids
+        .lock()
+        .ok()
+        .and_then(|g| g.get(media_id).map(|(_, tid)| tid.clone()))
+}
+
 fn finish_download_run_if_current(state: &AppState, media_id: &str, run_id: u64) -> bool {
     finish_tg_pre_cancel_if_current(state, media_id, run_id);
     let mut guard = state
@@ -2526,6 +2549,8 @@ fn finish_download_run_if_current(state: &AppState, media_id: &str, run_id: u64)
         .expect("active_download_runs lock");
     if guard.get(media_id) == Some(&run_id) {
         guard.remove(media_id);
+        drop(guard);
+        clear_active_tg_target_if_current(state, media_id, run_id);
         true
     } else {
         false
@@ -2725,6 +2750,7 @@ async fn start_download_cmd(
                 Ok(resolved) => match match_telegram_resume_candidate(resolved, &media_id, msg_id_hint) {
                     Ok(matched) => {
                         target_id = matched.media_id;
+                        record_active_tg_target(&state_arc, &media_id, run_id, &target_id.0);
                     }
                     Err(match_err) => {
                         if finish_download_run_if_current(&state_arc, &media_id, run_id) {
@@ -2797,6 +2823,7 @@ async fn start_download_cmd(
                 }
                 return;
             }
+            record_active_tg_target(&state_arc, &media_id, run_id, &target_id.0);
             match state_arc
                 .runtime
                 .download_video_to_disk_custom(
@@ -2904,6 +2931,7 @@ async fn start_download_cmd(
                             ) {
                                 Ok(matched) => {
                                     target_id = matched.media_id;
+                                    record_active_tg_target(&state_arc, &media_id, run_id, &target_id.0);
                                     continue;
                                 }
                                 Err(match_err) => {
@@ -2983,6 +3011,11 @@ fn pause_download_cmd(media_id: String, state: State<'_, Arc<AppState>>) {
     if is_external_media_id(&media_id) {
         state.ext_downloads.pause(&media_id);
     } else {
+        if let Some(tid) = lookup_active_tg_target(&state, &media_id) {
+            if tid != media_id {
+                state.runtime.pause_download(&MediaId(tid));
+            }
+        }
         state.runtime.pause_download(&MediaId(media_id));
     }
 }
@@ -3001,10 +3034,20 @@ fn cancel_download_cmd(
         .lock()
         .expect("active_download_runs lock")
         .remove(&media_id);
+    let mapped_tg = state
+        .active_tg_target_ids
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&media_id).map(|(_, tid)| tid));
 
     if is_external_media_id(&media_id) {
         state.ext_downloads.cancel(&media_id);
         return;
+    }
+    if let Some(tid) = mapped_tg {
+        if tid != media_id {
+            state.runtime.cancel_and_purge_media(&MediaId(tid));
+        }
     }
     state.runtime.cancel_and_purge_media(&MediaId(media_id.clone()));
 
@@ -3645,6 +3688,7 @@ pub fn run() {
                 next_download_run_id: std::sync::atomic::AtomicU64::new(1),
                 active_download_runs: Mutex::new(HashMap::new()),
                 tg_pre_download_cancels: Mutex::new(HashMap::new()),
+                active_tg_target_ids: Mutex::new(HashMap::new()),
                 thumb_sem: Arc::new(tokio::sync::Semaphore::new(4)),
                 boss_hotkey,
                 is_boss_hidden: AtomicBool::new(false),

@@ -950,10 +950,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setPlatformOs(boot.platform_os || 'windows')
         setIsMobileOs(!!boot.is_mobile)
         tgAccountArchivesRef.current = { ...(boot.ui_state.tg_account_archives ?? {}) }
-        const initialOwnerUid = resolveInitialCatalogOwnerUid(boot.ui_state.active_tg_uid, {
-          state: boot.auth_state,
-          auth_epoch: boot.auth_epoch,
-        })
+        const initialHasLiveTg =
+          (boot.ui_state.media_items ?? []).some((m) => !isNonTelegramMediaId(m.media_id)) ||
+          (boot.ui_state.tasks ?? []).some((t) => !isNonTelegramMediaId(t.media_id))
+        const initialOwnerUid = resolveInitialCatalogOwnerUid(
+          boot.ui_state.active_tg_uid,
+          {
+            state: boot.auth_state,
+            auth_epoch: boot.auth_epoch,
+          },
+          initialHasLiveTg,
+        )
         catalogOwnerTgUidRef.current = initialOwnerUid
         activeTgUserIdRef.current = null
         hasNumberedAuthEpochRef.current = false
@@ -2010,7 +2017,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const startOwnerUid = catalogOwnerTgUidRef.current
       const isStaleTg = () =>
         tgSessionEpochRef.current !== startTgEpoch ||
-        (startOwnerUid !== null && catalogOwnerTgUidRef.current !== startOwnerUid)
+        catalogOwnerTgUidRef.current !== startOwnerUid
       const allResolved: RustMediaDescriptor[] = []
       const perLinkBatches: ResolvedBatch[] = []
       let lastErr: string | null = null
@@ -3289,10 +3296,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return {}
     }
   }
-  const writeTgPartitions = (map: Record<string, { sessionMediaIds: string[]; batchesById: Record<string, ResolvedBatch> }>) => {
+  const writeTgPartitions = (map: Record<string, { sessionMediaIds: string[]; batchesById: Record<string, ResolvedBatch> }>): boolean => {
     try {
       localStorage.setItem(TG_PARTITIONS_STORAGE_KEY, JSON.stringify(map))
-    } catch {}
+      return true
+    } catch {
+      return false
+    }
   }
 
   const confirmAccountChangeIfNeeded = (title: string, actionLabel: string, message: string): Promise<boolean> => {
@@ -3380,7 +3390,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     }
     partitions[archiveKey] = { sessionMediaIds: prevSessionIds, batchesById: prevBatches }
-    writeTgPartitions(partitions)
+    return writeTgPartitions(partitions)
   }
 
   const clearLiveTelegramCatalog = () => {
@@ -3439,16 +3449,32 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setFresh([])
   }
 
-  const mergeArchivedTelegramAccount = (uidKey: string) => {
+  const mergeArchivedTelegramAccount = (uidKey: string): { restoreRollback: () => void; partOk: boolean } => {
     const partitions = readTgPartitions()
     const arch = tgAccountArchivesRef.current[uidKey]
-    const unassigned = tgAccountArchivesRef.current['_unassigned']
+    const prevPart = partitions[uidKey]
+    // R4 P1-01: Never auto-merge or delete `_unassigned` Telegram archives into the next logged-in account.
     if (arch) delete tgAccountArchivesRef.current[uidKey]
-    if (unassigned) delete tgAccountArchivesRef.current['_unassigned']
-    const itemsToMerge = [...(arch?.media_items ?? []), ...(unassigned?.media_items ?? [])]
-    const tasksToMerge = [...(arch?.tasks ?? []), ...(unassigned?.tasks ?? [])]
-    const part = partitions[uidKey]
-    if (itemsToMerge.length === 0 && tasksToMerge.length === 0 && !part) return
+    if (prevPart) delete partitions[uidKey]
+    const partOk = prevPart ? writeTgPartitions(partitions) : true
+    const restoreRollback = () => {
+      if (arch && !tgAccountArchivesRef.current[uidKey]) {
+        tgAccountArchivesRef.current[uidKey] = arch
+      }
+      if (prevPart) {
+        const curParts = readTgPartitions()
+        if (!curParts[uidKey]) {
+          curParts[uidKey] = prevPart
+          writeTgPartitions(curParts)
+        }
+      }
+    }
+    const itemsToMerge = [...(arch?.media_items ?? [])]
+    const tasksToMerge = [...(arch?.tasks ?? [])]
+    const part = prevPart
+    if (itemsToMerge.length === 0 && tasksToMerge.length === 0 && !part) {
+      return { restoreRollback, partOk }
+    }
 
     const addedRaw: Record<string, RustMediaDescriptor> = {}
     const addedIds: string[] = []
@@ -3515,15 +3541,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return next
       })
     }
+    return { restoreRollback, partOk }
   }
 
-  const archiveAndClearActiveTelegramCatalog = (prevOwnerHint: number | null, deleteArchiveForUid?: number): Promise<boolean> => {
+  const archiveAndClearActiveTelegramCatalog = async (prevOwnerHint: number | null, deleteArchiveForUid?: number): Promise<boolean> => {
     const partitions = readTgPartitions()
     if (typeof deleteArchiveForUid === 'number') {
       const delKey = String(deleteArchiveForUid)
       delete tgAccountArchivesRef.current[delKey]
       delete partitions[delKey]
-      writeTgPartitions(partitions)
+      const partOk = writeTgPartitions(partitions)
       if (
         catalogOwnerTgUidRef.current === deleteArchiveForUid ||
         activeTgUserIdRef.current === deleteArchiveForUid ||
@@ -3533,41 +3560,49 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         clearLiveTelegramCatalog()
         catalogOwnerTgUidRef.current = null
       }
-      return persistUiStateNow()
+      const uiOk = await persistUiStateNow()
+      return partOk && uiOk
     }
     if (activeTgUserIdRef.current !== null && prevOwnerHint !== null && activeTgUserIdRef.current !== prevOwnerHint) {
-      return Promise.resolve(true)
+      return true
     }
     tgSessionEpochRef.current += 1
     const key = resolveExplicitArchiveKey(
       catalogOwnerTgUidRef.current ?? prevOwnerHint,
       activeTgUserIdRef.current,
     )
-    archiveLiveTelegramToKey(key)
+    const partOk = archiveLiveTelegramToKey(key)
     clearLiveTelegramCatalog()
     catalogOwnerTgUidRef.current = null
-    return persistUiStateNow()
+    const uiOk = await persistUiStateNow()
+    return partOk && uiOk
   }
 
-  const transitionTelegramAccountCatalog = (prevKey: string, nextKey: string) => {
-    archiveLiveTelegramToKey(prevKey)
+  const transitionTelegramAccountCatalog = (prevKey: string, nextKey: string): { restoreRollback: () => void; partOk: boolean } => {
+    const archOk = archiveLiveTelegramToKey(prevKey)
     clearLiveTelegramCatalog()
-    mergeArchivedTelegramAccount(nextKey)
+    const merged = mergeArchivedTelegramAccount(nextKey)
     setLinkText((cur) => {
       if (!cur.trim()) return cur
       return detectLinks(cur).some((l) => l.platform === 'telegram') ? '' : cur
     })
     setBanner(null)
+    return { restoreRollback: merged.restoreRollback, partOk: archOk && merged.partOk }
   }
 
   const applyAuthResult = (res: AuthEventPayload, latMs?: number): boolean => {
     const prevOwnerUid = catalogOwnerTgUidRef.current
+    const hasUnownedLiveTgData =
+      prevOwnerUid === null &&
+      (live.current.mediaIds.some((id) => !isNonTelegramMediaId(id)) ||
+        live.current.tasks.some((t) => !isNonTelegramMediaId(t.mediaId)))
     const decision = resolveAuthTransition(
       {
         lastAuthEpoch: lastAuthEpochRef.current,
         hasNumberedAuthEpoch: hasNumberedAuthEpochRef.current,
         activeTgUserId: activeTgUserIdRef.current,
-        catalogOwnerTgUid: catalogOwnerTgUidRef.current,
+        catalogOwnerTgUid: prevOwnerUid,
+        hasUnownedLiveTgData,
       },
       res,
     )
@@ -3576,13 +3611,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     hasNumberedAuthEpochRef.current = decision.hasNumberedEpoch
     lastAuthEpochRef.current = decision.nextEpoch
+    let pendingRollback: (() => void) | null = null
     if (decision.action === 'adopt_and_merge') {
+      if (prevOwnerUid !== decision.nextOwnerUid) {
+        tgSessionEpochRef.current += 1
+      }
       catalogOwnerTgUidRef.current = decision.nextOwnerUid
-      mergeArchivedTelegramAccount(decision.mergeUid)
+      pendingRollback = mergeArchivedTelegramAccount(decision.mergeUid).restoreRollback
+    } else if (decision.action === 'quarantine_and_restore') {
+      tgSessionEpochRef.current += 1
+      catalogOwnerTgUidRef.current = decision.nextOwnerUid
+      pendingRollback = transitionTelegramAccountCatalog(decision.quarantineKey, decision.restoreNextUid).restoreRollback
     } else if (decision.action === 'switch') {
       tgSessionEpochRef.current += 1
       catalogOwnerTgUidRef.current = decision.nextOwnerUid
-      transitionTelegramAccountCatalog(decision.archivePrevUid, decision.restoreNextUid)
+      pendingRollback = transitionTelegramAccountCatalog(decision.archivePrevUid, decision.restoreNextUid).restoreRollback
     }
     activeTgUserIdRef.current = decision.nextActiveUid
     setAuthState(res.state)
@@ -3590,8 +3633,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (res.saved_accounts) setSavedAccounts(res.saved_accounts)
     if (latMs !== undefined) setLatencyMs(latMs)
     if (catalogOwnerTgUidRef.current !== prevOwnerUid) {
+      const rb = pendingRollback
       queueMicrotask(() => {
-        void persistUiStateNow()
+        void persistUiStateNow().then((ok) => {
+          if (!ok && rb) rb()
+        })
       })
     }
     return true
@@ -3765,14 +3811,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!applied) {
         await persistUiStateNow()
       }
+      const localCleanOk = persisted && canPersistRef.current
       pushToast({
         kind: 'inline',
-        tone: persisted || !canPersistRef.current ? 'info' : 'bad',
+        tone: localCleanOk ? 'info' : 'bad',
         title: wasActive ? '已退出并移除当前账号' : '已移除已存账号槽位',
-        body:
-          !persisted && canPersistRef.current
-            ? '本地归档列表落盘失败，请稍后重试或检查磁盘权限'
-            : undefined,
+        body: !localCleanOk
+          ? '账号登录凭证已从后端移除，但本地归档列表落盘未完成，请检查磁盘或存储权限'
+          : undefined,
       })
     } catch (e) {
       if (connectSeqRef.current !== seq) return

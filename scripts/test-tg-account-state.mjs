@@ -148,4 +148,47 @@ assert.equal(resolveExplicitArchiveKey(null, null), '_unassigned')
   assert.equal(d.action, 'ignore_stale_epoch')
 }
 
-console.log('tgAccountState regression tests: ALL 9 SCENARIOS PASSED.')
+// 10. R4 P1-01: Missing active_tg_uid + live unowned TG items + boot Authorized(202) quarantines to _unassigned
+{
+  const owner0 = resolveInitialCatalogOwnerUid(null, { state: { state: 'authorized', user_id: 202 }, auth_epoch: 1 }, true)
+  assert.equal(owner0, null)
+  const d = resolveAuthTransition(
+    {
+      lastAuthEpoch: 0,
+      hasNumberedAuthEpoch: false,
+      activeTgUserId: null,
+      catalogOwnerTgUid: owner0,
+      hasUnownedLiveTgData: true,
+    },
+    { state: { state: 'authorized', user_id: 202 }, auth_epoch: 1 },
+  )
+  assert.equal(d.action, 'quarantine_and_restore')
+  assert.equal(d.quarantineKey, '_unassigned')
+  assert.equal(d.restoreNextUid, '202')
+  assert.equal(d.nextOwnerUid, 202)
+}
+
+// 11. R4 P1-01: Missing active_tg_uid + empty live TG catalog + boot Authorized(202) adopts 202 cleanly
+{
+  const owner0 = resolveInitialCatalogOwnerUid(null, { state: { state: 'authorized', user_id: 202 }, auth_epoch: 1 }, false)
+  assert.equal(owner0, 202)
+}
+
+// 12. R4 P1-01: Runtime logged-out with unowned live TG items -> Authorized(202) quarantines to _unassigned
+{
+  const d = resolveAuthTransition(
+    {
+      lastAuthEpoch: 2,
+      hasNumberedAuthEpoch: true,
+      activeTgUserId: null,
+      catalogOwnerTgUid: null,
+      hasUnownedLiveTgData: true,
+    },
+    { state: { state: 'authorized', user_id: 202 }, auth_epoch: 3 },
+  )
+  assert.equal(d.action, 'quarantine_and_restore')
+  assert.equal(d.quarantineKey, '_unassigned')
+  assert.equal(d.restoreNextUid, '202')
+}
+
+console.log('tgAccountState regression tests: ALL 12 SCENARIOS PASSED.')
