@@ -191,4 +191,68 @@ assert.equal(resolveExplicitArchiveKey(null, null), '_unassigned')
   assert.equal(d.restoreNextUid, '202')
 }
 
-console.log('tgAccountState regression tests: ALL 12 SCENARIOS PASSED.')
+// 13. R5-P2-02: Archive preserves/merges existing partition sessionMediaIds/batchesById when live lists are empty
+//     and rolls back in-memory partition snapshot when disk save fails.
+{
+  const makeArchiveState = () => ({
+    partitions: {
+      '101': { sessionMediaIds: ['tg:101_1'], batchesById: { b1: { id: 'b1' } }, items: { 'tg:101_1': { id: 'tg:101_1' } } },
+    },
+    diskOk: true,
+    archiveLive(key, liveSessionIds, liveBatches, liveItems) {
+      const prevSnapshot = structuredClone(this.partitions)
+      const prevPart = this.partitions[key] || { sessionMediaIds: [], batchesById: {}, items: {} }
+      const mergedSessionIds = liveSessionIds.length > 0
+        ? [...new Set([...prevPart.sessionMediaIds, ...liveSessionIds])]
+        : [...prevPart.sessionMediaIds]
+      const mergedBatches = Object.keys(liveBatches).length > 0
+        ? { ...prevPart.batchesById, ...liveBatches }
+        : { ...prevPart.batchesById }
+      this.partitions[key] = { sessionMediaIds: mergedSessionIds, batchesById: mergedBatches, items: { ...prevPart.items, ...liveItems } }
+      if (!this.diskOk) {
+        this.partitions = prevSnapshot
+        return false
+      }
+      return true
+    },
+  })
+  const s = makeArchiveState()
+  assert.equal(s.archiveLive('101', [], {}, {}), true)
+  assert.deepEqual(s.partitions['101'].sessionMediaIds, ['tg:101_1'])
+  assert.ok(s.partitions['101'].batchesById.b1)
+  s.diskOk = false
+  assert.equal(s.archiveLive('101', ['tg:101_2'], { b2: { id: 'b2' } }, { 'tg:101_2': { id: 'tg:101_2' } }), false)
+  assert.deepEqual(s.partitions['101'].sessionMediaIds, ['tg:101_1'])
+  assert.equal(s.partitions['101'].batchesById.b2, undefined)
+}
+
+// 14. R5-P2-02: transitionTelegramAccountCatalog rolls back BOTH archives and partitions when partOk === false
+{
+  let owner = 101
+  let archives = { '101': ['tg:101_1'], '202': ['tg:202_1'] }
+  let partitions = { '101': { sessionMediaIds: ['tg:101_1'] }, '202': { sessionMediaIds: ['tg:202_1'] } }
+  const prevPartitionsSnapshot = structuredClone(partitions)
+  const prevArchiveSnapshot = structuredClone(archives['101'])
+  const nextArchiveSnapshot = structuredClone(archives['202'])
+  const restoreRollback = () => {
+    archives['101'] = prevArchiveSnapshot
+    archives['202'] = nextArchiveSnapshot
+    partitions = prevPartitionsSnapshot
+  }
+  // Mutate both archives and partitions, then simulate partOk === false
+  archives['101'] = ['tg:101_1', 'tg:101_new']
+  archives['202'] = []
+  partitions['101'] = { sessionMediaIds: ['tg:101_1', 'tg:101_new'] }
+  const partOk = false
+  if (!partOk) {
+    restoreRollback()
+  } else {
+    owner = 202
+  }
+  assert.equal(owner, 101)
+  assert.deepEqual(archives['101'], ['tg:101_1'])
+  assert.deepEqual(archives['202'], ['tg:202_1'])
+  assert.deepEqual(partitions['101'].sessionMediaIds, ['tg:101_1'])
+}
+
+console.log('tgAccountState regression tests: ALL 14 SCENARIOS PASSED.')

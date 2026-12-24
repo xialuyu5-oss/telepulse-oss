@@ -2520,6 +2520,13 @@ fn cancel_tg_pre_download(state: &AppState, media_id: &str) {
 }
 
 fn record_active_tg_target(state: &AppState, media_id: &str, run_id: u64, target_id: &str) {
+    let runs = state
+        .active_download_runs
+        .lock()
+        .expect("active_download_runs lock");
+    if runs.get(media_id) != Some(&run_id) {
+        return;
+    }
     if let Ok(mut tg) = state.active_tg_target_ids.lock() {
         tg.insert(media_id.to_string(), (run_id, target_id.to_string()));
     }
@@ -2534,11 +2541,20 @@ fn clear_active_tg_target_if_current(state: &AppState, media_id: &str, run_id: u
 }
 
 fn lookup_active_tg_target(state: &AppState, media_id: &str) -> Option<String> {
+    let cur_run = state
+        .active_download_runs
+        .lock()
+        .ok()
+        .and_then(|g| g.get(media_id).copied());
     state
         .active_tg_target_ids
         .lock()
         .ok()
-        .and_then(|g| g.get(media_id).map(|(_, tid)| tid.clone()))
+        .and_then(|g| {
+            g.get(media_id)
+                .filter(|(rid, _)| cur_run.is_none_or(|c| c == *rid))
+                .map(|(_, tid)| tid.clone())
+        })
 }
 
 fn finish_download_run_if_current(state: &AppState, media_id: &str, run_id: u64) -> bool {
@@ -3029,7 +3045,7 @@ fn cancel_download_cmd(
     state: State<'_, Arc<AppState>>,
 ) {
     cancel_tg_pre_download(&state, &media_id);
-    state
+    let cur_run = state
         .active_download_runs
         .lock()
         .expect("active_download_runs lock")
@@ -3038,7 +3054,11 @@ fn cancel_download_cmd(
         .active_tg_target_ids
         .lock()
         .ok()
-        .and_then(|mut g| g.remove(&media_id).map(|(_, tid)| tid));
+        .and_then(|mut g| {
+            g.remove(&media_id)
+                .filter(|(rid, _)| cur_run.is_none_or(|c| c == *rid))
+                .map(|(_, tid)| tid)
+        });
 
     if is_external_media_id(&media_id) {
         state.ext_downloads.cancel(&media_id);

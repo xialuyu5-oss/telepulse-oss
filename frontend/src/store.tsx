@@ -3389,8 +3389,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         prevBatches[k] = v
       }
     }
-    partitions[archiveKey] = { sessionMediaIds: prevSessionIds, batchesById: prevBatches }
-    return writeTgPartitions(partitions)
+    if (prevSessionIds.length > 0 || Object.keys(prevBatches).length > 0) {
+      const existingPart = partitions[archiveKey]
+      const mergedSessionIds = Array.from(new Set([...(existingPart?.sessionMediaIds ?? []), ...prevSessionIds]))
+      const mergedBatches = { ...(existingPart?.batchesById ?? {}), ...prevBatches }
+      partitions[archiveKey] = { sessionMediaIds: mergedSessionIds, batchesById: mergedBatches }
+      return writeTgPartitions(partitions)
+    }
+    return true
   }
 
   const clearLiveTelegramCatalog = () => {
@@ -3579,7 +3585,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }
 
   const transitionTelegramAccountCatalog = (prevKey: string, nextKey: string): { restoreRollback: () => void; partOk: boolean } => {
+    const prevPartitionsSnapshot = readTgPartitions()
+    const prevArchiveSnapshot = tgAccountArchivesRef.current[prevKey]
+    const nextArchiveSnapshot = tgAccountArchivesRef.current[nextKey]
     const archOk = archiveLiveTelegramToKey(prevKey)
+    if (!archOk) {
+      if (prevArchiveSnapshot !== undefined) {
+        tgAccountArchivesRef.current[prevKey] = prevArchiveSnapshot
+      } else {
+        delete tgAccountArchivesRef.current[prevKey]
+      }
+      writeTgPartitions(prevPartitionsSnapshot)
+      return { restoreRollback: () => {}, partOk: false }
+    }
     clearLiveTelegramCatalog()
     const merged = mergeArchivedTelegramAccount(nextKey)
     setLinkText((cur) => {
@@ -3587,7 +3605,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return detectLinks(cur).some((l) => l.platform === 'telegram') ? '' : cur
     })
     setBanner(null)
-    return { restoreRollback: merged.restoreRollback, partOk: archOk && merged.partOk }
+    const restoreRollback = () => {
+      if (prevArchiveSnapshot !== undefined) {
+        tgAccountArchivesRef.current[prevKey] = prevArchiveSnapshot
+      } else {
+        delete tgAccountArchivesRef.current[prevKey]
+      }
+      if (nextArchiveSnapshot !== undefined) {
+        tgAccountArchivesRef.current[nextKey] = nextArchiveSnapshot
+      } else {
+        delete tgAccountArchivesRef.current[nextKey]
+      }
+      writeTgPartitions(prevPartitionsSnapshot)
+      merged.restoreRollback()
+    }
+    return { restoreRollback, partOk: archOk && merged.partOk }
   }
 
   const applyAuthResult = (res: AuthEventPayload, latMs?: number): boolean => {
@@ -3611,21 +3643,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
     hasNumberedAuthEpochRef.current = decision.hasNumberedEpoch
     lastAuthEpochRef.current = decision.nextEpoch
-    let pendingRollback: (() => void) | null = null
+    let transitionRes: { restoreRollback: () => void; partOk: boolean } | null = null
     if (decision.action === 'adopt_and_merge') {
       if (prevOwnerUid !== decision.nextOwnerUid) {
         tgSessionEpochRef.current += 1
       }
       catalogOwnerTgUidRef.current = decision.nextOwnerUid
-      pendingRollback = mergeArchivedTelegramAccount(decision.mergeUid).restoreRollback
+      transitionRes = mergeArchivedTelegramAccount(decision.mergeUid)
     } else if (decision.action === 'quarantine_and_restore') {
       tgSessionEpochRef.current += 1
       catalogOwnerTgUidRef.current = decision.nextOwnerUid
-      pendingRollback = transitionTelegramAccountCatalog(decision.quarantineKey, decision.restoreNextUid).restoreRollback
+      transitionRes = transitionTelegramAccountCatalog(decision.quarantineKey, decision.restoreNextUid)
     } else if (decision.action === 'switch') {
       tgSessionEpochRef.current += 1
       catalogOwnerTgUidRef.current = decision.nextOwnerUid
-      pendingRollback = transitionTelegramAccountCatalog(decision.archivePrevUid, decision.restoreNextUid).restoreRollback
+      transitionRes = transitionTelegramAccountCatalog(decision.archivePrevUid, decision.restoreNextUid)
+    }
+    if (transitionRes && !transitionRes.partOk) {
+      transitionRes.restoreRollback()
+      pushToast({
+        kind: 'inline',
+        tone: 'bad',
+        title: 'Telegram 账号分区保存失败',
+        body: '已保留原账号归档分区状态，避免切换导致本地列表丢失；请检查存储空间或权限',
+      })
     }
     activeTgUserIdRef.current = decision.nextActiveUid
     setAuthState(res.state)
@@ -3633,7 +3674,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (res.saved_accounts) setSavedAccounts(res.saved_accounts)
     if (latMs !== undefined) setLatencyMs(latMs)
     if (catalogOwnerTgUidRef.current !== prevOwnerUid) {
-      const rb = pendingRollback
+      const rb = transitionRes?.restoreRollback ?? null
       queueMicrotask(() => {
         void persistUiStateNow().then((ok) => {
           if (!ok && rb) rb()
@@ -3689,19 +3730,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const prevOwner = catalogOwnerTgUidRef.current ?? activeTgUserIdRef.current
       const res = await backend.beginAddTelegramAccount()
       const applied = applyAuthResultRef.current(res)
-      if (applied) archiveAndClearActiveTelegramCatalog(prevOwner)
-      return { res, applied }
+      const persisted = applied ? await archiveAndClearActiveTelegramCatalog(prevOwner) : true
+      return { res, applied, persisted }
     })
     savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
     try {
-      const { applied } = await run
+      const { applied, persisted } = await run
       if (connectSeqRef.current !== seq || !applied || bossHideEpochRef.current !== bossHideEpoch) return
       setOnboarding('login')
       pushToast({
         kind: 'inline',
-        tone: 'info',
-        title: '已保留原账号会话',
-        body: '请扫码或使用手机号登录新 Telegram 账号，后续可随时一键切换',
+        tone: persisted ? 'info' : 'bad',
+        title: persisted ? '已保留原账号会话' : '原账号归档保存未完成',
+        body: persisted
+          ? '请扫码或使用手机号登录新 Telegram 账号，后续可随时一键切换'
+          : '已打开新账号登录窗口，但本地归档列表落盘失败，请检查磁盘或存储权限',
       })
     } catch (e) {
       if (connectSeqRef.current !== seq) return
@@ -3851,18 +3894,20 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const prevOwner = catalogOwnerTgUidRef.current ?? activeTgUserIdRef.current
         const res = await backend.logoutTelegram()
         const applied = applyAuthResultRef.current(res)
-        if (applied) archiveAndClearActiveTelegramCatalog(prevOwner)
-        return { res, applied }
+        const persisted = applied ? await archiveAndClearActiveTelegramCatalog(prevOwner) : true
+        return { res, applied, persisted }
       })
       savedConfigSaveChainRef.current = run.then(() => {}).catch(() => {})
       void run
-        .then(({ applied }) => {
+        .then(({ applied, persisted }) => {
           if (connectSeqRef.current !== seq || !applied) return
           showBanner({
             tone: 'warning',
             sticky: true,
-            title: '已退出登录',
-            detail: '解析私密群组与收藏夹需要重新登录 Telegram，已下载的本地文件与断点已按账号归档保留。',
+            title: persisted ? '已退出登录' : '已退出登录（本地归档落盘异常）',
+            detail: persisted
+              ? '解析私密群组与收藏夹需要重新登录 Telegram，已下载的本地文件与断点已按账号归档保留。'
+              : '账号已退出，但本地归档列表落盘未完成，请检查磁盘或存储权限。',
             action: { label: '重新登录', run: () => openOnboarding('login') },
           })
         })
